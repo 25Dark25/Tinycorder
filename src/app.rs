@@ -929,8 +929,9 @@ impl App {
         self.config.camera = camera;
         self.restart_camera(ctx);
         if before || self.config.camera_only() {
-            // The last picture is of the previous source.
+            // The last picture is of the previous source, and so is a region still being drawn.
             self.texture = None;
+            (self.picking_region, self.region_drag) = (false, None);
             self.restart_preview(ctx);
         }
     }
@@ -1338,8 +1339,9 @@ impl App {
     fn start_waiting_recording(&mut self, ctx: &egui::Context) {
         let Some(starting) = &self.starting else { return };
         // Start Recording pressed again would be let go as Stop, which takes its place.
+        // Out of sight, nothing is pressed in the window: egui still has what was when it was last drawn.
         let pressing = |i: &egui::InputState| i.pointer.any_down() || i.events.iter().any(|e| matches!(e, egui::Event::PointerButton { .. } | egui::Event::Key { .. }));
-        if ctx.input(pressing) {
+        if ctx.input(|i| i.viewport().visible() != Some(false) && pressing(i)) {
             return ctx.request_repaint_after(Duration::from_millis(50));
         }
         // Another folder chosen meanwhile is asked at once.
@@ -3285,7 +3287,11 @@ impl App {
                         // Drawn as the status bar's update link is.
                         let text = RichText::new(tr!("Reportar un error", "Report a bug")).small().color(LINK).underline();
                         let report = clickable_text(ui, egui::Label::new(text));
-                        reporting = report.on_hover_text(diagnostics_hint()).clicked();
+                        if report.on_hover_text(diagnostics_hint()).clicked() {
+                            reporting = true;
+                            // The keys pressed over it are for it.
+                            dialog.capturing = None;
+                        }
                     });
                 });
             });
@@ -5973,6 +5979,17 @@ mod tests {
         assert!(!pass(&mut app, None), "still waiting once let go");
         assert!(said(&mut app).starts_with("Añade una fuente"));
 
+        // Closed to the tray with Alt+F4: egui keeps that key for as long as the window is out of sight.
+        waiting(&mut app, &dir).send(file()).unwrap();
+        let key = egui::Event::Key { key: egui::Key::F4, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::ALT };
+        ctx.run_ui(egui::RawInput { events: vec![key], ..Default::default() }, |ui| app.poll(ui.ctx())).textures_delta.clear();
+        assert!(app.starting.is_some(), "started while pressed");
+        let mut minimized = egui::RawInput::default();
+        minimized.viewports.entry(egui::ViewportId::ROOT).or_default().minimized = Some(true);
+        let _ = ctx.run_logic(&minimized, |ctx| app.poll(ctx));
+        assert!(app.starting.is_none(), "still waiting in the tray");
+        assert!(said(&mut app).starts_with("Añade una fuente"));
+
         // Another folder was chosen meanwhile: that one is asked, and the first no longer waited for.
         let _answer = waiting(&mut app, Path::new("elsewhere"));
         assert!(said(&mut app).starts_with("Añade una fuente"));
@@ -7322,7 +7339,8 @@ mod tests {
         let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
         i18n::set(Language::English);
         let (mut app, ctx, frame) = (test_app(), test_context(), eframe::Frame::_new_kittest());
-        app.settings = Some(SettingsDialog { draft: Config::default(), page: SettingsPage::General, capturing: None });
+        // A hotkey was asked for: what is pressed over the diagnostics is not it.
+        app.settings = Some(SettingsDialog { draft: Config::default(), page: SettingsPage::Hotkeys, capturing: Some(0) });
         let pass = |app: &mut App, events| {
             let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 720.0))), events, ..Default::default() };
             let mut output = ctx.run_ui(input, |ui| {
@@ -7345,6 +7363,10 @@ mod tests {
         }
         assert!(app.diagnostics.is_some() && app.settings.is_some(), "over Settings");
         pass(&mut app, Vec::new());
+        for pressed in [true, false] {
+            pass(&mut app, vec![egui::Event::Key { key: egui::Key::A, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::CTRL }]);
+        }
+        assert!(app.settings.as_ref().unwrap().draft.hotkeys.record == Config::default().hotkeys.record, "a key of the diagnostics became the hotkey");
         // Escape closes the one on top, and the next one Settings.
         let escape = || vec![egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }];
         pass(&mut app, escape());
@@ -7743,7 +7765,9 @@ mod tests {
         let texts = click(&ctx, &mut app, row, egui::PointerButton::Secondary);
         let option = find(&texts, tr!("Grabar solo la cámara", "Record Only the Camera")).expect("the option is in the camera's menu");
         app.window_gone = Some(WindowGone { until: Instant::now(), next: Instant::now(), known: Default::default(), error: None });
+        app.picking_region = true;
         let texts = click(&ctx, &mut app, option, egui::PointerButton::Primary);
+        assert!(!app.picking_region, "a region of the screen would be drawn on the camera's picture");
         assert!(app.config.camera_only() && app.has_source());
         assert!(app.window_gone.is_none(), "a closed window is still looked for");
         assert!(find(&texts, screen).is_none(), "the screen is not recorded, but its row shows");
