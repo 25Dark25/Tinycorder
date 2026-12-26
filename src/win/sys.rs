@@ -306,17 +306,33 @@ static INSTALLER_CLOSES: std::sync::atomic::AtomicBool = std::sync::atomic::Atom
 
 /// Notices when an installer that replaces Tinycorder's files asks `window` to close: Windows then
 /// sends it `WM_CLOSE`, as its close button does, but says so first.
+///
+/// It sends that to every window of the program, and the hidden ones that the hotkeys, the tray
+/// icon and the window's own repaints work through would be gone, with a recording the user chose
+/// to go on with: they stay open. Called on their thread, once they are there.
 pub fn notice_installers(window: isize) {
     use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+    use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
-    use windows::Win32::UI::WindowsAndMessaging::{ENDSESSION_CLOSEAPP, WM_ENDSESSION};
+    use windows::Win32::UI::WindowsAndMessaging::{ENDSESSION_CLOSEAPP, EnumThreadWindows, WM_CLOSE, WM_ENDSESSION};
+    use windows::core::BOOL;
     unsafe extern "system" fn listen(window: HWND, message: u32, ends: WPARAM, why: LPARAM, _: usize, _: usize) -> LRESULT {
         if message == WM_ENDSESSION && ends.0 != 0 && why.0 as u32 & ENDSESSION_CLOSEAPP != 0 {
             INSTALLER_CLOSES.store(true, std::sync::atomic::Ordering::Release);
         }
         unsafe { DefSubclassProc(window, message, ends, why) }
     }
+    unsafe extern "system" fn stay(window: HWND, message: u32, w: WPARAM, l: LPARAM, _: usize, _: usize) -> LRESULT {
+        if message == WM_CLOSE { LRESULT(0) } else { unsafe { DefSubclassProc(window, message, w, l) } }
+    }
+    unsafe extern "system" fn each(window: HWND, main: LPARAM) -> BOOL {
+        if window.0 as isize != main.0 {
+            let _ = unsafe { SetWindowSubclass(window, Some(stay), 1, 0) };
+        }
+        true.into()
+    }
     let _ = unsafe { SetWindowSubclass(HWND(window as *mut _), Some(listen), 1, 0) };
+    let _ = unsafe { EnumThreadWindows(GetCurrentThreadId(), Some(each), LPARAM(window)) };
 }
 
 /// Whether an installer has asked the window to close since this was last called.
@@ -877,10 +893,11 @@ mod tests {
     #[test]
     fn an_installer_that_closes_the_window_is_told_from_signing_out() {
         use windows::Win32::Foundation::{LPARAM, WPARAM};
-        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, ENDSESSION_CLOSEAPP, ENDSESSION_LOGOFF, SendMessageW, WINDOW_EX_STYLE, WM_CLOSE, WM_ENDSESSION, WS_POPUP};
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, ENDSESSION_CLOSEAPP, ENDSESSION_LOGOFF, IsWindow, SendMessageW, WINDOW_EX_STYLE, WM_CLOSE, WM_ENDSESSION, WS_POPUP};
         use windows::core::w;
         // Never shown.
-        let window = unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("test"), WS_POPUP, 0, 0, 10, 10, None, None, None, None) }.unwrap();
+        let new = || unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("test"), WS_POPUP, 0, 0, 10, 10, None, None, None, None) }.unwrap();
+        let (window, hidden) = (new(), new());
         notice_installers(window.0 as isize);
         let sent = |message, ends, why: u32| {
             unsafe { SendMessageW(window, message, Some(WPARAM(ends)), Some(LPARAM(why as i32 as isize))) };
@@ -891,7 +908,10 @@ mod tests {
         assert!(sent(WM_ENDSESSION, 1, ENDSESSION_CLOSEAPP));
         assert!(!installer_closes(), "said once");
         assert!(!sent(WM_CLOSE, 0, 0), "the close button");
-        let _ = unsafe { DestroyWindow(window) };
+        assert!(!unsafe { IsWindow(Some(window)) }.as_bool(), "it closes");
+        unsafe { SendMessageW(hidden, WM_CLOSE, None, None) };
+        assert!(unsafe { IsWindow(Some(hidden)) }.as_bool(), "the ones it works through stay");
+        let _ = unsafe { DestroyWindow(hidden) };
     }
 
     #[test]

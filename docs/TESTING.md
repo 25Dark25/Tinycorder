@@ -39,6 +39,21 @@ These are skipped by default, as they need a graphics card, the network or the k
 Capture and encoding need a GPU and a desktop session, which CI runners do not have, so they were
 checked on real machines. What was checked, and what was not:
 
+2026-12-27, updating with the installer, Windows 11. Builds of the next version numbered 1.3.1 and
+1.3.2, their `.msi` opened by hand over an installed copy: over 1.3.0 with its window open, and over
+1.3.1 closed to the system tray, Tinycorder closed by itself and the new version was installed about
+5 s after *Install*, without asking to restart. During a recording Tinycorder asks first, in front of
+the installer, and cancelling the installer leaves the recording going on.
+
+What Windows' Restart Manager, which installers use, does to it then, asked directly, debug builds:
+
+| Asked to close during a recording | Before (1.3.0 too) | The change |
+|---|---|---|
+| Hidden windows left (hotkeys, tray icon, event loop) | None of the three | All |
+| *Keep Recording*: the time shown, and Ctrl+Alt+R to stop | Stands still; does nothing | Goes on; stops |
+| *Exit*: closed after | 28 s, when the installer asked again | 0.2 s, the video whole |
+| Nothing recording, open or in the tray | Closes | Closed after 0.2 s |
+
 2026-12-26, changes by contributors together (#477, #479, #480, #482, #486, #487, #488), Windows 11,
 Intel UHD with Quick Sync, 1920x1080, a release build next to the published 1.3.0:
 
