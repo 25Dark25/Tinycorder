@@ -3287,7 +3287,11 @@ impl App {
                         // Drawn as the status bar's update link is.
                         let text = RichText::new(tr!("Reportar un error", "Report a bug")).small().color(LINK).underline();
                         let report = clickable_text(ui, egui::Label::new(text));
-                        reporting = report.on_hover_text(diagnostics_hint()).clicked();
+                        if report.on_hover_text(diagnostics_hint()).clicked() {
+                            reporting = true;
+                            // The keys pressed over it are for it.
+                            dialog.capturing = None;
+                        }
                     });
                 });
             });
@@ -7335,7 +7339,8 @@ mod tests {
         let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
         i18n::set(Language::English);
         let (mut app, ctx, frame) = (test_app(), test_context(), eframe::Frame::_new_kittest());
-        app.settings = Some(SettingsDialog { draft: Config::default(), page: SettingsPage::General, capturing: None });
+        // A hotkey was asked for: what is pressed over the diagnostics is not it.
+        app.settings = Some(SettingsDialog { draft: Config::default(), page: SettingsPage::Hotkeys, capturing: Some(0) });
         let pass = |app: &mut App, events| {
             let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 720.0))), events, ..Default::default() };
             let mut output = ctx.run_ui(input, |ui| {
@@ -7358,6 +7363,10 @@ mod tests {
         }
         assert!(app.diagnostics.is_some() && app.settings.is_some(), "over Settings");
         pass(&mut app, Vec::new());
+        for pressed in [true, false] {
+            pass(&mut app, vec![egui::Event::Key { key: egui::Key::A, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::CTRL }]);
+        }
+        assert!(app.settings.as_ref().unwrap().draft.hotkeys.record == Config::default().hotkeys.record, "a key of the diagnostics became the hotkey");
         // Escape closes the one on top, and the next one Settings.
         let escape = || vec![egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }];
         pass(&mut app, escape());
