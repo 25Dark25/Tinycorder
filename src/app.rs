@@ -929,8 +929,9 @@ impl App {
         self.config.camera = camera;
         self.restart_camera(ctx);
         if before || self.config.camera_only() {
-            // The last picture is of the previous source.
+            // The last picture is of the previous source, and so is a region still being drawn.
             self.texture = None;
+            (self.picking_region, self.region_drag) = (false, None);
             self.restart_preview(ctx);
         }
     }
@@ -7743,7 +7744,9 @@ mod tests {
         let texts = click(&ctx, &mut app, row, egui::PointerButton::Secondary);
         let option = find(&texts, tr!("Grabar solo la cámara", "Record Only the Camera")).expect("the option is in the camera's menu");
         app.window_gone = Some(WindowGone { until: Instant::now(), next: Instant::now(), known: Default::default(), error: None });
+        app.picking_region = true;
         let texts = click(&ctx, &mut app, option, egui::PointerButton::Primary);
+        assert!(!app.picking_region, "a region of the screen would be drawn on the camera's picture");
         assert!(app.config.camera_only() && app.has_source());
         assert!(app.window_gone.is_none(), "a closed window is still looked for");
         assert!(find(&texts, screen).is_none(), "the screen is not recorded, but its row shows");
