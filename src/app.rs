@@ -1339,8 +1339,9 @@ impl App {
     fn start_waiting_recording(&mut self, ctx: &egui::Context) {
         let Some(starting) = &self.starting else { return };
         // Start Recording pressed again would be let go as Stop, which takes its place.
+        // Out of sight, nothing is pressed in the window: egui still has what was when it was last drawn.
         let pressing = |i: &egui::InputState| i.pointer.any_down() || i.events.iter().any(|e| matches!(e, egui::Event::PointerButton { .. } | egui::Event::Key { .. }));
-        if ctx.input(pressing) {
+        if ctx.input(|i| i.viewport().visible() != Some(false) && pressing(i)) {
             return ctx.request_repaint_after(Duration::from_millis(50));
         }
         // Another folder chosen meanwhile is asked at once.
@@ -5972,6 +5973,17 @@ mod tests {
         };
         assert!([Some(true), None, Some(false)].map(|pressed| pass(&mut app, pressed)) == [true; 3], "started while pressed");
         assert!(!pass(&mut app, None), "still waiting once let go");
+        assert!(said(&mut app).starts_with("Añade una fuente"));
+
+        // Closed to the tray with Alt+F4: egui keeps that key for as long as the window is out of sight.
+        waiting(&mut app, &dir).send(file()).unwrap();
+        let key = egui::Event::Key { key: egui::Key::F4, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::ALT };
+        ctx.run_ui(egui::RawInput { events: vec![key], ..Default::default() }, |ui| app.poll(ui.ctx())).textures_delta.clear();
+        assert!(app.starting.is_some(), "started while pressed");
+        let mut minimized = egui::RawInput::default();
+        minimized.viewports.entry(egui::ViewportId::ROOT).or_default().minimized = Some(true);
+        let _ = ctx.run_logic(&minimized, |ctx| app.poll(ctx));
+        assert!(app.starting.is_none(), "still waiting in the tray");
         assert!(said(&mut app).starts_with("Añade una fuente"));
 
         // Another folder was chosen meanwhile: that one is asked, and the first no longer waited for.
