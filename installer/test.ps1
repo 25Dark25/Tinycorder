@@ -77,6 +77,8 @@ CheckRemoved
 # 2. Desktop shortcut chosen; an upgrade keeps it without being asked again.
 Msiexec @('/i', "`"$Msi`"", 'DESKTOPSHORTCUT=1')
 Check ((ShortcutTarget $desktop) -eq $exe) 'desktop shortcut "Tinycorder" points to tinycorder.exe'
+# A new user may not have the key yet: the app's own call makes it, this one does not.
+if (-not (Test-Path $run)) { New-Item $run | Out-Null }
 Set-ItemProperty $run -Name Tinycorder -Value "`"$exe`" --tray"
 $before = (Installed).GetValue('DisplayVersion')
 Msiexec @('/i', "`"$UpgradeMsi`"")
