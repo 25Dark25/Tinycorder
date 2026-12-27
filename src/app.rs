@@ -449,6 +449,8 @@ pub struct App {
     hidden: bool,
     /// The window was closed to the tray: kept minimized and out of the taskbar until shown again.
     closed_to_tray: bool,
+    /// Started in the tray and not shown since (see `ui`).
+    never_shown: bool,
     /// Exit was asked for (File › Exit, the tray's Exit, an update): the window really closes.
     quitting: bool,
     /// A newer release, once an update check has answered.
@@ -476,7 +478,8 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>, config: Config) -> Self {
+    /// `in_tray`: the window stays in the tray until it is asked for. Only on Windows.
+    pub fn new(cc: &eframe::CreationContext<'_>, config: Config, in_tray: bool) -> Self {
         // In the background: otherwise the first recording would start more than a second late.
         #[cfg(windows)]
         crate::platform::encoder::list_hardware_encoders_early();
@@ -581,6 +584,7 @@ impl App {
             tray_commands: Arc::new(Mutex::new(Vec::new())),
             hidden: false,
             closed_to_tray: false,
+            never_shown: false,
             quitting: false,
             update: None,
             update_check: None,
@@ -621,7 +625,15 @@ impl App {
         #[cfg(windows)]
         if let Some(window) = app.native_window {
             crate::platform::sys::notice_installers(window);
+            // As if it had been closed to the tray. Without an icon there, it opens as usual.
+            if in_tray && app.tray.is_some() {
+                crate::platform::sys::show_minimized(window, app.config.window.is_some_and(|w| w.maximized));
+                app.set_taskbar_button(false);
+                (app.closed_to_tray, app.hidden, app.never_shown) = (true, true, true);
+            }
         }
+        #[cfg(not(windows))]
+        let _ = in_tray;
         // Tinycorder started again: as if its tray icon were clicked.
         #[cfg(windows)]
         {
@@ -654,6 +666,10 @@ impl App {
         if crate::config::first_instance() {
             app.to_repair = app.config.unfinished.iter().map(|u| u.path.clone()).collect();
             app.repair_recordings();
+        }
+        // Last, as if picked in the tray: why it could not start is not lost under another message.
+        if cfg!(windows) && app.config.replay_at_start {
+            app.handle_tray(&cc.egui_ctx, Action::ToggleReplay);
         }
         app
     }
@@ -2218,6 +2234,10 @@ impl App {
     fn open_settings(&mut self) {
         self.refresh_devices();
         self.settings = Some(SettingsDialog { draft: self.config.clone(), page: SettingsPage::General, capturing: None });
+        #[cfg(windows)]
+        if let Some(dialog) = &mut self.settings {
+            dialog.draft.start_with_windows = crate::platform::sys::starts_with_windows();
+        }
         self.sync_hotkeys();
     }
 
@@ -2236,6 +2256,7 @@ impl App {
         c.hide_from_capture = new.hide_from_capture;
         c.quality = new.quality;
         c.replay_seconds = new.replay_seconds;
+        c.replay_at_start = new.replay_at_start;
         c.system_audio = new.system_audio;
         c.system_device = new.system_device;
         c.mic = new.mic;
@@ -2285,6 +2306,12 @@ impl App {
             let text = tr!("No se pudieron guardar los ajustes: {}", "Could not save the settings: {}", e);
             self.settings_error = Some(text.clone());
             self.set_status(text, None, true);
+        }
+        #[cfg(windows)]
+        if new.start_with_windows != crate::platform::sys::starts_with_windows()
+            && let Err(e) = crate::platform::sys::start_with_windows(new.start_with_windows)
+        {
+            self.set_status(tr!("No se pudieron guardar los ajustes: {}", "Could not save the settings: {}", e), None, true);
         }
     }
 
@@ -3240,7 +3267,7 @@ impl App {
                 ui.add_space(10.0);
                 // Fixed body size: a modal has unbounded height, so nothing may grow to fill it. What
                 // does not fit (second hotkeys, a small window) scrolls.
-                let body = (ctx.content_rect().height() - 170.0).clamp(200.0, 468.0);
+                let body = (ctx.content_rect().height() - 170.0).clamp(200.0, 496.0);
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = 16.0;
                     ui.allocate_ui_with_layout(vec2(144.0, body), Layout::top_down(Align::Min), |ui| {
@@ -3649,6 +3676,7 @@ fn settings_page(ui: &mut egui::Ui, dialog: &mut SettingsDialog, system: &[Devic
                 });
                 // The taskbar button can be taken away only there.
                 if cfg!(windows) {
+                    setting_switch(ui, tr!("Iniciar con Windows", "Start with Windows"), tr!("En la bandeja del sistema", "In the system tray"), &mut c.start_with_windows);
                     setting_switch(ui, tr!("Minimizar a la bandeja del sistema", "Minimize to the system tray"), "", &mut c.minimize_to_tray);
                     setting_switch(ui, tr!("Cerrar a la bandeja del sistema", "Close to the system tray"), "", &mut c.close_to_tray);
                 }
@@ -3730,6 +3758,9 @@ fn settings_page(ui: &mut egui::Ui, dialog: &mut SettingsDialog, system: &[Devic
                         c.replay_seconds = (c.replay_seconds.div_ceil(5) * 5).saturating_sub(5).max(*range.start());
                     }
                 });
+                if cfg!(windows) {
+                    setting_switch(ui, tr!("Iniciar al abrir Tinycorder", "Start when Tinycorder opens"), "", &mut c.replay_at_start);
+                }
             });
         }
         SettingsPage::Audio => {
@@ -3879,6 +3910,10 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.last_drawn = Instant::now();
         let ctx = ui.ctx().clone();
+        // eframe shows a window after its first picture, and one not shown yet cannot take the focus.
+        if std::mem::take(&mut self.never_shown) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
         let with_screen = self.update_texture(&ctx);
         self.update_camera_texture(&ctx, with_screen);
         // No lines between the parts of the window: the docks stand out by being lighter.
@@ -5698,6 +5733,7 @@ mod tests {
             tray_commands: Arc::new(Mutex::new(Vec::new())),
             hidden: false,
             closed_to_tray: false,
+            never_shown: false,
             quitting: false,
             update: None,
             update_check: None,
@@ -8139,6 +8175,22 @@ mod tests {
         let status = app.status.as_ref().expect("a status");
         assert!(status.text.contains("ajustes"), "status: {}", status.text);
         assert!(matches!(app.rec, RecState::Idle));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ok_in_settings_applies_what_starts_by_itself() {
+        use crate::platform::sys;
+        let mut app = test_app();
+        for on in [true, false] {
+            app.open_settings();
+            let mut draft = app.settings.take().unwrap().draft;
+            assert_eq!((draft.start_with_windows, draft.replay_at_start), (!on, !on), "Settings does not show what is set");
+            (draft.start_with_windows, draft.replay_at_start) = (on, on);
+            app.apply_settings(draft);
+            assert_eq!((sys::starts_with_windows(), app.config.replay_at_start), (on, on));
+        }
+        sys::clear_test_startup();
     }
 
     #[test]

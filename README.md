@@ -182,6 +182,8 @@ seen at first sight:
   application, and each can have a second combination.
 - **Hidden from capture** (Windows): the Tinycorder window never appears in
   recordings or in its own preview.
+- **Starts with Windows**, if you want: *Settings › General › Start with Windows* opens it at sign-in
+  in the system tray, and *Settings › Recording* can start the replay buffer whenever it opens.
 - **11 languages**: English, Spanish, German, French, Italian, Polish, Brazilian Portuguese,
   Russian, Japanese and Chinese (Simplified and Traditional). Brazilian Portuguese was translated by
   a user; all the others but English and Spanish are machine translations, so corrections are
@@ -207,8 +209,9 @@ seen at first sight:
 - **Encoding** with GStreamer: VA-API (Intel/AMD) or NVENC if the GPU has them, otherwise x264.
   With VA-API the desktop's frames go to the encoder without leaving the GPU, the region and the
   webcam included.
-- **Not on Linux**: application audio, minimizing or closing to the tray, hiding Tinycorder from capture (Wayland
-  cannot keep a window out of a capture) and the update notice. So a capture of the whole screen
+- **Not on Linux**: application audio, starting with the system or with the replay buffer on,
+  minimizing or closing to the tray, hiding Tinycorder from capture (Wayland cannot keep a window
+  out of a capture) and the update notice. So a capture of the whole screen
   shows Tinycorder, with its preview inside itself; capture a window instead, or minimize Tinycorder
   while recording. Screenshots are copied to the clipboard on X11 only.
 - **Privacy**: the Flatpak has no network access. It can use the display, the GPU, the sound
@@ -250,7 +253,8 @@ repaired after a crash.
   versions.
 - **Permissions**: the first capture asks for *Screen Recording* (*System Settings › Privacy &
   Security*); macOS then wants Tinycorder opened again.
-- **Not on macOS yet**: *Stretch to 16:9*, minimizing or closing to the tray, hiding Tinycorder from capture (a
+- **Not on macOS yet**: *Stretch to 16:9*, starting with the system or with the replay buffer on,
+  minimizing or closing to the tray, hiding Tinycorder from capture (a
   capture of the whole display shows Tinycorder; capture a window instead, or minimize it),
   push-to-talk on a key alone and the update notice.
 

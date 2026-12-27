@@ -56,9 +56,18 @@ fn main() -> eframe::Result {
         return Ok(());
     }
 
+    // Run by the installer as it removes Tinycorder.
+    #[cfg(windows)]
+    if args.get(1).map(String::as_str) == Some("--forget-startup") {
+        let _ = platform::sys::start_with_windows(false);
+        return Ok(());
+    }
+
+    // At sign-in (see `sys::start_with_windows`): only the tray icon, no window.
+    let in_tray = cfg!(windows) && args.get(1).map(String::as_str) == Some("--tray");
     // Started again while it runs (hidden in the tray, say): the open window comes back instead.
     #[cfg(windows)]
-    if !platform::sys::single_instance(config::path()) {
+    if !platform::sys::single_instance(config::path(), !in_tray) {
         return Ok(());
     }
     let config = config::Config::load();
@@ -71,13 +80,14 @@ fn main() -> eframe::Result {
         .with_icon(icon)
         .with_inner_size(place.map_or([1180.0, 800.0], |w| w.size))
         .with_min_inner_size([900.0, 620.0])
-        .with_maximized(place.is_some_and(|w| w.maximized));
+        // For the tray, `App::new` does it: maximized while it is made, the window takes the focus.
+        .with_maximized(!in_tray && place.is_some_and(|w| w.maximized));
     // The desktop matches the window to the registered app by this id; GNOME only lets the
     // focused app ask for permissions (camera access).
     #[cfg(target_os = "linux")]
     let viewport = viewport.with_app_id(platform::APP_ID);
     let options = eframe::NativeOptions { viewport, ..Default::default() };
-    let result = eframe::run_native("tinycorder", options, Box::new(|cc| Ok(Box::new(app::App::new(cc, config)))));
+    let result = eframe::run_native("tinycorder", options, Box::new(|cc| Ok(Box::new(app::App::new(cc, config, in_tray)))));
     // After the window and everything in it are gone, the installer can replace this copy.
     #[cfg(windows)]
     update::run_pending_install();
