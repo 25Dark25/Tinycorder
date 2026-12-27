@@ -49,6 +49,11 @@
     <control>keyboard</control>
   </supports>
   <releases>
+    <release version="1.4.0" date="2026-12-27">
+      <description>
+        <p>Tinycorder can be used with a screen reader: buttons, settings and dialogs have names. Help › Diagnostics shows what a bug report needs, to read and copy. A lower recording quality, Low, makes files half the size of Standard. The window no longer freezes when the recordings folder is on a network drive that does not answer.</p>
+      </description>
+    </release>
     <release version="1.3.0" date="2026-12-24">
       <description>
         <p>Obs Lite is now called Tinycorder. It is the same program by the same people, with a name of its own. flatpak update brings it, and settings, hotkeys and recordings are kept.</p>
