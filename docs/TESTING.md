@@ -32,6 +32,7 @@ These are skipped by default, as they need a graphics card, the network or the k
 | `win::mf::two_recordings_at_once_have_an_encoder_each` | Of two hardware encoders open at once, the first goes on when the second is shut down. | `cargo test an_encoder_each -- --ignored` |
 | `win::mf::a_still_picture_does_not_take_the_whole_bitrate` | A picture that does not change takes less than 70 % of the bitrate after two seconds. | `cargo test --release a_still_picture -- --ignored` |
 | `win::hotkeys::another_key_held_down_is_seen` | Another key held down with push-to-talk's is seen. It presses Left Shift and F24. | `cargo test another_key_held_down -- --ignored` |
+| `app::the_replay_buffer_keeps_what_the_closed_application_did` | An application closed and opened again: the replay buffer keeps its last seconds, and starts again with its sound once they are out of it. It opens a window. | `cargo test keeps_what_the_closed_application_did -- --ignored` |
 | `update::the_latest_installer_is_downloaded_and_checked` | The latest release's installer is downloaded and matches its SHA-256; with a wrong one it is refused. | `cargo test the_latest_installer -- --ignored` |
 | `camera::resize_speed`, `capture::preview_downscale_speed` | How long scaling the webcam and the preview takes. | `cargo test --release _speed -- --ignored --nocapture` |
 
