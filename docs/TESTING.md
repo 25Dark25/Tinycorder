@@ -40,6 +40,21 @@ These are skipped by default, as they need a graphics card, the network or the k
 Capture and encoding need a GPU and a desktop session, which CI runners do not have, so they were
 checked on real machines. What was checked, and what was not:
 
+2026-12-27, *Start with Windows* and *Start when Tinycorder opens* (#502), Windows 11, a release
+build of a portable copy, its window looked at without pause for 3 s from the start:
+
+| What was tried | Result |
+|---|---|
+| Started as Windows does at sign-in, with the window last closed at its normal size and maximized, with and without the replay buffer | The window is never on screen, does not take the focus and has no taskbar button |
+| At rest in the tray | About 40 MB of private memory, 0 to 16 ms of CPU in 3 s; with the replay buffer on, 187 MB |
+| Started again as at sign-in while it runs | Nothing changes |
+| Started again by hand | The window opens where it was, maximized if it was, with the focus; the replay buffer is on if chosen |
+| Turned on in *Settings*, and that command run | Listed in the user's `Run` key; it starts in the tray |
+| Marked as off there as Task Manager does | *Settings* shows it off; turned on again there, the mark is gone |
+| Turned off in *Settings* | Nothing left in the registry |
+
+Not verified: a real sign-in, Windows 10.
+
 2026-12-27, updating with the installer, Windows 11. Builds of the next version numbered 1.3.1 and
 1.3.2, their `.msi` opened by hand over an installed copy: over 1.3.0 with its window open, and over
 1.3.1 closed to the system tray, Tinycorder closed by itself and the new version was installed about
