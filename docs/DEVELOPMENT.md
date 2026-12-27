@@ -75,6 +75,15 @@ cargo clippy --locked --all-targets --target aarch64-apple-darwin -- -D warnings
 
 It prints captured, encoded and dropped frame counts.
 
+## Third-party licenses
+
+`THIRD-PARTY-LICENSES.html`, which each release ships, is generated with
+[cargo-about](https://github.com/EmbarkStudios/cargo-about):
+
+```sh
+cargo about generate --locked --fail about.hbs -o THIRD-PARTY-LICENSES.html
+```
+
 ## Website
 
 The website in `site/` is published to GitHub Pages by `.github/workflows/pages.yml`, on each push
