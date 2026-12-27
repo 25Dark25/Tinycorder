@@ -40,9 +40,9 @@ These are skipped by default, as they need a graphics card, the network or the k
 Capture and encoding need a GPU and a desktop session, which CI runners do not have, so they were
 checked on real machines. What was checked, and what was not:
 
-2026-12-27, version 1.4.0 as built for its release, Windows 11, Intel UHD with Quick Sync, 1920x1080
-at 144 Hz. Its installer run, with its windows, over the published 1.3.0; the 36 settings were the
-same afterwards, and the new version was open:
+2026-12-27, a release build of version 1.4.0, before #506, Windows 11, Intel UHD with Quick Sync,
+1920x1080 at 144 Hz. Its installer run, with its windows, over the published 1.3.0; the 36 settings
+were the same afterwards, and the new version was open:
 
 | 1.3.0 was | Result |
 |---|---|
