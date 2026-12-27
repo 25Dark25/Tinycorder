@@ -4,14 +4,13 @@
 [![OpenSSF Scorecard](https://api.securityscorecards.dev/projects/github.com/25Dark25/Tinycorder/badge)](https://scorecard.dev/viewer/?uri=github.com/25Dark25/Tinycorder)
 
 Lightweight screen recorder for Windows and Linux (macOS experimental): on Windows a single ~8 MB
-`.exe`, on Linux a ~4 MB Flatpak, with no bundled browser. It does one thing, record, and leaves out
-streaming, scenes and plugins, which would need a much larger program.
+`.exe`, on Linux a ~4 MB Flatpak. It does one thing, record, and leaves out streaming, scenes and
+plugins.
 
 On Windows, recording 1080p60 with audio takes about 200 MB of memory and 1.5 % of the CPU
 ([how it was measured](#resource-use)).
 
-**Website and downloads: <https://25dark25.github.io/Tinycorder/>** (in the same 11 languages as the
-app)
+**Website and downloads: <https://25dark25.github.io/Tinycorder/>**
 
 <img src="docs/images/main-window.png" alt="Tinycorder recording: the preview, the Sources, Audio Mixer and Controls docks, and the timer" width="838">
 
@@ -97,7 +96,7 @@ app)
 <summary>How it was measured</summary>
 
 On a laptop with an Intel Core i7-13620H (16 threads) and an RTX 4060 GPU, encoding on its Intel
-integrated GPU, without a webcam; your numbers will vary. The CPU is a share of all 16 threads.
+integrated GPU, without a webcam. The CPU is a share of all 16 threads.
 
 - **Windows 11**: private memory, idle on a still screen and recording with Quick Sync with the
   window open.
@@ -145,7 +144,7 @@ seen at first sight:
   as dropped frames. 120 is for screens of 120 Hz or more; sizes that H.264 cannot take at 120,
   such as 4K, are recorded at 60.
 - **Screenshots** as full-resolution PNG, with the region and webcam applied, also copied to the
-  clipboard, to paste them anywhere.
+  clipboard.
 - **Sharp preview**, legible also for text, at 5 fps (up to 30 in *Settings › General*, which
   uses more CPU). The webcam in the preview follows the same rate. Recordings are not affected.
 
@@ -155,17 +154,16 @@ seen at first sight:
   the volume at those moments instead of letting it distort, and the mixer says so.
 - **Application audio** (Windows 10 version 2004 or later): the sound of a single application (and
   its child processes), e.g. a game without Discord, as its own mixer channel. Desktop audio then
-  leaves that application out, so it is heard once.
+  leaves that application out.
 - **Separate audio tracks** for editing (*Settings › Recording*, off by default): each source on its
   own track at its volume (Desktop Audio, Microphone, then the application), and the mix as the last
-  track, which is what players play. Each extra track is another AAC encoder (192 kbps).
+  track, which is what players play.
 - **Microphone noise suppression** with RNNoise.
 
 ### Recording
 
 - **H.264 + AAC in MP4**, which plays everywhere, with the GPU's hardware encoder (NVENC, Quick Sync
-  or AMF on Windows), or a software encoder if the GPU has none. A keyframe every 2 s; BT.709
-  colours, signalled in the file.
+  or AMF on Windows), or a software encoder if the GPU has none.
 - **Recordings survive a crash**: if Tinycorder or the PC stops mid-recording (a crash, a power cut),
   the file keeps all but the last fraction of a second, and the next time Tinycorder starts it turns
   that file into a regular MP4.
@@ -187,8 +185,7 @@ seen at first sight:
 - **11 languages**: English, Spanish, German, French, Italian, Polish, Brazilian Portuguese,
   Russian, Japanese and Chinese (Simplified and Traditional). Brazilian Portuguese was translated by
   a user; all the others but English and Spanish are machine translations, so corrections are
-  welcome: each is one file in [src/i18n/](src/i18n/). Without a system font for Japanese or
-  Chinese, Tinycorder shows in English and says why.
+  welcome: each is one file in [src/i18n/](src/i18n/).
 - **Update notice** (Windows): at start-up it asks GitHub for the latest release and, if there is a
   newer one, says so; *Settings › General* turns it off. Nothing is downloaded unless asked. *Update
   now*, in a copy installed with the installer, downloads the new one, checks it against its SHA-256
@@ -196,16 +193,12 @@ seen at first sight:
 
 ## Linux
 
-The same interface and recordings, with what Linux desktops allow:
-
 - **Screen or window**: *Sources › + Add Source › Screen or Window Capture…* asks the desktop, which
   shows its sharing dialog. With *Remember this decision* ticked it asks only once; choosing the
   source again asks again. Works on Wayland and X11 (through PipeWire).
 - **Display Capture on X11**: in an X11 session each monitor is listed in *Sources › + Add Source ›
   Display Capture* and read directly, without a dialog, also where the desktop has no screen-sharing
-  portal (Cinnamon, MATE, Xfce). It is the first source on a new installation there. X11 does
-  not say when the picture changes, so it is read at the recording's frame rate, and at the
-  preview's while not recording.
+  portal (Cinnamon, MATE, Xfce). It is the first source on a new installation there.
 - **Global hotkeys** go through the desktop, which keeps them: Tinycorder proposes its combinations
   and GNOME asks to confirm them; they can be changed in the system's keyboard settings.
   Push-to-talk needs a desktop that tells when a shortcut is let go; otherwise the
@@ -273,12 +266,11 @@ that file to go back to the defaults.
 | Linux, other builds (such as the Arch package) | `~/.config/tinycorder` |
 | macOS | `~/Library/Application Support/tinycorder` |
 
-*File › Export Settings* saves a copy of the settings in use wherever you choose, as a backup or
-to take them to another copy of Tinycorder. To make the portable version fully portable, for example
-on a USB drive, save it as `settings.json` next to its `tinycorder.exe` (the portable version opens
-that folder in the save window). From its next start, that copy keeps its settings there and leaves
-`%APPDATA%` alone. Without that file nothing changes. The folder must be one Tinycorder can write to,
-so not *Program Files*.
+*File › Export Settings* saves a copy of the settings in use wherever you choose, as a backup or to
+take them to another copy of Tinycorder. To make the portable version fully portable, for example on
+a USB drive, save it as `settings.json` next to its `tinycorder.exe`. From its next start, that copy
+keeps its settings there and leaves `%APPDATA%` alone. The folder must be one Tinycorder can write
+to, so not *Program Files*.
 
 With *Show notifications* on (*Settings › General*), a notification says when a recording, a replay
 or a screenshot has been saved or could not be, and when the replay buffer stopped by itself. On
