@@ -59,13 +59,13 @@ On Windows, recording 1080p60 with audio takes about 200 MB of memory and 1.5 % 
    They are signed with OpenPGP instead: [check your download](#verifying-a-release), then choose
    *More info* and *Run anyway*. The installer shows an unknown publisher for the same reason.
 3. Press *Start Recording*, or `Ctrl+Alt+R`. By default it records the main display and desktop
-   audio at 60 fps, native resolution and medium quality to your *Videos* folder. The microphone is
+   audio at 60 fps, native resolution and *High* quality to your *Videos* folder. The microphone is
    off at first; turn it on with its switch in the *Audio Mixer*. On Linux, most desktops first ask
    which screen or window to share.
 
 ## Requirements
 
-> **Status: stable (1.3.0).** Tested on one Windows 11 laptop and three Linux desktops;
+> **Status: stable (1.4.0).** Tested on one Windows 11 laptop and three Linux desktops;
 > [docs/TESTING.md](docs/TESTING.md) says what was and was not verified. It has not had any security
 > audit or independent code review. Most of the code was written with an AI coding assistant (Claude
 > Code) and then built and tested as described there.
@@ -172,7 +172,7 @@ seen at first sight:
   and *Save Replay* writes them to a new MP4. It can run on its own or together with a recording;
   one started while it runs begins at once. When it stops by itself (the captured window was
   closed), what it held can still be saved. It takes about 30 MB of memory for 20 s at 1080p60 in
-  medium quality.
+  *High* quality.
 
 ### Around it
 
@@ -365,14 +365,14 @@ A7FC EDEA D7E6 C343 7312  284A 442D A687 E0FF 73EE
 2. Verify the signature of the zip (or, the same way, of the `.msi` or the `.flatpak`):
 
    ```sh
-   gpg --verify tinycorder-1.3.0-portable-windows-x64.zip.asc tinycorder-1.3.0-portable-windows-x64.zip
+   gpg --verify tinycorder-1.4.0-portable-windows-x64.zip.asc tinycorder-1.4.0-portable-windows-x64.zip
    ```
 
    The output must say `Good signature` and show the fingerprint above.
 
 3. Optionally, compare the file's SHA-256 with the one in the release notes:
-   `sha256sum tinycorder-1.3.0-portable-windows-x64.zip`, or on Windows
-   `Get-FileHash tinycorder-1.3.0-portable-windows-x64.zip -Algorithm SHA256`.
+   `sha256sum tinycorder-1.4.0-portable-windows-x64.zip`, or on Windows
+   `Get-FileHash tinycorder-1.4.0-portable-windows-x64.zip -Algorithm SHA256`.
 
 Releases after 0.8.0 also have a build provenance attestation from GitHub for each file. It shows
 that the file was built by this repository's *Release build* workflow, and from which commit. With
