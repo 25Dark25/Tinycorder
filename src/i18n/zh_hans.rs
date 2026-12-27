@@ -176,6 +176,8 @@ pub const TEXT: &[(&str, &str)] = &[
     ("Replay Buffer", "回放缓存"),
     ("Maximum Replay Time", "最长回放时间"),
     ("Start when Tinycorder opens", "打开 Tinycorder 时启动"),
+    ("While it is on, the screen does not turn off", "启用期间屏幕不会关闭"),
+    ("The replay buffer will start when the chosen source is available.", "所选来源可用后，回放缓存将启动。"),
     ("Microphone", "麦克风"),
     ("Microphone noise suppression (RNNoise)", "麦克风降噪（RNNoise）"),
     ("Resolution", "分辨率"),

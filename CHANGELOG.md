@@ -26,7 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of *Standard*. Fast motion looks worse with it. Thanks to @louisdibiasi.
 - Windows: *Start with Windows*, in *Settings › General*, opens Tinycorder at sign-in in the system
   tray, with no window. *Start when Tinycorder opens*, in *Settings › Recording*, starts the replay
-  buffer by itself. Both are off at first (#501).
+  buffer by itself, once the window or screen it records is there. Both are off at first (#501).
 
 ### Changed
 

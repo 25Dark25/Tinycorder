@@ -188,6 +188,8 @@ pub const TEXT: &[(&str, &str)] = &[
     ("Replay Buffer", "Wiederholungspuffer"),
     ("Maximum Replay Time", "Maximale Wiederholungsdauer"),
     ("Start when Tinycorder opens", "Beim Öffnen von Tinycorder starten"),
+    ("While it is on, the screen does not turn off", "Solange er läuft, schaltet sich der Bildschirm nicht aus"),
+    ("The replay buffer will start when the chosen source is available.", "Der Wiederholungspuffer startet, sobald die gewählte Quelle verfügbar ist."),
     ("Microphone", "Mikrofon"),
     ("Microphone noise suppression (RNNoise)", "Rauschunterdrückung des Mikrofons (RNNoise)"),
     ("Resolution", "Auflösung"),
