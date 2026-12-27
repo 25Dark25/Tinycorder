@@ -91,6 +91,13 @@
     <!-- Run from the last page of the installer, as the user, without waiting for it. -->
     <CustomAction Id="LaunchTinycorder" Directory="INSTALLFOLDER" ExeCommand="&quot;[#TinycorderExe]&quot;" Return="asyncNoWait" />
 
+    <!-- Start with Windows, which the app turns on in the registry: no longer when it is uninstalled,
+         kept by an upgrade. -->
+    <CustomAction Id="ForgetStartup" FileRef="TinycorderExe" ExeCommand="--forget-startup" Return="ignore" />
+    <InstallExecuteSequence>
+      <Custom Action="ForgetStartup" Before="RemoveFiles" Condition="REMOVE = &quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+    </InstallExecuteSequence>
+
     <UIRef Id="TinycorderUI" />
   </Package>
 

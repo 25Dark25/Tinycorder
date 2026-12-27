@@ -20,6 +20,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Windows: *Close to the system tray*, in *Settings › General*. With it on, the window's close button
   leaves Tinycorder running in the tray, recording if it was; *Exit*, in the *File* or the tray's menu,
   closes it. Thanks to @tabortao.
+- Windows: *Start with Windows*, in *Settings › General*, opens Tinycorder at sign-in in the system
+  tray, with no window. *Start when Tinycorder opens*, in *Settings › Recording*, starts the replay
+  buffer by itself. Both are off at first (#501).
 
 ### Changed
 

@@ -12,7 +12,8 @@ for pull requests that change `src/mac/`, `packaging/macos/` or `ci.yml`. None o
 required `all-tests` check, as macOS support is experimental. CI also builds the MSI, validates it (ICE) and runs `installer/test.ps1`,
 which installs it for the runner's user and checks the files, the *Tinycorder* Start menu shortcut,
 that there is no desktop shortcut by default, the *Installed apps* entry and its icon, a clean
-uninstall, an install with the desktop shortcut and an upgrade that keeps it, then an update of Obs
+uninstall, an install with the desktop shortcut and *Start with Windows* and an upgrade that keeps
+both, then an update of Obs
 Lite 1.2.0, the application's former name, and what is left of it. The `flatpak` job does the same with
 `flatpak update` (`packaging/flatpak/test-repo.sh`):
 
