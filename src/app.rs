@@ -598,10 +598,6 @@ impl App {
         if let Some(warning) = font_warning {
             app.set_status(warning, None, true);
         }
-        #[cfg(windows)]
-        if let Some(window) = app.native_window {
-            crate::platform::sys::notice_installers(window);
-        }
         // Still hidden: shown where it was, not first where the system puts a new window.
         #[cfg(windows)]
         if let (Some(window), Some(place)) = (app.native_window, app.config.window)
@@ -620,6 +616,11 @@ impl App {
         match Tray::new(&cc.egui_ctx, crate::ICON_RGBA, 64, move |c| commands.lock().unwrap().push(c)) {
             Ok(tray) => app.tray = Some(tray),
             Err(e) => app.set_status(tr!("Icono de la bandeja no disponible: {}", "Tray icon unavailable: {}", e), None, true),
+        }
+        // After the hotkeys and the tray icon: it is for their hidden windows too.
+        #[cfg(windows)]
+        if let Some(window) = app.native_window {
+            crate::platform::sys::notice_installers(window);
         }
         // Tinycorder started again: as if its tray icon were clicked.
         #[cfg(windows)]

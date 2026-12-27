@@ -42,6 +42,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   desktop session or on a virtual display. It is now shown there. Thanks to @tabortao.
 - The window no longer freezes when the recordings folder is on a network drive that does not answer.
   Thanks to @LoganHCDE.
+- Windows: running the installer during a recording and choosing *Keep Recording* no longer leaves
+  the hotkeys and the tray icon dead and the recording's time stopped, and *Exit* closes at once.
 
 ## [1.3.0] - 2026-12-24
 
