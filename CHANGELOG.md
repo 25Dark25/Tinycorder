@@ -44,6 +44,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Thanks to @LoganHCDE.
 - Windows: running the installer during a recording and choosing *Keep Recording* no longer leaves
   the hotkeys and the tray icon dead and the recording's time stopped, and *Exit* closes at once.
+- With the recorded window closed, the camera and the application whose audio is captured stay in
+  *Sources*, where they can be removed. They were still added, but not shown.
+- Windows: a camera that is not connected is said to be unplugged or turned off, not "camera not found
+  (0xFFFFFFFF)".
 
 ## [1.3.0] - 2026-12-24
 

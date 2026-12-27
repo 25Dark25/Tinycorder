@@ -2823,9 +2823,10 @@ impl App {
         ui.spacing_mut().item_spacing.y = 6.0;
         // A camera recorded by itself has only its own row: the screen is not recorded.
         let only = self.config.camera_only();
-        if !only && !self.source_row(ui, recording) {
+        // Without a screen or window (its window was closed, say), the camera and the application's
+        // sound stay listed: they are still added, and here is where they are removed.
+        if !only && !self.source_row(ui, recording) && self.config.camera.is_none() && self.config.app_audio.is_none() {
             ui.label(RichText::new(tr!("No hay ninguna fuente. Pulsa + para añadir una.", "No sources. Press + to add one.")).color(TEXT_MUTED));
-            return;
         }
         if let Some(exe) = self.config.app_audio.clone() {
             let running = self.app_audio.is_some();
@@ -7716,6 +7717,24 @@ mod tests {
         sources_pass(ctx, app, vec![egui::Event::PointerMoved(at), event(true)]);
         sources_pass(ctx, app, vec![event(false)]);
         sources_pass(ctx, app, Vec::new())
+    }
+
+    #[test]
+    fn the_camera_and_the_application_stay_listed_without_a_screen() {
+        let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
+        // As when the window being recorded is closed.
+        let mut app = test_app();
+        let ctx = test_context();
+        let listed = |app: &mut App, text: &str| {
+            sources_pass(&ctx, app, Vec::new());
+            sources_pass(&ctx, app, Vec::new()).iter().any(|(t, _)| t.contains(text))
+        };
+        assert!(listed(&mut app, "No hay ninguna fuente"));
+        app.config.app_audio = Some("game.exe".into());
+        assert!(listed(&mut app, "game.exe"), "the application cannot be removed");
+        app.config.camera = Some(CameraConfig { device: "cam".into(), name: "Cam".into(), place: Place::default(), only: false });
+        assert!(listed(&mut app, "Cam"), "the camera cannot be removed");
+        assert!(!listed(&mut app, "No hay ninguna fuente"));
     }
 
     #[test]

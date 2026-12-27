@@ -117,8 +117,8 @@ fn explain(e: &windows::core::Error) -> String {
 }
 
 fn capture_loop(device: &str, widest: u32, shared: &CameraShared, repaint: Option<&eframe::egui::Context>) -> windows::core::Result<()> {
-    let not_found = || windows::core::Error::new(windows::core::HRESULT(-1), tr!("cámara no encontrada", "camera not found"));
-    let activate = devices()?.into_iter().find(|a| link(a).as_deref() == Some(device)).ok_or_else(not_found)?;
+    // Not listed: said as when it goes away later.
+    let activate = devices()?.into_iter().find(|a| link(a).as_deref() == Some(device)).ok_or(MF_E_VIDEO_RECORDING_DEVICE_INVALIDATED)?;
     unsafe {
         let source: IMFMediaSource = activate.ActivateObject()?;
         let mut attributes = None;
@@ -277,6 +277,14 @@ mod tests {
     use windows::Win32::Media::MediaFoundation::MFCreate2DMediaBuffer;
 
     use super::*;
+
+    #[test]
+    fn a_camera_that_is_not_there_is_said_to_be_unplugged() {
+        let _language = crate::i18n::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let shared = crate::camera::Camera::start("none".into(), 1280, None).shared.clone();
+        let said = capture("none", 1280, &shared, None).unwrap_err();
+        assert!(said.starts_with(tr!("la cámara se desconectó o se desactivó", "the camera was unplugged or turned off")), "{said}");
+    }
 
     #[test]
     fn rows_outside_the_buffer_are_not_read() {
