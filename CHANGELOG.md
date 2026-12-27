@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-27
+
 ### Added
 
 - Windows: *Record Only the Camera*, in the camera's options, records a webcam or a USB capture card
@@ -20,9 +22,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Windows: *Close to the system tray*, in *Settings › General*. With it on, the window's close button
   leaves Tinycorder running in the tray, recording if it was; *Exit*, in the *File* or the tray's menu,
   closes it. Thanks to @tabortao.
+- A lower recording quality, *Low*, in Settings › Recording, for smaller files: 3 Mbit/s at 1080p60, half
+  of *Standard*. Fast motion looks worse with it. Thanks to @louisdibiasi.
 - Windows: *Start with Windows*, in *Settings › General*, opens Tinycorder at sign-in in the system
   tray, with no window. *Start when Tinycorder opens*, in *Settings › Recording*, starts the replay
-  buffer by itself. Both are off at first (#501).
+  buffer by itself, once the window or screen it records is there. Both are off at first (#501).
 
 ### Changed
 
@@ -1353,7 +1357,8 @@ changes.
 - Minimum supported Rust version: 1.95.
 - Releases ship `THIRD-PARTY-LICENSES.html` with the licenses of the bundled crates.
 
-[Unreleased]: https://github.com/25Dark25/Tinycorder/compare/v1.3.0...HEAD
+[Unreleased]: https://github.com/25Dark25/Tinycorder/compare/v1.4.0...HEAD
+[1.4.0]: https://github.com/25Dark25/Tinycorder/compare/v1.3.0...v1.4.0
 [1.3.0]: https://github.com/25Dark25/Tinycorder/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/25Dark25/Tinycorder/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/25Dark25/Tinycorder/compare/v1.0.0...v1.1.0

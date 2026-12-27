@@ -451,6 +451,14 @@ pub struct App {
     closed_to_tray: bool,
     /// Started in the tray and not shown since (see `ui`).
     never_shown: bool,
+    /// Started by itself before the saved source was there: it is selected once it is (see `catch_up`).
+    awaits_source: bool,
+    /// The replay buffer starts then too.
+    replay_waits: bool,
+    /// When `catch_up` last looked.
+    looked: Instant,
+    /// When it last saw the captured application running.
+    app_seen: Instant,
     /// Exit was asked for (File › Exit, the tray's Exit, an update): the window really closes.
     quitting: bool,
     /// A newer release, once an update check has answered.
@@ -585,6 +593,10 @@ impl App {
             hidden: false,
             closed_to_tray: false,
             never_shown: false,
+            awaits_source: false,
+            replay_waits: false,
+            looked: Instant::now(),
+            app_seen: Instant::now(),
             quitting: false,
             update: None,
             update_check: None,
@@ -652,9 +664,16 @@ impl App {
         #[cfg(target_os = "macos")]
         capture::set_listing_repaint(cc.egui_ctx.clone());
         app.pick_saved_source();
-        // The camera first: it may be what is previewed.
-        app.restart_camera(&cc.egui_ctx);
-        app.restart_preview(&cc.egui_ctx);
+        if app.closed_to_tray && app.config.camera.is_some() {
+            // As `rest` leaves them: the camera's light does not turn on at sign-in.
+            (app.system, app.resting) = (None, true);
+        } else {
+            // First: it may be what is previewed.
+            app.restart_camera(&cc.egui_ctx);
+        }
+        if !(app.closed_to_tray && app.config.camera_only()) {
+            app.restart_preview(&cc.egui_ctx);
+        }
         app.bind_hotkeys();
         if let Some(e) = hotkey_error {
             app.set_status(tr!("Atajos globales no disponibles: {}", "Global hotkeys unavailable: {}", e), None, true);
@@ -667,8 +686,17 @@ impl App {
             app.to_repair = app.config.unfinished.iter().map(|u| u.path.clone()).collect();
             app.repair_recordings();
         }
+        let by_itself = cfg!(windows) && app.config.replay_at_start;
+        app.awaits_source = (in_tray || by_itself) && !app.config.camera_only() && !app.on_saved_source();
         // Last, as if picked in the tray: why it could not start is not lost under another message.
-        if cfg!(windows) && app.config.replay_at_start {
+        if by_itself && app.awaits_source {
+            app.replay_waits = true;
+            app.announce(Status {
+                text: tr!("El búfer de repetición empezará cuando esté disponible la fuente elegida.", "The replay buffer will start when the chosen source is available.").into(),
+                file: None,
+                error: false,
+            });
+        } else if by_itself {
             app.handle_tray(&cc.egui_ctx, Action::ToggleReplay);
         }
         app
@@ -798,6 +826,53 @@ impl App {
         connected(&self.config.system_device, &self.system_devices)
     }
 
+    /// Selects the saved source, in place of the one that stands in for it, if it is there by now.
+    fn find_saved_source(&mut self, ctx: &egui::Context) -> bool {
+        if !self.on_saved_source() {
+            let label = self.config.source_label.as_deref().unwrap_or_default();
+            if saved_source(&capture::list_sources(), label).is_none() {
+                return false;
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                (self.display_gone, self.display_id, self.window_owner) = (None, None, None);
+            }
+            self.texture = None;
+            self.pick_saved_source();
+            self.restart_preview(ctx);
+        }
+        self.awaits_source = false;
+        true
+    }
+
+    /// Started by itself at sign-in, Tinycorder is there before what it records: every few seconds it
+    /// looks for the saved source, and for the application whose audio the replay buffer lacks. The
+    /// buffer starts again with it, as what a session captures is settled when it starts. If it was
+    /// closed and opened again, once nothing of before is left in the buffer: a game that crashed is
+    /// just when it is wanted.
+    fn catch_up(&mut self, ctx: &egui::Context) {
+        const EVERY: Duration = Duration::from_secs(5);
+        // Settings applies a copy of the config taken when it opened, and an update waits for no session.
+        let busy = self.settings.is_some() || self.picking_region || matches!(self.updating, Updating::Downloading(_));
+        if !cfg!(windows) || busy || self.looked.elapsed() < EVERY {
+            return;
+        }
+        self.looked = Instant::now();
+        if matches!(self.rec, RecState::Idle) && self.awaits_source {
+            if self.find_saved_source(ctx) && std::mem::take(&mut self.replay_waits) {
+                self.handle_tray(ctx, Action::ToggleReplay);
+            }
+        } else if self.config.app_audio.is_some() && self.is_replaying() && !self.is_recording() {
+            let (captured, running) = (self.captured_app(), self.running_app());
+            if captured.is_some() && running == captured {
+                self.app_seen = self.looked;
+            } else if running.is_some() && (captured.is_none() || self.app_seen.elapsed() >= Duration::from_secs(self.config.replay_seconds.into())) {
+                self.stop_replay(ctx);
+                self.handle_tray(ctx, Action::ToggleReplay);
+            }
+        }
+    }
+
     /// Whether the selected source is the saved one, and not one that stands in for it while it is
     /// not there: the saved name is what finds it once it is back. Asked before listing again.
     fn on_saved_source(&self) -> bool {
@@ -897,6 +972,7 @@ impl App {
         self.app_audio = None; // release the capture before starting it again
         let Some(kind) = running.map(InputKind::Application) else { return };
         let (_, _, gain) = self.channel(kind);
+        self.app_seen = Instant::now();
         self.app_audio = Some(Input::start(kind, None, gain, Some(self.ctx.clone())));
     }
 
@@ -1028,9 +1104,10 @@ impl App {
     /// while the window is minimized and nothing is recorded. The microphone stays open: a Bluetooth
     /// one can take seconds to open, and a recording started with a hotkey would miss the first
     /// words. So does the application's audio: closed to the notification area, the application is
-    /// only known by its capture.
+    /// only known by its capture. The camera closes only in the tray, where nobody expects it on.
     fn rest(&mut self) {
-        if self.preview.take().is_some() {
+        let camera = self.closed_to_tray && !self.is_session_active() && self.camera.take().is_some();
+        if self.preview.take().is_some() || camera {
             self.system = None;
             self.resting = true;
         }
@@ -1042,6 +1119,9 @@ impl App {
             return;
         }
         self.restart_input(InputKind::System);
+        if self.camera.is_none() {
+            self.restart_camera(ctx);
+        }
         // Nobody saw the display go meanwhile, and one that is back has another handle.
         #[cfg(not(target_os = "linux"))]
         if !self.config.camera_only() && matches!(self.selected, Some(SourceId::Monitor(m)) if !crate::platform::capture::display_connected(m)) {
@@ -1415,6 +1495,7 @@ impl App {
     }
 
     fn start_replay(&mut self, ctx: &egui::Context) {
+        self.replay_waits = false;
         if !self.start_session(ctx) {
             return;
         }
@@ -1507,6 +1588,9 @@ impl App {
         self.wake(ctx, false);
         #[cfg(not(target_os = "linux"))]
         self.find_display();
+        if self.awaits_source {
+            self.find_saved_source(ctx);
+        }
         if !self.has_source() {
             self.set_status(tr!("Añade una fuente con el botón + del panel Fuentes.", "Add a source with the + button in the Sources dock."), None, true);
             return false;
@@ -1771,8 +1855,10 @@ impl App {
         // Minimized, the capture starts again for this: its first picture comes a moment later.
         if self.resting {
             self.wake(ctx, true);
-            let until = Instant::now() + Duration::from_secs(1);
-            while self.preview.as_ref().is_some_and(|p| p.source_size().is_none() && !p.is_finished()) && Instant::now() < until {
+            // A camera takes longer to open.
+            let until = Instant::now() + Duration::from_secs(if self.camera.is_some() { 3 } else { 1 });
+            let camera_opens = || self.camera.as_ref().is_some_and(|c| !c.shared.ended() && c.shared.latest.lock().unwrap().is_none());
+            while (self.preview.as_ref().is_some_and(|p| p.source_size().is_none() && !p.is_finished()) || camera_opens()) && Instant::now() < until {
                 thread::sleep(Duration::from_millis(5));
             }
         }
@@ -2166,6 +2252,7 @@ impl App {
         }
         #[cfg(not(target_os = "linux"))]
         self.follow_display(ctx);
+        self.catch_up(ctx);
         self.camera_ended();
         self.audio_ended();
         self.cpu.update();
@@ -3759,7 +3846,7 @@ fn settings_page(ui: &mut egui::Ui, dialog: &mut SettingsDialog, system: &[Devic
                     }
                 });
                 if cfg!(windows) {
-                    setting_switch(ui, tr!("Iniciar al abrir Tinycorder", "Start when Tinycorder opens"), "", &mut c.replay_at_start);
+                    setting_switch(ui, tr!("Iniciar al abrir Tinycorder", "Start when Tinycorder opens"), tr!("Mientras está activo, la pantalla no se apaga", "While it is on, the screen does not turn off"), &mut c.replay_at_start);
                 }
             });
         }
@@ -5734,6 +5821,10 @@ mod tests {
             hidden: false,
             closed_to_tray: false,
             never_shown: false,
+            awaits_source: false,
+            replay_waits: false,
+            looked: Instant::now(),
+            app_seen: Instant::now(),
             quitting: false,
             update: None,
             update_check: None,
@@ -6711,6 +6802,130 @@ mod tests {
         app.config.absent_region = region;
         app.select_source(&test_context(), SourceId::Window(0));
         assert_eq!((app.config.region, app.config.absent_region), (None, None));
+    }
+
+    /// As at the first pass after the time between two looks.
+    #[cfg(windows)]
+    fn look_now(app: &mut App) {
+        app.looked = Instant::now().checked_sub(Duration::from_secs(5)).unwrap();
+        app.catch_up(&test_context());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_replay_buffer_waits_for_the_saved_source_and_records_no_other() {
+        let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut app = test_app();
+        app.config.system_audio = false;
+        app.config.source_label = Some("Closed — closed.exe".into());
+        app.pick_saved_source();
+        (app.awaits_source, app.replay_waits) = (true, true);
+        look_now(&mut app);
+        assert!(app.awaits_source && app.replay_waits && !app.is_session_active(), "another source is in the buffer");
+        // It is there again: any source listed will do.
+        let Some(source) = app.sources.first().cloned() else { return eprintln!("skipped, nothing to capture") };
+        app.config.source_label = Some(source.label);
+        app.selected = None;
+        look_now(&mut app);
+        assert_eq!((app.selected.is_some(), app.awaits_source, app.replay_waits), (true, false, false));
+        let Some(status) = &app.status else { return assert!(app.is_replaying(), "not started") };
+        eprintln!("skipped, the screen cannot be recorded: {}", status.text);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_replay_buffer_starts_again_with_the_application_opened_after_it() {
+        let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
+        let ctx = test_context();
+        let mut app = test_app();
+        app.config.system_audio = false;
+        let Some(opened) = capture::list_audio_apps().into_iter().next() else { return eprintln!("skipped, no application open") };
+        app.pick_saved_source();
+        app.start_replay(&ctx);
+        if !app.is_replaying() {
+            return eprintln!("skipped, the screen cannot be recorded");
+        }
+        app.config.app_audio = Some("closed.exe".into());
+        look_now(&mut app);
+        assert!(app.is_replaying() && app.captured_app().is_none());
+        app.config.app_audio = Some(opened.exe);
+        look_now(&mut app);
+        assert!(app.is_replaying() && app.captured_app().is_some(), "its sound is not in the buffer");
+        let RecState::Active { mixer, .. } = &app.rec else { unreachable!() };
+        assert!(mixer.is_some(), "the buffer has no sound");
+        // Not again for the same one: what it holds would be lost every few seconds.
+        let session = |app: &App| app.active_session().map(|s| Arc::as_ptr(&s.shared));
+        let before = session(&app);
+        look_now(&mut app);
+        assert_eq!(session(&app), before);
+    }
+
+    /// An application with a window, that this test opens and closes.
+    #[cfg(windows)]
+    fn open_application() -> std::process::Child {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let form = "Add-Type -AssemblyName System.Windows.Forms; $f = New-Object Windows.Forms.Form; $f.Text = 'Tinycorder test'; $f.WindowState = 'Minimized'; [Windows.Forms.Application]::Run($f)";
+        let child = std::process::Command::new("powershell").args(["-NoProfile", "-Command", form]).creation_flags(CREATE_NO_WINDOW).spawn().unwrap();
+        for _ in 0..100 {
+            if capture::list_audio_apps().iter().any(|a| a.pid == child.id()) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        child
+    }
+
+    /// Opens a window: `cargo test keeps_what_the_closed_application_did -- --ignored`.
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn the_replay_buffer_keeps_what_the_closed_application_did() {
+        let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
+        let ctx = test_context();
+        let mut app = test_app();
+        app.config.system_audio = false;
+        app.config.app_audio = Some("powershell.exe".into());
+        app.pick_saved_source();
+        let mut first = open_application();
+        app.start_replay(&ctx);
+        assert!(app.is_replaying(), "the screen cannot be recorded");
+        look_now(&mut app);
+        assert_eq!(app.captured_app(), Some(first.id()));
+        let session = |app: &App| app.active_session().map(|s| Arc::as_ptr(&s.shared));
+        let before = session(&app);
+        // It crashes, and is opened again at once.
+        first.kill().unwrap();
+        first.wait().unwrap();
+        let mut second = open_application();
+        look_now(&mut app);
+        let after = session(&app);
+        // Nothing of the first one is left in the buffer.
+        app.app_seen = Instant::now().checked_sub(Duration::from_secs(app.config.replay_seconds.into())).unwrap();
+        look_now(&mut app);
+        let captured = app.captured_app();
+        second.kill().unwrap();
+        second.wait().unwrap();
+        assert_eq!(after, before, "its last seconds are lost");
+        assert_eq!((app.is_replaying(), captured), (true, Some(second.id())), "its sound is not in the buffer");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn in_the_tray_the_camera_closes_until_needed() {
+        let ctx = test_context();
+        let mut app = test_app();
+        app.config.system_audio = false;
+        let place = Place { x: 0.7, y: 0.7, width: 0.2 };
+        app.config.camera = Some(CameraConfig { device: "none".into(), name: "None".into(), place, only: false });
+        app.camera = Some(Camera::start_with(|_, _| Ok(()), true, None));
+        app.rest();
+        assert!(app.camera.is_some(), "only minimized");
+        app.closed_to_tray = true;
+        app.rest();
+        assert!(app.camera.is_none() && app.resting, "its light stays on");
+        app.wake(&ctx, false);
+        assert!(app.camera.is_some(), "not in the recording");
     }
 
     #[test]
@@ -8181,6 +8396,7 @@ mod tests {
     #[test]
     fn ok_in_settings_applies_what_starts_by_itself() {
         use crate::platform::sys;
+        let _settings = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
         let mut app = test_app();
         for on in [true, false] {
             app.open_settings();

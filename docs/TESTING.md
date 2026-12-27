@@ -32,6 +32,7 @@ These are skipped by default, as they need a graphics card, the network or the k
 | `win::mf::two_recordings_at_once_have_an_encoder_each` | Of two hardware encoders open at once, the first goes on when the second is shut down. | `cargo test an_encoder_each -- --ignored` |
 | `win::mf::a_still_picture_does_not_take_the_whole_bitrate` | A picture that does not change takes less than 70 % of the bitrate after two seconds. | `cargo test --release a_still_picture -- --ignored` |
 | `win::hotkeys::another_key_held_down_is_seen` | Another key held down with push-to-talk's is seen. It presses Left Shift and F24. | `cargo test another_key_held_down -- --ignored` |
+| `app::the_replay_buffer_keeps_what_the_closed_application_did` | An application closed and opened again: the replay buffer keeps its last seconds, and starts again with its sound once they are out of it. It opens a window. | `cargo test keeps_what_the_closed_application_did -- --ignored` |
 | `update::the_latest_installer_is_downloaded_and_checked` | The latest release's installer is downloaded and matches its SHA-256; with a wrong one it is refused. | `cargo test the_latest_installer -- --ignored` |
 | `camera::resize_speed`, `capture::preview_downscale_speed` | How long scaling the webcam and the preview takes. | `cargo test --release _speed -- --ignored --nocapture` |
 
@@ -39,6 +40,45 @@ These are skipped by default, as they need a graphics card, the network or the k
 
 Capture and encoding need a GPU and a desktop session, which CI runners do not have, so they were
 checked on real machines. What was checked, and what was not:
+
+2026-12-27, a release build of version 1.4.0, before #506, Windows 11, Intel UHD with Quick Sync,
+1920x1080 at 144 Hz. Its installer run, with its windows, over the published 1.3.0; the 36 settings
+were the same afterwards, and the new version was open:
+
+| 1.3.0 was | Result |
+|---|---|
+| Open | Closed by itself, 1.4.0 installed 4.9 s after *Install* |
+| In the system tray | The same, 4.6 s |
+| Recording | It asked first. *Exit* took 24 s, the fault of 1.3.0 that this version fixes; the video is whole, 41.2 s without gaps |
+
+Asked to close by an installer, 1.4.0 closes 0.2 s after *Exit* during a recording, with the window
+open or in the tray, and after 0.1 to 0.2 s with nothing recording.
+
+Resource use against 1.3.0, portable copies with the settings of a new installation, in turn. CPU in
+millions of cycles a second:
+
+| | 1.3.0 | 1.4.0 |
+|---|---|---|
+| Window open, a window changing colour on the screen, 4 runs each | 96 to 117; 93-94 MB | 101 to 104; 93-95 MB |
+| The same, recording at 60 fps, 9 runs each | 519 on average (493 to 560); 214-217 MB | 535 on average (494 to 571); 213-217 MB |
+| Recording a still screen, 2 runs each | 398, 401 | 405, 419 |
+| Minimized, 3 runs each | 11 to 16; 71-78 MB | 10 to 14; 71-76 MB |
+| A still page of text recorded for 9 s, *Indistinguishable* quality | 995 KB | 675 KB |
+| `tinycorder.exe` | 8,095,744 bytes | 8,526,848 bytes |
+
+The difference while recording is smaller than that between two runs of the same version. No
+recording had gaps. Built without what screen readers need, `tinycorder.exe` is 311 KB smaller: most
+of the 431 KB it grew.
+
+| What was tried in 1.4.0 | Result |
+|---|---|
+| *Low* and *Standard* quality, a page of text and shapes scrolling without pause for 9 s | 3.4 and 6.4 Mbit/s, no gaps; in a frame of each, the smallest text can be read |
+| Started as at sign-in | No window seen and the focus not taken in 4 s; 42 MB and 3 ms of CPU a second, 182 MB and 122 ms with the replay buffer on |
+| The same, the window to record not open yet | Waits at 41 MB; the replay buffer started 2.7 s after opening the window, and its replay has no gaps |
+| The same, a laptop's camera recorded by itself | 38 MB with the buffer off; 187 MB with it on, and its replay has no gaps |
+| The four pages of *Settings*, the list of qualities and the *Help* menu, in Spanish | No text cut |
+
+Not verified: *Update now* (it needs the published version), a real sign-in, Windows 10.
 
 2026-12-27, *Start with Windows* and *Start when Tinycorder opens* (#502), Windows 11, a release
 build of a portable copy, its window looked at without pause for 3 s from the start:
@@ -52,6 +92,9 @@ build of a portable copy, its window looked at without pause for 3 s from the st
 | Turned on in *Settings*, and that command run | Listed in the user's `Run` key; it starts in the tray |
 | Marked as off there as Task Manager does | *Settings* shows it off; turned on again there, the mark is gone |
 | Turned off in *Settings* | Nothing left in the registry |
+| Started in the tray with the buffer on and a window as the source, not open yet (debug build) | Waits at 40 MB and 0.03 s of CPU in 8 s; the window opened, the buffer started within 3 s |
+| Started in the tray with a webcam (debug build) | Without the buffer, 0.16 s of CPU in 7 s: the camera is not open; with it, the camera is recorded |
+| The search for the source and the application, every 5 s | Under 1.5 ms each time |
 
 Not verified: a real sign-in, Windows 10.
 
