@@ -52,6 +52,9 @@ build of a portable copy, its window looked at without pause for 3 s from the st
 | Turned on in *Settings*, and that command run | Listed in the user's `Run` key; it starts in the tray |
 | Marked as off there as Task Manager does | *Settings* shows it off; turned on again there, the mark is gone |
 | Turned off in *Settings* | Nothing left in the registry |
+| Started in the tray with the buffer on and a window as the source, not open yet (debug build) | Waits at 40 MB and 0.03 s of CPU in 8 s; the window opened, the buffer started within 3 s |
+| Started in the tray with a webcam (debug build) | Without the buffer, 0.16 s of CPU in 7 s: the camera is not open; with it, the camera is recorded |
+| The search for the source and the application, every 5 s | Under 1.5 ms each time |
 
 Not verified: a real sign-in, Windows 10.
 

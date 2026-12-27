@@ -176,6 +176,8 @@ pub const TEXT: &[(&str, &str)] = &[
     ("Replay Buffer", "重播緩衝"),
     ("Maximum Replay Time", "最長重播時間"),
     ("Start when Tinycorder opens", "開啟 Tinycorder 時啟動"),
+    ("While it is on, the screen does not turn off", "啟用期間螢幕不會關閉"),
+    ("The replay buffer will start when the chosen source is available.", "所選來源可用後，重播緩衝將啟動。"),
     ("Microphone", "麥克風"),
     ("Microphone noise suppression (RNNoise)", "麥克風降噪（RNNoise）"),
     ("Resolution", "解析度"),
