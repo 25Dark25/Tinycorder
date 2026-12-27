@@ -54,6 +54,22 @@ What Windows' Restart Manager, which installers use, does to it then, asked dire
 | *Exit*: closed after | 28 s, when the installer asked again | 0.2 s, the video whole |
 | Nothing recording, open or in the tray | Closes | Closed after 0.2 s |
 
+2026-12-26 and 27, used by hand, Windows 11, Intel UHD with Quick Sync, 1920x1080, a build of the
+next version that also writes down what it does:
+
+| What was tried | Result |
+|---|---|
+| A game (Roblox) recorded for 10 min 21 s at 60 fps, replay buffer and preview on | 37,252 frames, none lost, no gaps; the sound as long as the picture and in time with it; memory steady at about 264 MB, about 12 % of one core |
+| *Save Replay* three times | 10, 31 and 30 s, no gaps |
+| The window closed to the system tray during a recording | It goes on, 24 s without gaps |
+| *Record Only the Camera*, a laptop's camera | 10 s at 1280x720, 30 pictures a second, none lost |
+| A recording of 2 min 23 s with the screen set to turn off after 1 min | It stays on, and turns off once the recording stops |
+| *Report a bug* | The text is copied and the report opens in the browser |
+| The recorded window closed, with a camera and an application's audio added | Both stay in *Sources* |
+
+Not tried by hand in this version: push-to-talk, a headset, a second screen or a USB camera unplugged
+during a recording.
+
 2026-12-26, changes by contributors together (#477, #479, #480, #482, #486, #487, #488), Windows 11,
 Intel UHD with Quick Sync, 1920x1080, a release build next to the published 1.3.0:
 
