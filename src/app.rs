@@ -853,20 +853,16 @@ impl App {
             return;
         }
         self.looked = Instant::now();
-        match self.rec {
-            RecState::Idle if self.awaits_source => {
-                if self.find_saved_source(ctx) && std::mem::take(&mut self.replay_waits) {
-                    self.handle_tray(ctx, Action::ToggleReplay);
-                }
+        if matches!(self.rec, RecState::Idle) && self.awaits_source {
+            if self.find_saved_source(ctx) && std::mem::take(&mut self.replay_waits) {
+                self.handle_tray(ctx, Action::ToggleReplay);
             }
-            RecState::Active { recording: None, replay: true, .. } if self.config.app_audio.is_some() => {
-                let running = self.running_app();
-                if running.is_some() && running != self.captured_app() {
-                    self.stop_replay(ctx);
-                    self.handle_tray(ctx, Action::ToggleReplay);
-                }
+        } else if self.config.app_audio.is_some() && self.is_replaying() && !self.is_recording() {
+            let running = self.running_app();
+            if running.is_some() && running != self.captured_app() {
+                self.stop_replay(ctx);
+                self.handle_tray(ctx, Action::ToggleReplay);
             }
-            _ => {}
         }
     }
 
@@ -8341,6 +8337,7 @@ mod tests {
     #[test]
     fn ok_in_settings_applies_what_starts_by_itself() {
         use crate::platform::sys;
+        let _settings = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
         let mut app = test_app();
         for on in [true, false] {
             app.open_settings();
