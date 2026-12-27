@@ -183,7 +183,8 @@ seen at first sight:
 - **Hidden from capture** (Windows): the Tinycorder window never appears in
   recordings or in its own preview.
 - **Starts with Windows**, if you want: *Settings › General › Start with Windows* opens it at sign-in
-  in the system tray, and *Settings › Recording* can start the replay buffer whenever it opens.
+  in the system tray, and *Settings › Recording* can start the replay buffer whenever it opens, or
+  once the window you record does. While the buffer is on, the screen does not turn off by itself.
 - **11 languages**: English, Spanish, German, French, Italian, Polish, Brazilian Portuguese,
   Russian, Japanese and Chinese (Simplified and Traditional). Brazilian Portuguese was translated by
   a user; all the others but English and Spanish are machine translations, so corrections are
