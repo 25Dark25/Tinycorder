@@ -449,6 +449,8 @@ pub struct App {
     hidden: bool,
     /// The window was closed to the tray: kept minimized and out of the taskbar until shown again.
     closed_to_tray: bool,
+    /// Started in the tray and not shown since (see `ui`).
+    never_shown: bool,
     /// Exit was asked for (File › Exit, the tray's Exit, an update): the window really closes.
     quitting: bool,
     /// A newer release, once an update check has answered.
@@ -476,7 +478,8 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>, config: Config) -> Self {
+    /// `in_tray`: the window stays in the tray until it is asked for. Only on Windows.
+    pub fn new(cc: &eframe::CreationContext<'_>, config: Config, in_tray: bool) -> Self {
         // In the background: otherwise the first recording would start more than a second late.
         #[cfg(windows)]
         crate::platform::encoder::list_hardware_encoders_early();
@@ -581,6 +584,7 @@ impl App {
             tray_commands: Arc::new(Mutex::new(Vec::new())),
             hidden: false,
             closed_to_tray: false,
+            never_shown: false,
             quitting: false,
             update: None,
             update_check: None,
@@ -617,6 +621,19 @@ impl App {
             Ok(tray) => app.tray = Some(tray),
             Err(e) => app.set_status(tr!("Icono de la bandeja no disponible: {}", "Tray icon unavailable: {}", e), None, true),
         }
+        // After the hotkeys and the tray icon: it is for their hidden windows too.
+        #[cfg(windows)]
+        if let Some(window) = app.native_window {
+            crate::platform::sys::notice_installers(window);
+            // As if it had been closed to the tray. Without an icon there, it opens as usual.
+            if in_tray && app.tray.is_some() {
+                crate::platform::sys::show_minimized(window, app.config.window.is_some_and(|w| w.maximized));
+                app.set_taskbar_button(false);
+                (app.closed_to_tray, app.hidden, app.never_shown) = (true, true, true);
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = in_tray;
         // Tinycorder started again: as if its tray icon were clicked.
         #[cfg(windows)]
         {
@@ -649,6 +666,10 @@ impl App {
         if crate::config::first_instance() {
             app.to_repair = app.config.unfinished.iter().map(|u| u.path.clone()).collect();
             app.repair_recordings();
+        }
+        // Last, as if picked in the tray: why it could not start is not lost under another message.
+        if cfg!(windows) && app.config.replay_at_start {
+            app.handle_tray(&cc.egui_ctx, Action::ToggleReplay);
         }
         app
     }
@@ -925,8 +946,9 @@ impl App {
         self.config.camera = camera;
         self.restart_camera(ctx);
         if before || self.config.camera_only() {
-            // The last picture is of the previous source.
+            // The last picture is of the previous source, and so is a region still being drawn.
             self.texture = None;
+            (self.picking_region, self.region_drag) = (false, None);
             self.restart_preview(ctx);
         }
     }
@@ -1334,8 +1356,9 @@ impl App {
     fn start_waiting_recording(&mut self, ctx: &egui::Context) {
         let Some(starting) = &self.starting else { return };
         // Start Recording pressed again would be let go as Stop, which takes its place.
+        // Out of sight, nothing is pressed in the window: egui still has what was when it was last drawn.
         let pressing = |i: &egui::InputState| i.pointer.any_down() || i.events.iter().any(|e| matches!(e, egui::Event::PointerButton { .. } | egui::Event::Key { .. }));
-        if ctx.input(pressing) {
+        if ctx.input(|i| i.viewport().visible() != Some(false) && pressing(i)) {
             return ctx.request_repaint_after(Duration::from_millis(50));
         }
         // Another folder chosen meanwhile is asked at once.
@@ -2211,6 +2234,10 @@ impl App {
     fn open_settings(&mut self) {
         self.refresh_devices();
         self.settings = Some(SettingsDialog { draft: self.config.clone(), page: SettingsPage::General, capturing: None });
+        #[cfg(windows)]
+        if let Some(dialog) = &mut self.settings {
+            dialog.draft.start_with_windows = crate::platform::sys::starts_with_windows();
+        }
         self.sync_hotkeys();
     }
 
@@ -2229,6 +2256,7 @@ impl App {
         c.hide_from_capture = new.hide_from_capture;
         c.quality = new.quality;
         c.replay_seconds = new.replay_seconds;
+        c.replay_at_start = new.replay_at_start;
         c.system_audio = new.system_audio;
         c.system_device = new.system_device;
         c.mic = new.mic;
@@ -2278,6 +2306,12 @@ impl App {
             let text = tr!("No se pudieron guardar los ajustes: {}", "Could not save the settings: {}", e);
             self.settings_error = Some(text.clone());
             self.set_status(text, None, true);
+        }
+        #[cfg(windows)]
+        if new.start_with_windows != crate::platform::sys::starts_with_windows()
+            && let Err(e) = crate::platform::sys::start_with_windows(new.start_with_windows)
+        {
+            self.set_status(tr!("No se pudieron guardar los ajustes: {}", "Could not save the settings: {}", e), None, true);
         }
     }
 
@@ -2394,18 +2428,12 @@ impl App {
                         ui.close();
                     }
                 }
-                let hint = tr!(
-                    "Abre un informe nuevo en GitHub con la versión y el sistema ya escritos.",
-                    "Opens a new report on GitHub with the version and system already filled in."
-                );
-                if ui.button(tr!("Reportar un error", "Report a bug")).on_hover_text(hint).clicked() {
-                    open_url(&crate::report::bug_report_url());
-                    ui.close();
-                }
-                let hint = tr!("Muestra los detalles que ayudan a resolver un error, para copiarlos en un informe.", "Shows the details that help to solve a bug, to copy into a report.");
-                if ui.button(tr!("Diagnóstico…", "Diagnostics…")).on_hover_text(hint).clicked() {
-                    self.open_diagnostics(ui.ctx());
-                    ui.close();
+                // Both open the same dialog, whose button goes on to the report.
+                for name in [tr!("Reportar un error", "Report a bug"), tr!("Diagnóstico…", "Diagnostics…")] {
+                    if ui.button(name).on_hover_text(diagnostics_hint()).clicked() {
+                        self.open_diagnostics(ui.ctx());
+                        ui.close();
+                    }
                 }
                 ui.separator();
                 ui.label(RichText::new(concat!("Tinycorder ", env!("CARGO_PKG_VERSION"))).small().color(TEXT_MUTED));
@@ -2822,9 +2850,10 @@ impl App {
         ui.spacing_mut().item_spacing.y = 6.0;
         // A camera recorded by itself has only its own row: the screen is not recorded.
         let only = self.config.camera_only();
-        if !only && !self.source_row(ui, recording) {
+        // Without a screen or window (its window was closed, say), the camera and the application's
+        // sound stay listed: they are still added, and here is where they are removed.
+        if !only && !self.source_row(ui, recording) && self.config.camera.is_none() && self.config.app_audio.is_none() {
             ui.label(RichText::new(tr!("No hay ninguna fuente. Pulsa + para añadir una.", "No sources. Press + to add one.")).color(TEXT_MUTED));
-            return;
         }
         if let Some(exe) = self.config.app_audio.clone() {
             let running = self.app_audio.is_some();
@@ -3228,6 +3257,7 @@ impl App {
         // also close the dialog.
         let capturing = dialog.capturing.is_some();
         let mut decision = None;
+        let mut reporting = false;
         let read = opens_for_a_screen_reader(ctx, "settings");
         let response = egui::Modal::new(egui::Id::unique("settings"))
             .frame(dialog_frame())
@@ -3237,7 +3267,7 @@ impl App {
                 ui.add_space(10.0);
                 // Fixed body size: a modal has unbounded height, so nothing may grow to fill it. What
                 // does not fit (second hotkeys, a small window) scrolls.
-                let body = (ctx.content_rect().height() - 170.0).clamp(200.0, 468.0);
+                let body = (ctx.content_rect().height() - 170.0).clamp(200.0, 496.0);
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = 16.0;
                     ui.allocate_ui_with_layout(vec2(144.0, body), Layout::top_down(Align::Min), |ui| {
@@ -3286,18 +3316,19 @@ impl App {
                         // Drawn as the status bar's update link is.
                         let text = RichText::new(tr!("Reportar un error", "Report a bug")).small().color(LINK).underline();
                         let report = clickable_text(ui, egui::Label::new(text));
-                        let hint = tr!(
-                            "Abre un informe nuevo en GitHub con la versión y el sistema ya escritos.",
-                            "Opens a new report on GitHub with the version and system already filled in."
-                        );
-                        if report.on_hover_text(hint).clicked() {
-                            open_url(&crate::report::bug_report_url());
+                        if report.on_hover_text(diagnostics_hint()).clicked() {
+                            reporting = true;
+                            // The keys pressed over it are for it.
+                            dialog.capturing = None;
                         }
                     });
                 });
             });
         if response.should_close() && decision.is_none() && !capturing {
             decision = Some(false);
+        }
+        if reporting {
+            self.open_diagnostics(ctx); // over Settings, which stays open
         }
         match decision {
             Some(true) => {
@@ -3324,6 +3355,11 @@ impl App {
         }
         if !ctx.input(|i| i.viewport().close_requested()) || self.exit_confirmed {
             return;
+        }
+        // Hidden, it would keep an installer waiting, and its files from being replaced.
+        #[cfg(windows)]
+        if crate::platform::sys::installer_closes() {
+            self.quitting = true;
         }
         // Hidden, it keeps recording (and its hotkeys and tray icon work) until Exit is picked.
         if closes_to_tray(self.config.close_to_tray, self.tray.is_some(), self.quitting, self.exit_confirmed) {
@@ -3461,12 +3497,17 @@ impl App {
                         ui.close();
                     }
                     let text = if dialog.copied { tr!("Copiado", "Copied") } else { tr!("Copiar", "Copy") };
-                    let copy = Button::new(RichText::new(text).color(Color32::WHITE)).fill(PRIMARY);
-                    let copy = ui.add(copy.min_size(vec2(92.0, 30.0)));
+                    let copy = ui.add(Button::new(text).min_size(vec2(92.0, 30.0)));
                     if dialog.copied {
                         announced(&copy);
                     }
-                    if copy.clicked() {
+                    let report = Button::new(RichText::new(tr!("Reportar un error", "Report a bug")).color(Color32::WHITE)).fill(PRIMARY);
+                    let hint = tr!("Copia este texto y abre un informe nuevo en GitHub, donde lo pegas.", "Copies this text and opens a new report on GitHub, where you paste it.");
+                    let report = ui.add(report.min_size(vec2(92.0, 30.0))).on_hover_text(hint).clicked();
+                    if report {
+                        open_url(&crate::report::bug_report_url());
+                    }
+                    if report || copy.clicked() {
                         ui.ctx().copy_text(dialog.text.clone());
                         dialog.copied = true;
                     }
@@ -3598,6 +3639,11 @@ fn renderer(cc: &eframe::CreationContext<'_>) -> Option<String> {
     Some(format!("{card}, {api}{version}"))
 }
 
+/// What *Diagnostics…* and *Report a bug* show.
+fn diagnostics_hint() -> &'static str {
+    tr!("Muestra los detalles que ayudan a resolver un error, para copiarlos en un informe.", "Shows the details that help to solve a bug, to copy into a report.")
+}
+
 /// Opens a web page in the default browser.
 fn open_url(url: &str) {
     crate::platform::sys::open_url(url);
@@ -3630,6 +3676,7 @@ fn settings_page(ui: &mut egui::Ui, dialog: &mut SettingsDialog, system: &[Devic
                 });
                 // The taskbar button can be taken away only there.
                 if cfg!(windows) {
+                    setting_switch(ui, tr!("Iniciar con Windows", "Start with Windows"), tr!("En la bandeja del sistema", "In the system tray"), &mut c.start_with_windows);
                     setting_switch(ui, tr!("Minimizar a la bandeja del sistema", "Minimize to the system tray"), "", &mut c.minimize_to_tray);
                     setting_switch(ui, tr!("Cerrar a la bandeja del sistema", "Close to the system tray"), "", &mut c.close_to_tray);
                 }
@@ -3711,6 +3758,9 @@ fn settings_page(ui: &mut egui::Ui, dialog: &mut SettingsDialog, system: &[Devic
                         c.replay_seconds = (c.replay_seconds.div_ceil(5) * 5).saturating_sub(5).max(*range.start());
                     }
                 });
+                if cfg!(windows) {
+                    setting_switch(ui, tr!("Iniciar al abrir Tinycorder", "Start when Tinycorder opens"), "", &mut c.replay_at_start);
+                }
             });
         }
         SettingsPage::Audio => {
@@ -3860,6 +3910,10 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.last_drawn = Instant::now();
         let ctx = ui.ctx().clone();
+        // eframe shows a window after its first picture, and one not shown yet cannot take the focus.
+        if std::mem::take(&mut self.never_shown) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
         let with_screen = self.update_texture(&ctx);
         self.update_camera_texture(&ctx, with_screen);
         // No lines between the parts of the window: the docks stand out by being lighter.
@@ -5679,6 +5733,7 @@ mod tests {
             tray_commands: Arc::new(Mutex::new(Vec::new())),
             hidden: false,
             closed_to_tray: false,
+            never_shown: false,
             quitting: false,
             update: None,
             update_check: None,
@@ -5960,6 +6015,17 @@ mod tests {
         };
         assert!([Some(true), None, Some(false)].map(|pressed| pass(&mut app, pressed)) == [true; 3], "started while pressed");
         assert!(!pass(&mut app, None), "still waiting once let go");
+        assert!(said(&mut app).starts_with("Añade una fuente"));
+
+        // Closed to the tray with Alt+F4: egui keeps that key for as long as the window is out of sight.
+        waiting(&mut app, &dir).send(file()).unwrap();
+        let key = egui::Event::Key { key: egui::Key::F4, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::ALT };
+        ctx.run_ui(egui::RawInput { events: vec![key], ..Default::default() }, |ui| app.poll(ui.ctx())).textures_delta.clear();
+        assert!(app.starting.is_some(), "started while pressed");
+        let mut minimized = egui::RawInput::default();
+        minimized.viewports.entry(egui::ViewportId::ROOT).or_default().minimized = Some(true);
+        let _ = ctx.run_logic(&minimized, |ctx| app.poll(ctx));
+        assert!(app.starting.is_none(), "still waiting in the tray");
         assert!(said(&mut app).starts_with("Añade una fuente"));
 
         // Another folder was chosen meanwhile: that one is asked, and the first no longer waited for.
@@ -7307,6 +7373,49 @@ mod tests {
     }
 
     #[test]
+    fn report_a_bug_in_settings_shows_the_diagnostics_first() {
+        let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
+        i18n::set(Language::English);
+        let (mut app, ctx, frame) = (test_app(), test_context(), eframe::Frame::_new_kittest());
+        // A hotkey was asked for: what is pressed over the diagnostics is not it.
+        app.settings = Some(SettingsDialog { draft: Config::default(), page: SettingsPage::Hotkeys, capturing: Some(0) });
+        let pass = |app: &mut App, events| {
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 720.0))), events, ..Default::default() };
+            let mut output = ctx.run_ui(input, |ui| {
+                app.settings_dialog(ui.ctx(), &frame);
+                app.diagnostics_dialog(ui.ctx());
+            });
+            output.textures_delta.clear(); // no renderer
+        };
+        for _ in 0..3 {
+            pass(&mut app, Vec::new());
+        }
+        let flat = dialog_shapes(&ctx, |ctx| app.settings_dialog(ctx, &frame));
+        let link = flat.iter().find_map(|s| match s {
+            egui::Shape::Text(t) if t.galley.text() == "Report a bug" => Some(t.visual_bounding_rect().center()),
+            _ => None,
+        });
+        let pos = link.expect("the link");
+        for pressed in [true, false] {
+            pass(&mut app, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE }]);
+        }
+        assert!(app.diagnostics.is_some() && app.settings.is_some(), "over Settings");
+        pass(&mut app, Vec::new());
+        for pressed in [true, false] {
+            pass(&mut app, vec![egui::Event::Key { key: egui::Key::A, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::CTRL }]);
+        }
+        assert!(app.settings.as_ref().unwrap().draft.hotkeys.record == Config::default().hotkeys.record, "a key of the diagnostics became the hotkey");
+        // Escape closes the one on top, and the next one Settings.
+        let escape = || vec![egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }];
+        pass(&mut app, escape());
+        assert!(app.diagnostics.is_none() && app.settings.is_some(), "only the diagnostics");
+        pass(&mut app, Vec::new());
+        pass(&mut app, escape());
+        assert!(app.settings.is_none());
+        i18n::set(Language::Spanish);
+    }
+
+    #[test]
     fn copy_takes_the_diagnostics_as_the_user_left_them() {
         let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
         i18n::set(Language::English);
@@ -7647,6 +7756,24 @@ mod tests {
     }
 
     #[test]
+    fn the_camera_and_the_application_stay_listed_without_a_screen() {
+        let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
+        // As when the window being recorded is closed.
+        let mut app = test_app();
+        let ctx = test_context();
+        let listed = |app: &mut App, text: &str| {
+            sources_pass(&ctx, app, Vec::new());
+            sources_pass(&ctx, app, Vec::new()).iter().any(|(t, _)| t.contains(text))
+        };
+        assert!(listed(&mut app, "No hay ninguna fuente"));
+        app.config.app_audio = Some("game.exe".into());
+        assert!(listed(&mut app, "game.exe"), "the application cannot be removed");
+        app.config.camera = Some(CameraConfig { device: "cam".into(), name: "Cam".into(), place: Place::default(), only: false });
+        assert!(listed(&mut app, "Cam"), "the camera cannot be removed");
+        assert!(!listed(&mut app, "No hay ninguna fuente"));
+    }
+
+    #[test]
     fn a_source_is_changed_by_right_clicking_it() {
         let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
         let mut app = test_app();
@@ -7694,7 +7821,9 @@ mod tests {
         let texts = click(&ctx, &mut app, row, egui::PointerButton::Secondary);
         let option = find(&texts, tr!("Grabar solo la cámara", "Record Only the Camera")).expect("the option is in the camera's menu");
         app.window_gone = Some(WindowGone { until: Instant::now(), next: Instant::now(), known: Default::default(), error: None });
+        app.picking_region = true;
         let texts = click(&ctx, &mut app, option, egui::PointerButton::Primary);
+        assert!(!app.picking_region, "a region of the screen would be drawn on the camera's picture");
         assert!(app.config.camera_only() && app.has_source());
         assert!(app.window_gone.is_none(), "a closed window is still looked for");
         assert!(find(&texts, screen).is_none(), "the screen is not recorded, but its row shows");
@@ -8046,6 +8175,22 @@ mod tests {
         let status = app.status.as_ref().expect("a status");
         assert!(status.text.contains("ajustes"), "status: {}", status.text);
         assert!(matches!(app.rec, RecState::Idle));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ok_in_settings_applies_what_starts_by_itself() {
+        use crate::platform::sys;
+        let mut app = test_app();
+        for on in [true, false] {
+            app.open_settings();
+            let mut draft = app.settings.take().unwrap().draft;
+            assert_eq!((draft.start_with_windows, draft.replay_at_start), (!on, !on), "Settings does not show what is set");
+            (draft.start_with_windows, draft.replay_at_start) = (on, on);
+            app.apply_settings(draft);
+            assert_eq!((sys::starts_with_windows(), app.config.replay_at_start), (on, on));
+        }
+        sys::clear_test_startup();
     }
 
     #[test]

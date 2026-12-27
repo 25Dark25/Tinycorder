@@ -14,13 +14,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Tinycorder can be used with a screen reader: buttons, settings and dialogs have names, and messages
   are read when they appear. Tried with NVDA on Windows. Thanks to @LoganHCDE.
 - *Help › Diagnostics…* shows what a bug report needs (versions, graphics drivers, settings, how the
-  last recording went and the last errors), to read, edit and copy. It is not saved or sent. Thanks to
+  last recording went and the last errors), to read, edit and copy. It is not saved or sent.
+  *Report a bug* opens it first, and from there the report on GitHub, to paste it into. Thanks to
   @LoganHCDE.
 - Windows: *Close to the system tray*, in *Settings › General*. With it on, the window's close button
   leaves Tinycorder running in the tray, recording if it was; *Exit*, in the *File* or the tray's menu,
   closes it. Thanks to @tabortao.
 - A lower recording quality, *Low*, in Settings › Recording, for smaller files: 3 Mbit/s at 1080p60, half
   of *Standard*. Fast motion looks worse with it. Thanks to @louisdibiasi.
+- Windows: *Start with Windows*, in *Settings › General*, opens Tinycorder at sign-in in the system
+  tray, with no window. *Start when Tinycorder opens*, in *Settings › Recording*, starts the replay
+  buffer by itself. Both are off at first (#501).
 
 ### Changed
 
@@ -43,6 +47,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   desktop session or on a virtual display. It is now shown there. Thanks to @tabortao.
 - The window no longer freezes when the recordings folder is on a network drive that does not answer.
   Thanks to @LoganHCDE.
+- Windows: running the installer during a recording and choosing *Keep Recording* no longer leaves
+  the hotkeys and the tray icon dead and the recording's time stopped, and *Exit* closes at once.
+- With the recorded window closed, the camera and the application whose audio is captured stay in
+  *Sources*, where they can be removed. They were still added, but not shown.
+- Windows: a camera that is not connected is said to be unplugged or turned off, not "camera not found
+  (0xFFFFFFFF)".
 
 ## [1.3.0] - 2026-12-24
 

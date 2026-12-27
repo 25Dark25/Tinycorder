@@ -6,9 +6,10 @@ few days.
 ## Reporting a bug
 
 Open an issue with the *Bug report* form. The version, the system, how it was installed and the
-steps that make it happen save a lot of back-and-forth. *Report a bug* at the bottom of Tinycorder's
-Settings opens the form with the version, the system and how it was installed already filled in. Security problems go privately through
-[SECURITY.md](SECURITY.md), never in a public issue.
+steps that make it happen save a lot of back-and-forth. *Report a bug*, in Tinycorder's *Help* menu
+and at the bottom of its Settings, opens the form with the version, the system and how it was
+installed already filled in, and in versions after 1.3.0 it first shows more details to paste there.
+Security problems go privately through [SECURITY.md](SECURITY.md), never in a public issue.
 
 ## Proposing a feature
 
@@ -22,8 +23,8 @@ lost on a pull request that cannot be merged.
 ## Pull requests
 
 What a pull request needs is the change, a test where one is possible, and a short description.
-I do the rest when merging: the changelog, the test list, translations you cannot do and
-measurements you cannot make.
+I do the rest when merging: the changelog, translations you cannot do and measurements you cannot
+make.
 
 - One topic per pull request. Say what changes and why, how you tested it, what you could not
   test (for example the other operating system), and in a sentence what users will notice.
@@ -36,9 +37,10 @@ measurements you cannot make.
   ```
 
   You only need to build on your own system: CI runs the same on Windows and Linux, with Rust
-  1.95 and stable, plus `cargo deny`, the MSI and the Flatpak, and in separate jobs on macOS
-  (experimental; see the README's macOS section). CI for a
-  pull request from a fork starts once I approve the run, so it can take a while.
+  1.95 and stable, plus `cargo deny`, the MSI and the Flatpak. The macOS code (experimental; see
+  the README's macOS section) is checked with clippy, and built and tested on a Mac if you change it.
+  If a macOS job says "cancelled", GitHub had no Mac free: it is not your change. Until your
+  first pull request is merged, CI starts once I approve the run, so it can take a while.
 - New behaviour comes with a test where it can be tested without a screen or a device, named
   after what it checks. Changes that only a person can check (capture, encoding, the interface)
   say what was tried by hand.
@@ -51,7 +53,7 @@ measurements you cannot make.
   fails until I add them before merging, which is expected.
 - Keep labels short: every language has to fit the same dialogs.
 - Please do not edit [CHANGELOG.md](CHANGELOG.md) or [docs/TESTING.md](docs/TESTING.md): I
-  write the changelog line from what users will notice, and list new tests.
+  write the changelog line from what users will notice, and the results of what was tried.
 - The code is not formatted with rustfmt, and `rustfmt.toml` turns formatting off so that
   `cargo fmt` and format-on-save leave it alone. Please do not reformat code you do not change.
 - New dependencies need a good reason, as they add to the size and to what has to be trusted;

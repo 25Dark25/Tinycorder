@@ -42,7 +42,12 @@ function Installed {
         Where-Object { $_.GetValue('DisplayName') -in 'Tinycorder', 'Obs Lite' }
 }
 
+# What the app writes when Start with Windows is turned on.
+$run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+function StartsWithWindows { [bool] (Get-ItemProperty $run -Name Tinycorder -ErrorAction SilentlyContinue) }
+
 function CheckRemoved {
+    Check (-not (StartsWithWindows)) 'Windows no longer starts it'
     Check (-not (Test-Path $installDir)) 'install folder removed'
     Check (-not (Test-Path $formerDir)) 'no folder with the former name left'
     Check (-not (Test-Path $startMenu)) 'Start menu shortcut removed'
@@ -72,12 +77,14 @@ CheckRemoved
 # 2. Desktop shortcut chosen; an upgrade keeps it without being asked again.
 Msiexec @('/i', "`"$Msi`"", 'DESKTOPSHORTCUT=1')
 Check ((ShortcutTarget $desktop) -eq $exe) 'desktop shortcut "Tinycorder" points to tinycorder.exe'
+Set-ItemProperty $run -Name Tinycorder -Value "`"$exe`" --tray"
 $before = (Installed).GetValue('DisplayVersion')
 Msiexec @('/i', "`"$UpgradeMsi`"")
 $after = Installed
 Check (@($after).Count -eq 1 -and $after.GetValue('DisplayVersion') -ne $before) "upgraded in place ($before -> $($after.GetValue('DisplayVersion')))"
 Check ((ShortcutTarget $desktop) -eq $exe) 'desktop shortcut kept by the upgrade'
 Check ((ShortcutTarget $startMenu) -eq $exe) 'Start menu shortcut kept by the upgrade'
+Check (StartsWithWindows) 'Start with Windows kept by the upgrade'
 Msiexec @('/x', "`"$UpgradeMsi`"")
 CheckRemoved
 

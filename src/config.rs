@@ -340,6 +340,10 @@ pub struct Config {
     pub minimize_to_tray: bool,
     /// Closing the window hides it to the tray instead of quitting; Exit in the tray's menu quits.
     pub close_to_tray: bool,
+    /// Windows starts Tinycorder at sign-in, in the tray. Windows keeps this, not the file (see
+    /// `sys::starts_with_windows`): only Settings' draft has it.
+    #[serde(skip)]
+    pub start_with_windows: bool,
     /// A desktop notification when a recording, a replay or a screenshot has been saved, or failed.
     pub notifications: bool,
     /// A screenshot also goes to the clipboard (see `capture::can_copy_pictures`).
@@ -389,6 +393,8 @@ pub struct Config {
     pub hotkeys: Hotkeys,
     /// Seconds the replay buffer keeps.
     pub replay_seconds: u32,
+    /// The replay buffer starts when Tinycorder opens. Only Windows has the setting.
+    pub replay_at_start: bool,
     /// Saved when Tinycorder closes, so the window opens again where it was.
     pub window: Option<WindowPlace>,
     /// The recordings started and not known to be finished, the newest last: repaired at start-up in
@@ -413,6 +419,7 @@ impl Default for Config {
             hide_from_capture: true,
             minimize_to_tray: false,
             close_to_tray: false,
+            start_with_windows: false,
             notifications: false,
             copy_screenshots: true,
             preview: true,
@@ -444,6 +451,7 @@ impl Default for Config {
             camera: None,
             hotkeys: Hotkeys::default(),
             replay_seconds: 20,
+            replay_at_start: false,
             window: None,
             unfinished: Vec::new(),
             last_recording: None,

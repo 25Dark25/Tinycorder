@@ -79,6 +79,21 @@ pub fn set_taskbar_button(window: isize, visible: bool) {
     }
 }
 
+/// Shows the window for the first time already minimized, without taking the focus. It is restored
+/// `maximized` or not.
+pub fn show_minimized(window: isize, maximized: bool) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowPlacement, SW_SHOWMINNOACTIVE, SetWindowPlacement, WINDOWPLACEMENT, WINDOWPLACEMENT_FLAGS, WPF_RESTORETOMAXIMIZED,
+    };
+    let hwnd = HWND(window as *mut _);
+    let mut placement = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+    if unsafe { GetWindowPlacement(hwnd, &mut placement) }.is_ok() {
+        placement.showCmd = SW_SHOWMINNOACTIVE.0 as u32;
+        placement.flags = if maximized { WPF_RESTORETOMAXIMIZED } else { WINDOWPLACEMENT_FLAGS(0) };
+        let _ = unsafe { SetWindowPlacement(hwnd, &placement) };
+    }
+}
+
 /// Keeps the window out of screen captures (ours and other programs').
 pub fn exclude_from_capture(window: isize, exclude: bool) {
     use windows::Win32::UI::WindowsAndMessaging::{SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE};
@@ -232,6 +247,75 @@ pub fn attach_console() {
     }
 }
 
+/// Tinycorder's name there and in Task Manager.
+const STARTUP_NAME: windows::core::PCWSTR = windows::core::w!("Tinycorder");
+
+/// Where Windows keeps what it starts at sign-in, for this user.
+fn startup() -> String {
+    // Each test has its own, and none touches the user's.
+    if cfg!(test) {
+        return format!("Software\\tinycorder-test-{}-{:?}", std::process::id(), std::thread::current().id());
+    }
+    "Software\\Microsoft\\Windows\\CurrentVersion".to_owned()
+}
+
+/// The keys there of what it starts, and of what was turned off in Task Manager.
+fn startup_keys() -> [windows::core::HSTRING; 2] {
+    let startup = startup();
+    [format!("{startup}\\Run").into(), format!("{startup}\\Explorer\\StartupApproved\\Run").into()]
+}
+
+/// Removes what a test wrote.
+#[cfg(test)]
+pub fn clear_test_startup() {
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RegDeleteTreeW};
+    unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, &windows::core::HSTRING::from(startup())) }.ok().unwrap();
+}
+
+/// What Windows runs at sign-in to start this copy.
+fn startup_command() -> Option<String> {
+    Some(format!("\"{}\" --tray", std::env::current_exe().ok()?.display()))
+}
+
+/// Whether Windows has this copy, and not one in another folder, to start at sign-in.
+fn in_startup() -> bool {
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
+    let mut text = [0u16; 1024];
+    let mut bytes = size_of_val(&text) as u32;
+    let read = unsafe { RegGetValueW(HKEY_CURRENT_USER, &startup_keys()[0], STARTUP_NAME, RRF_RT_REG_SZ, None, Some(text.as_mut_ptr().cast()), Some(&mut bytes)) };
+    // The length read counts the ending zero.
+    read.is_ok() && startup_command().is_some_and(|command| String::from_utf16_lossy(&text[..(bytes as usize / 2).saturating_sub(1)]).eq_ignore_ascii_case(&command))
+}
+
+/// Whether this copy starts at sign-in: not when it was turned off in Task Manager or in Windows'
+/// Settings, which leave it listed and mark it with an odd first byte.
+pub fn starts_with_windows() -> bool {
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_BINARY, RegGetValueW};
+    let mut mark = [0u8; 12];
+    let mut bytes = mark.len() as u32;
+    let read = unsafe { RegGetValueW(HKEY_CURRENT_USER, &startup_keys()[1], STARTUP_NAME, RRF_RT_REG_BINARY, None, Some(mark.as_mut_ptr().cast()), Some(&mut bytes)) };
+    in_startup() && !(read.is_ok() && mark[0] & 1 == 1)
+}
+
+/// Has Windows start this copy at sign-in, in the tray, or no longer. Another copy that it starts
+/// gives way to this one, and is otherwise left as it is.
+pub fn start_with_windows(on: bool) -> windows::core::Result<()> {
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RegDeleteKeyValueW, RegSetKeyValueW};
+    if !on && !in_startup() {
+        return Ok(());
+    }
+    let [run, approved] = startup_keys();
+    if on {
+        let command = windows::core::HSTRING::from(startup_command().unwrap_or_default());
+        unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, &run, STARTUP_NAME, REG_SZ.0, Some(command.as_ptr().cast()), (command.len() as u32 + 1) * 2) }.ok()?;
+    } else {
+        unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, &run, STARTUP_NAME) }.ok()?;
+    }
+    // Turned off there before, it would stay off. Missing, it is on.
+    let _ = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, &approved, STARTUP_NAME) };
+    Ok(())
+}
+
 /// The event another start of Tinycorder sets to bring back this one's window; 0 when none.
 static SHOW_EVENT: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 static EXITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -239,10 +323,11 @@ static EXITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::n
 static SHOW_WAITER: std::sync::Mutex<Option<std::thread::JoinHandle<()>>> = std::sync::Mutex::new(None);
 
 /// Whether this is the only Tinycorder running with the settings at `settings`. Started again while
-/// one runs (hidden in the tray, say), it asks that one to show its window and returns `false`.
+/// one runs (hidden in the tray, say), it asks that one to show its window, if `show`, and returns
+/// `false`.
 /// A portable copy, with its own settings, runs on its own. When the event cannot be made, both
 /// run, as before.
-pub fn single_instance(settings: Option<&Path>) -> bool {
+pub fn single_instance(settings: Option<&Path>, show: bool) -> bool {
     use std::sync::atomic::Ordering;
     use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError};
     use windows::Win32::System::Threading::{CreateEventW, SetEvent};
@@ -253,7 +338,9 @@ pub fn single_instance(settings: Option<&Path>) -> bool {
     let Ok(event) = (unsafe { CreateEventW(None, false, false, &name) }) else { return true };
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
         unsafe {
-            let _ = SetEvent(event);
+            if show {
+                let _ = SetEvent(event);
+            }
             let _ = CloseHandle(event);
         }
         return false;
@@ -299,6 +386,45 @@ pub fn stop_show_requests() {
         let _ = waiter.join();
     }
     let _ = unsafe { CloseHandle(event) };
+}
+
+/// An installer has asked the window to close (see `notice_installers`).
+static INSTALLER_CLOSES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Notices when an installer that replaces Tinycorder's files asks `window` to close: Windows then
+/// sends it `WM_CLOSE`, as its close button does, but says so first.
+///
+/// It sends that to every window of the program, and the hidden ones that the hotkeys, the tray
+/// icon and the window's own repaints work through would be gone, with a recording the user chose
+/// to go on with: they stay open. Called on their thread, once they are there.
+pub fn notice_installers(window: isize) {
+    use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+    use windows::Win32::System::Threading::GetCurrentThreadId;
+    use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
+    use windows::Win32::UI::WindowsAndMessaging::{ENDSESSION_CLOSEAPP, EnumThreadWindows, WM_CLOSE, WM_ENDSESSION};
+    use windows::core::BOOL;
+    unsafe extern "system" fn listen(window: HWND, message: u32, ends: WPARAM, why: LPARAM, _: usize, _: usize) -> LRESULT {
+        if message == WM_ENDSESSION && ends.0 != 0 && why.0 as u32 & ENDSESSION_CLOSEAPP != 0 {
+            INSTALLER_CLOSES.store(true, std::sync::atomic::Ordering::Release);
+        }
+        unsafe { DefSubclassProc(window, message, ends, why) }
+    }
+    unsafe extern "system" fn stay(window: HWND, message: u32, w: WPARAM, l: LPARAM, _: usize, _: usize) -> LRESULT {
+        if message == WM_CLOSE { LRESULT(0) } else { unsafe { DefSubclassProc(window, message, w, l) } }
+    }
+    unsafe extern "system" fn each(window: HWND, main: LPARAM) -> BOOL {
+        if window.0 as isize != main.0 {
+            let _ = unsafe { SetWindowSubclass(window, Some(stay), 1, 0) };
+        }
+        true.into()
+    }
+    let _ = unsafe { SetWindowSubclass(HWND(window as *mut _), Some(listen), 1, 0) };
+    let _ = unsafe { EnumThreadWindows(GetCurrentThreadId(), Some(each), LPARAM(window)) };
+}
+
+/// Whether an installer has asked the window to close since this was last called.
+pub fn installer_closes() -> bool {
+    INSTALLER_CLOSES.swap(false, std::sync::atomic::Ordering::AcqRel)
 }
 
 /// Opens `dir` in Explorer.
@@ -852,6 +978,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_installer_that_closes_the_window_is_told_from_signing_out() {
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, ENDSESSION_CLOSEAPP, ENDSESSION_LOGOFF, IsWindow, SendMessageW, WINDOW_EX_STYLE, WM_CLOSE, WM_ENDSESSION, WS_POPUP};
+        use windows::core::w;
+        // Never shown.
+        let new = || unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("test"), WS_POPUP, 0, 0, 10, 10, None, None, None, None) }.unwrap();
+        let (window, hidden) = (new(), new());
+        notice_installers(window.0 as isize);
+        let sent = |message, ends, why: u32| {
+            unsafe { SendMessageW(window, message, Some(WPARAM(ends)), Some(LPARAM(why as i32 as isize))) };
+            installer_closes()
+        };
+        assert!(!sent(WM_ENDSESSION, 1, ENDSESSION_LOGOFF), "signing out");
+        assert!(!sent(WM_ENDSESSION, 0, ENDSESSION_CLOSEAPP), "called off");
+        assert!(sent(WM_ENDSESSION, 1, ENDSESSION_CLOSEAPP));
+        assert!(!installer_closes(), "said once");
+        assert!(!sent(WM_CLOSE, 0, 0), "the close button");
+        assert!(!unsafe { IsWindow(Some(window)) }.as_bool(), "it closes");
+        unsafe { SendMessageW(hidden, WM_CLOSE, None, None) };
+        assert!(unsafe { IsWindow(Some(hidden)) }.as_bool(), "the ones it works through stay");
+        let _ = unsafe { DestroyWindow(hidden) };
+    }
+
+    #[test]
     fn a_driver_version_reads_as_in_device_manager() {
         assert_eq!(driver_version((30 << 48) | (101 << 16) | 1298), "30.0.101.1298");
         assert_eq!(driver_version(i64::from_be_bytes([0, 32, 0, 0, 0, 15, 0x17, 0xCE])), "32.0.15.6094");
@@ -898,18 +1048,54 @@ mod tests {
     fn a_second_start_shows_the_first_window_until_it_closes() {
         let dir = std::env::temp_dir().join(format!("tinycorder-instance-{}", std::process::id()));
         let (settings, portable) = (dir.join("settings.json"), dir.join("portable").join("settings.json"));
-        assert!(single_instance(Some(&settings)));
+        assert!(single_instance(Some(&settings), true));
         let (tx, rx) = std::sync::mpsc::channel();
         on_show_request(move || tx.send(()).unwrap());
+        // Started again by Windows, at sign-in: the first stays as it is.
+        assert!(!single_instance(Some(&settings), false));
+        assert!(rx.recv_timeout(std::time::Duration::from_millis(200)).is_err(), "asked to show at sign-in");
         // Started again with the same settings (any case of the path): the first is asked to show.
-        assert!(!single_instance(Some(&PathBuf::from(settings.to_string_lossy().to_ascii_uppercase()))));
+        assert!(!single_instance(Some(&PathBuf::from(settings.to_string_lossy().to_ascii_uppercase())), true));
         rx.recv_timeout(std::time::Duration::from_secs(2)).expect("the first one was not asked to show");
         // Closing: a start from then on runs, rather than asking a window about to go.
         stop_show_requests();
-        assert!(single_instance(Some(&settings)), "a start while the first one closes did not run");
+        assert!(single_instance(Some(&settings), true), "a start while the first one closes did not run");
         assert!(rx.try_recv().is_err(), "the closing one was asked to show");
         // A portable copy has its own settings: it runs beside it.
-        assert!(single_instance(Some(&portable)));
+        assert!(single_instance(Some(&portable), true));
+    }
+
+    #[test]
+    fn windows_starts_this_copy_only_while_it_is_on() {
+        use windows::Win32::System::Registry::{HKEY_CURRENT_USER, REG_BINARY, REG_SZ, RRF_RT_REG_SZ, RegGetValueW, RegSetKeyValueW};
+        let [run, approved] = startup_keys();
+        let mark = |first: u8| {
+            let bytes = [first, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, &approved, STARTUP_NAME, REG_BINARY.0, Some(bytes.as_ptr().cast()), 12) }.ok().unwrap();
+        };
+        assert!(!starts_with_windows());
+        start_with_windows(true).unwrap();
+        assert!(starts_with_windows());
+        // Turned off in Task Manager, and on again there.
+        mark(3);
+        assert!(!starts_with_windows());
+        mark(2);
+        assert!(starts_with_windows());
+        // Turned off there, and on again here.
+        mark(3);
+        start_with_windows(true).unwrap();
+        assert!(starts_with_windows());
+        start_with_windows(false).unwrap();
+        assert!(!starts_with_windows() && !in_startup());
+        // A copy in another folder is not this one, and is left alone.
+        let other = windows::core::HSTRING::from("\"C:\\other\\tinycorder.exe\" --tray");
+        unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, &run, STARTUP_NAME, REG_SZ.0, Some(other.as_ptr().cast()), (other.len() as u32 + 1) * 2) }.ok().unwrap();
+        assert!(!starts_with_windows());
+        start_with_windows(false).unwrap();
+        let mut bytes = 0;
+        let kept = unsafe { RegGetValueW(HKEY_CURRENT_USER, &run, STARTUP_NAME, RRF_RT_REG_SZ, None, None, Some(&mut bytes)) };
+        assert!(kept.is_ok(), "the other copy no longer starts");
+        clear_test_startup();
     }
 
     #[test]

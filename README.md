@@ -4,14 +4,13 @@
 [![OpenSSF Scorecard](https://api.securityscorecards.dev/projects/github.com/25Dark25/Tinycorder/badge)](https://scorecard.dev/viewer/?uri=github.com/25Dark25/Tinycorder)
 
 Lightweight screen recorder for Windows and Linux (macOS experimental): on Windows a single ~8 MB
-`.exe`, on Linux a ~4 MB Flatpak, with no bundled browser. It does one thing, record, and leaves out
-streaming, scenes and plugins, which would need a much larger program.
+`.exe`, on Linux a ~4 MB Flatpak. It does one thing, record, and leaves out streaming, scenes and
+plugins.
 
 On Windows, recording 1080p60 with audio takes about 200 MB of memory and 1.5 % of the CPU
 ([how it was measured](#resource-use)).
 
-**Website and downloads: <https://25dark25.github.io/Tinycorder/>** (in the same 11 languages as the
-app)
+**Website and downloads: <https://25dark25.github.io/Tinycorder/>**
 
 <img src="docs/images/main-window.png" alt="Tinycorder recording: the preview, the Sources, Audio Mixer and Controls docks, and the timer" width="838">
 
@@ -58,10 +57,11 @@ app)
      a build from source needs; see [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
 2. On Windows, SmartScreen may warn the first time, as the files have no Windows code signature yet.
    They are signed with OpenPGP instead: [check your download](#verifying-a-release), then choose
-   *More info* and *Run anyway*.
+   *More info* and *Run anyway*. The installer shows an unknown publisher for the same reason.
 3. Press *Start Recording*, or `Ctrl+Alt+R`. By default it records the main display and desktop
-   audio at 60 fps to your *Videos* folder. The microphone is off at first; turn it on with its
-   switch in the *Audio Mixer*. On Linux, most desktops first ask which screen or window to share.
+   audio at 60 fps, native resolution and medium quality to your *Videos* folder. The microphone is
+   off at first; turn it on with its switch in the *Audio Mixer*. On Linux, most desktops first ask
+   which screen or window to share.
 
 ## Requirements
 
@@ -71,13 +71,12 @@ app)
 > Code) and then built and tested as described there.
 
 - **Windows** 10 version 2004 or later, or Windows 11. The N and KN editions need the Media Feature
-  Pack to record (*Settings › Optional features*). A user reports hours of recording on Windows 10
-  22H2 without problems.
+  Pack to record (*Settings › Optional features*).
 - **Linux**: Flatpak and PipeWire, and either a desktop with the screen-sharing portal (GNOME, KDE
   Plasma and most Wayland desktops) or an X11 session, such as Cinnamon, MATE or Xfce on Linux Mint.
   Tested: GNOME 50 on Wayland (Ubuntu 26.04, in a virtual machine) with the x264 software encoder,
   COSMIC (Pop!_OS 24.04) with Intel VA-API, and Linux Mint 22.3 Cinnamon on X11 in a virtual
-  machine.
+  machine. Not tested: KDE Plasma, GNOME on X11, AMD, and recording with NVENC.
 - **macOS** 14 or later: experimental, built from source only; see [macOS](#macos-experimental) for
   what was and was not tested.
 - **A GPU with a working driver** (NVIDIA, Intel or AMD). Its hardware H.264 encoder is used;
@@ -97,56 +96,30 @@ app)
 <summary>How it was measured</summary>
 
 On a laptop with an Intel Core i7-13620H (16 threads) and an RTX 4060 GPU, encoding on its Intel
-integrated GPU, without a webcam; your numbers will vary. The CPU is a share of all 16 threads.
+integrated GPU, without a webcam. The CPU is a share of all 16 threads.
 
 - **Windows 11**: private memory, idle on a still screen and recording with Quick Sync with the
-  window open. About 15 MB of the recording figure is the converted frames the encoder is reading;
-  if it briefly falls behind, up to about 22 MB more is set aside so that it does not drop frames.
+  window open.
 - **Linux**: the Flatpak on Pop!_OS 24.04 (COSMIC, Wayland), recording the whole screen with VA-API;
-  memory is the proportional set size (PSS) of every process in the Flatpak's sandbox. With VA-API
-  (Intel, AMD) each frame stays on the GPU, as on Windows. With NVENC or a software encoder it is
-  still copied and converted on the CPU, which costs more.
+  memory is the proportional set size (PSS) of every process in the Flatpak's sandbox. NVENC or a
+  software encoder costs more, as each frame is copied and converted on the CPU.
 
 </details>
 
 ## Interface
 
 A dark window with everything in view, in the system's language (change it in *Settings ›
-General*):
+General*): the preview on top and, below it, *Sources*, *Audio Mixer* and *Controls*. What is not
+seen at first sight:
 
-- **Preview** on top, with a thin red frame while recording, yellow while paused. Right-click it to take
-  a screenshot, or untick *Enable Preview* to stop drawing it: with something moving on the screen,
-  Tinycorder then uses about a third less CPU while the window is open.
-- **Sources**: *+ Add Source*, in the dock's title, adds a display, a window, the sound of one
-  application or a webcam. Click a source (or right-click it) for its options: capture the cursor,
-  *Stretch to 16:9* to fill the 16:9 frame with a narrower source, *Select Region…* or *Vertical
-  Region 9:16…* (with a region selected, Stretch does nothing), or remove the application audio or
-  the webcam. On Windows, the webcam's options also have *Record Only the Camera*.
-- **Audio Mixer**: each channel has a stereo meter that holds its peaks, a mute button (also while
-  recording) and a volume slider in dB: 100 % in the middle, up to +12 dB for a quiet source. The
-  slider moves only when dragged by its handle, and a double click goes back to 100 %. The
-  microphone is off at first: its switch turns it on, and off again.
-- **Controls**: *Start Recording*, in blue; while recording, *Stop* with the elapsed time and a
-  pause button. Below, the replay buffer's switch (with a *Save Replay* button while it runs),
-  *Screenshot*, *Recordings* (opens their folder) and *Settings*. Closing Tinycorder while it records
-  asks first; the recording is then stopped and saved.
-- **Settings**:
-  - *General*: language, notifications, copying screenshots to the clipboard, preview FPS and, on
-    Windows, minimize or close to tray, hide Tinycorder from capture and update check at start-up.
-  - *Recording*: folder, resolution, FPS and quality, with how much a minute takes; replay buffer
-    time, with the memory it needs; separate audio tracks.
-  - *Audio*: devices, microphone noise suppression.
-  - *Hotkeys*: click a field and press the combination.
-- **Status bar**: messages (a saved file with *Open* and *Show in folder* links), CPU usage,
-  dropped frames and, while recording, the recording's size and the free space on its disk, in
-  yellow below 5 GB. The window title shows the elapsed time too.
-- **File** menu: *Take Screenshot*, *Show Recordings*, *Export Settings* (see
-  [Configuration](#configuration)) and *Exit*. **Help** menu: *Check for updates…* (Windows),
-  *Report a bug*, *Diagnostics…* (what helps to solve a bug, to read and copy into a report) and the
-  version.
-- **System tray icon**: grey when idle, in colour while recording, half transparent while only the
-  replay buffer runs. Its menu has the recording, replay and screenshot actions; a left click shows
-  the window.
+- Right-click the preview to take a screenshot, or to untick *Enable Preview*: with something moving
+  on the screen, Tinycorder then uses about a third less CPU while the window is open.
+- Click a source for its options, such as the cursor, a region or *Stretch to 16:9*, which fills the
+  16:9 frame with a narrower source (with a region selected, it does nothing).
+- The volume sliders go up to +12 dB for a quiet source; a double click goes back to 100 %.
+- The system tray icon is grey when idle, in colour while recording and half transparent while only
+  the replay buffer runs. Its menu has the recording, replay and screenshot actions; a left
+  click shows the window.
 
 ## Features
 
@@ -171,7 +144,7 @@ General*):
   as dropped frames. 120 is for screens of 120 Hz or more; sizes that H.264 cannot take at 120,
   such as 4K, are recorded at 60.
 - **Screenshots** as full-resolution PNG, with the region and webcam applied, also copied to the
-  clipboard, to paste them anywhere.
+  clipboard.
 - **Sharp preview**, legible also for text, at 5 fps (up to 30 in *Settings › General*, which
   uses more CPU). The webcam in the preview follows the same rate. Recordings are not affected.
 
@@ -181,17 +154,16 @@ General*):
   the volume at those moments instead of letting it distort, and the mixer says so.
 - **Application audio** (Windows 10 version 2004 or later): the sound of a single application (and
   its child processes), e.g. a game without Discord, as its own mixer channel. Desktop audio then
-  leaves that application out, so it is heard once.
+  leaves that application out.
 - **Separate audio tracks** for editing (*Settings › Recording*, off by default): each source on its
   own track at its volume (Desktop Audio, Microphone, then the application), and the mix as the last
-  track, which is what players play. Each extra track is another AAC encoder (192 kbps).
+  track, which is what players play.
 - **Microphone noise suppression** with RNNoise.
 
 ### Recording
 
 - **H.264 + AAC in MP4**, which plays everywhere, with the GPU's hardware encoder (NVENC, Quick Sync
-  or AMF on Windows), or a software encoder if the GPU has none. A keyframe every 2 s; BT.709
-  colours, signalled in the file.
+  or AMF on Windows), or a software encoder if the GPU has none.
 - **Recordings survive a crash**: if Tinycorder or the PC stops mid-recording (a crash, a power cut),
   the file keeps all but the last fraction of a second, and the next time Tinycorder starts it turns
   that file into a regular MP4.
@@ -210,33 +182,25 @@ General*):
   application, and each can have a second combination.
 - **Hidden from capture** (Windows): the Tinycorder window never appears in
   recordings or in its own preview.
+- **Starts with Windows**, if you want: *Settings › General › Start with Windows* opens it at sign-in
+  in the system tray, and *Settings › Recording* can start the replay buffer whenever it opens.
 - **11 languages**: English, Spanish, German, French, Italian, Polish, Brazilian Portuguese,
   Russian, Japanese and Chinese (Simplified and Traditional). Brazilian Portuguese was translated by
   a user; all the others but English and Spanish are machine translations, so corrections are
-  welcome: each is one file in [src/i18n/](src/i18n/). Without a system font for Japanese or
-  Chinese, Tinycorder shows in English and says why.
+  welcome: each is one file in [src/i18n/](src/i18n/).
 - **Update notice** (Windows): at start-up it asks GitHub for the latest release and, if there is a
-  newer one, says so. Nothing is downloaded unless asked; *Settings › General* turns it off.
-  - *Update now*, in a copy installed with the installer, downloads the new installer, checks it
-    against its SHA-256 published by GitHub, closes, installs it and opens again. Not while
-    recording or while the replay buffer runs.
-  - The portable version links to the [website](https://25dark25.github.io/Tinycorder/), to download
-    the new zip.
-  - *Don't remind me* stops the dialog until the next release; *Help › Check for updates…* checks
-    again at any time.
+  newer one, says so; *Settings › General* turns it off. Nothing is downloaded unless asked. *Update
+  now*, in a copy installed with the installer, downloads the new one, checks it against its SHA-256
+  published by GitHub and installs it; the portable version links to the website.
 
 ## Linux
-
-The same interface and recordings, with what Linux desktops allow:
 
 - **Screen or window**: *Sources › + Add Source › Screen or Window Capture…* asks the desktop, which
   shows its sharing dialog. With *Remember this decision* ticked it asks only once; choosing the
   source again asks again. Works on Wayland and X11 (through PipeWire).
 - **Display Capture on X11**: in an X11 session each monitor is listed in *Sources › + Add Source ›
   Display Capture* and read directly, without a dialog, also where the desktop has no screen-sharing
-  portal (Cinnamon, MATE, Xfce). It is the first source on a new installation there. X11 does
-  not say when the picture changes, so it is read at the recording's frame rate, and at the
-  preview's while not recording.
+  portal (Cinnamon, MATE, Xfce). It is the first source on a new installation there.
 - **Global hotkeys** go through the desktop, which keeps them: Tinycorder proposes its combinations
   and GNOME asks to confirm them; they can be changed in the system's keyboard settings.
   Push-to-talk needs a desktop that tells when a shortcut is let go; otherwise the
@@ -245,8 +209,9 @@ The same interface and recordings, with what Linux desktops allow:
 - **Encoding** with GStreamer: VA-API (Intel/AMD) or NVENC if the GPU has them, otherwise x264.
   With VA-API the desktop's frames go to the encoder without leaving the GPU, the region and the
   webcam included.
-- **Not on Linux**: application audio, minimizing or closing to the tray, hiding Tinycorder from capture (Wayland
-  cannot keep a window out of a capture) and the update notice. So a capture of the whole screen
+- **Not on Linux**: application audio, starting with the system or with the replay buffer on,
+  minimizing or closing to the tray, hiding Tinycorder from capture (Wayland cannot keep a window
+  out of a capture) and the update notice. So a capture of the whole screen
   shows Tinycorder, with its preview inside itself; capture a window instead, or minimize Tinycorder
   while recording. Screenshots are copied to the clipboard on X11 only.
 - **Privacy**: the Flatpak has no network access. It can use the display, the GPU, the sound
@@ -288,7 +253,8 @@ repaired after a crash.
   versions.
 - **Permissions**: the first capture asks for *Screen Recording* (*System Settings › Privacy &
   Security*); macOS then wants Tinycorder opened again.
-- **Not on macOS yet**: *Stretch to 16:9*, minimizing or closing to the tray, hiding Tinycorder from capture (a
+- **Not on macOS yet**: *Stretch to 16:9*, starting with the system or with the replay buffer on,
+  minimizing or closing to the tray, hiding Tinycorder from capture (a
   capture of the whole display shows Tinycorder; capture a window instead, or minimize it),
   push-to-talk on a key alone and the update notice.
 
@@ -304,26 +270,18 @@ that file to go back to the defaults.
 | Linux, other builds (such as the Arch package) | `~/.config/tinycorder` |
 | macOS | `~/Library/Application Support/tinycorder` |
 
-The defaults: main display, cursor captured, desktop audio on, microphone off, 60 fps, native
-resolution, medium quality, output to the *Videos* folder, hotkeys `Ctrl+Alt+R` and `Ctrl+Alt+P`,
-Tinycorder hidden from capture, notifications off, screenshots copied to the clipboard, preview on,
-update check on, 20 s replay buffer.
-
-*File › Export Settings* saves a copy of the settings in use wherever you choose, as a backup or
-to take them to another copy of Tinycorder. To make the portable version fully portable, for example
-on a USB drive, save it as `settings.json` next to its `tinycorder.exe` (the portable version opens
-that folder in the save window). From its next start, that copy keeps its settings there and leaves
-`%APPDATA%` alone. Without that file nothing changes. The folder must be one Tinycorder can write to,
-so not *Program Files*.
+*File › Export Settings* saves a copy of the settings in use wherever you choose, as a backup or to
+take them to another copy of Tinycorder. To make the portable version fully portable, for example on
+a USB drive, save it as `settings.json` next to its `tinycorder.exe`. From its next start, that copy
+keeps its settings there and leaves `%APPDATA%` alone. The folder must be one Tinycorder can write
+to, so not *Program Files*.
 
 With *Show notifications* on (*Settings › General*), a notification says when a recording, a replay
 or a screenshot has been saved or could not be, and when the replay buffer stopped by itself. On
-Windows the app then registers its name for notifications in
+Windows, the recording and replay buffer hotkeys also show a small notice at the top of the screen,
+kept out of every capture. For notifications the app registers its name there in
 `HKCU\Software\Classes\AppUserModelId\io.github.25Dark25.Tinycorder`; uninstalling removes it, and
-with the portable version it can be deleted by hand. On Windows, a hotkey that starts or stops the
-recording or the replay buffer, or that could not do what it was pressed for (with the reason),
-also shows a small notice at the top of the screen for two seconds, kept out of every capture (a
-notification there would end up in a recording of the screen).
+with the portable version it can be deleted by hand.
 
 Recordings are named after their start time (`2026-10-16 13-45-02.mp4`), and replays and screenshots
 likewise (`Replay 2026-10-16 13-45-02.mp4`, `Screenshot 2026-10-16 13-45-02.png`), in the language
@@ -362,18 +320,13 @@ of the interface.
   does all the work, and a slow one may lose frames. A lower *Resolution* or *FPS* helps.
 - Push-to-talk can also be Ctrl, Alt, Shift or Caps Lock alone; while it is, Tinycorder is told of
   every key press (it looks only at that key), as Windows has no other way to watch a key alone.
-  The key still does what it does in Windows: Caps Lock turns capitals on and off, Alt let go by
-  itself selects the menu of the program in front, and Shift can bring up Sticky Keys or Filter
-  Keys. On Left Ctrl, push-to-talk turns on about 40 ms late: Tinycorder waits to tell it from AltGr.
+  The key still does what it does in Windows, such as Caps Lock turning capitals on.
 - With desktop audio set to a specific output device (not *Default*), desktop audio still includes
   the application captured on its own, so that application is heard twice. The application is
   chosen among applications with a window and found again by executable name; if it starts after
   Tinycorder, its audio is picked up when the recording starts.
 - Minimize or close to tray keeps the window minimized and removes its taskbar button (a hidden window would
   stop handling hotkeys); it still appears in Alt+Tab.
-- Neither the executable nor the installer has an Authenticode signature (they are signed with
-  OpenPGP instead), so Windows SmartScreen may warn before running them the first time and the
-  installer shows an unknown publisher.
 - The installer is per user: each Windows account that wants Tinycorder installs it. Uninstalling
   keeps the settings in `%APPDATA%\tinycorder`.
 
@@ -385,17 +338,12 @@ of the interface.
   Tinycorder. To keep its settings, run this before you open Tinycorder:
   `cp -r ~/.var/app/io.github._25Dark25.ObsLite ~/.var/app/io.github._25Dark25.Tinycorder`
 - A folder outside *Videos* can only be chosen with *Browse*, which grants access to it.
-- Tested on GNOME in a virtual machine without a GPU, where the window is drawn in software (about
-  6 % of a CPU core while idle and silent, more while the meters move), and on COSMIC with Intel
-  VA-API. KDE Plasma, GNOME on X11, AMD and recording with NVENC have not been tested.
-- Cinnamon, MATE and Xfce (Linux Mint and others) have no screen-sharing or global-shortcuts
-  portal: the screen is captured with *Display Capture* (X11), but windows cannot be captured on
-  their own and hotkeys do not work there; the status bar says so. Seen on Linux Mint 22.3
-  Cinnamon in a virtual machine.
-- COSMIC (Pop!_OS 24.04): its screen-sharing portal crashes now and then (a COSMIC bug).
-  Tinycorder shares the screen again by itself; a recording keeps going, with the picture frozen
-  for under a second. COSMIC has no global-shortcuts portal yet, so hotkeys do not work there (the
-  status bar says so at start-up).
+- Cinnamon, MATE and Xfce (Linux Mint and others) have no portals for screen sharing or global
+  shortcuts: use *Display Capture* (X11); windows cannot be captured on their own and hotkeys do not
+  work there.
+- COSMIC (Pop!_OS 24.04) has no global-shortcuts portal yet, so hotkeys do not work there. Its
+  screen-sharing portal crashes now and then: a recording keeps going, with the picture frozen for
+  under a second.
 
 ## Verifying a release
 
@@ -437,10 +385,9 @@ gh attestation verify tinycorder-<version>-portable-windows-x64.zip --owner 25Da
 It names the repository each file was built in: up to 1.3.0 by the name it had then,
 `25Dark25/ObsLite`.
 
-Releases after 0.9.9 also have that attestation as a file, `tinycorder-<version>.sigstore.json`,
-to verify without asking GitHub for it (add `--bundle tinycorder-<version>.sigstore.json` to the
-command above), and an SBOM in CycloneDX format for each system (`*.cdx.json`): the crates
-compiled into the program, with their versions, licenses and hashes.
+Releases after 0.9.9 also have that attestation as a file (`tinycorder-<version>.sigstore.json`, for
+`--bundle`) and, for each system, a list of the crates compiled into the program (an SBOM in
+CycloneDX format, `*.cdx.json`).
 
 `gpg` ships with [Gpg4win](https://gpg4win.org/) and with Git for Windows.
 
@@ -505,6 +452,4 @@ the installer, the website and how the code is organised. Before a pull request,
 ## License
 
 [MIT](LICENSE). Each release also ships `THIRD-PARTY-LICENSES.html` with the licenses of the crates
-compiled into `tinycorder.exe`, generated with
-[cargo-about](https://github.com/EmbarkStudios/cargo-about) (`cargo about generate --locked --fail
-about.hbs -o THIRD-PARTY-LICENSES.html`).
+compiled into the program.
