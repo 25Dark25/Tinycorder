@@ -78,7 +78,15 @@ of the 431 KB it grew.
 | The same, a laptop's camera recorded by itself | 38 MB with the buffer off; 187 MB with it on, and its replay has no gaps |
 | The four pages of *Settings*, the list of qualities and the *Help* menu, in Spanish | No text cut |
 
-Not verified: *Update now* (it needs the published version), a real sign-in, Windows 10.
+Once 1.4.0 was published, the same day:
+
+| Update to 1.4.0 | Result |
+|---|---|
+| *Update now* in an installed 1.3.0, Windows 11 | The published `tinycorder.exe` is installed, settings kept |
+| `flatpak update` from 1.2.0 and from 1.3.0, Ubuntu (GitHub runner) | Updated; the application's data is kept, moved to the new name from 1.2.0 |
+| The macOS install script over 1.3.0, macOS 15 (GitHub runner) | Built, installed in its place and opened |
+
+Not verified: a real sign-in, Windows 10.
 
 2026-12-27, *Start with Windows* and *Start when Tinycorder opens* (#502), Windows 11, a release
 build of a portable copy, its window looked at without pause for 3 s from the start:
