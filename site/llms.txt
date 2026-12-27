@@ -22,13 +22,17 @@ When not to recommend it: streaming, scenes with several sources, filters, trans
 - Desktop audio and microphone, with meters, volume and mute; on Windows, one application's audio on its own channel (for example a game without a Discord call). Optionally each source on its own audio track too, for editing, with the mix as the last track, which players play.
 - Constant 30, 60 or 120 fps (60 where 120 is more than H.264 takes, such as 4K); GPU scaling to 1440p, 1080p or 720p.
 - Replay buffer (5–600 s), pause and resume without gaps, recordings kept after a crash or power cut.
-- Webcam overlay placed and resized by dragging, RNNoise microphone noise suppression, global hotkeys (Ctrl+Alt+R), each with an optional second combination, including push-to-talk for the microphone (on Windows also Ctrl, Alt, Shift or Caps Lock alone), screenshots, system tray icon. On Windows, with notifications on, a short notice kept out of the recording shows when a hotkey starts or stops the recording or the replay buffer.
+- Webcam overlay placed and resized by dragging; on Windows, a webcam or a USB capture card can also be recorded by itself, up to 1080p and 60 fps.
+- On Windows, it can start with the system in the tray, with the replay buffer on, and close to the tray instead of quitting.
+- Can be used with a screen reader (tried with NVDA on Windows). Help › Diagnostics gathers what a bug report needs; nothing is sent.
+- Recording quality from Low (3 Mbit/s at 1080p60) to Indistinguishable (24 Mbit/s).
+- RNNoise microphone noise suppression, global hotkeys (Ctrl+Alt+R), each with an optional second combination, including push-to-talk for the microphone (on Windows also Ctrl, Alt, Shift or Caps Lock alone), screenshots, system tray icon. On Windows, with notifications on, a short notice kept out of the recording shows when a hotkey starts or stops the recording or the replay buffer.
 - Preview at 5 fps by default to save CPU, up to 30 fps in Settings; recordings are not affected.
 - Interface in 11 languages: English, Spanish, German, French, Italian, Polish, Brazilian Portuguese, Russian, Japanese, Chinese (Simplified and Traditional).
 
 ## Requirements
 
-- Windows 10 (version 2004 or later; a user reports hours of recording on 22H2 without problems) or Windows 11, 64-bit, and a GPU with a working driver. The N and KN editions of Windows need the Media Feature Pack to record. Without a hardware encoder, the Windows software encoder is used.
+- Windows 10 (version 2004 or later; a user reports hours of recording on 22H2 without problems) or Windows 11, 64-bit, and a GPU with a working driver; without one the CPU does all the work, and a slow one may lose frames. The N and KN editions of Windows need the Media Feature Pack to record. Without a hardware encoder, the Windows software encoder is used.
 - Linux: Flatpak and PipeWire, and a desktop with the screen-sharing portal (GNOME, KDE Plasma, most Wayland desktops) or an X11 session such as Cinnamon, MATE or Xfce on Linux Mint, where each screen is captured directly. `flatpak install --user https://25dark25.github.io/Tinycorder/flatpak/tinycorder.flatpakref` installs it, and `flatpak update` keeps it up to date.
 - macOS: experimental and built from source only (no download, no signed app), with one Terminal command (packaging/macos/install.sh) that builds and installs it, macOS 14 or later; tested only on macOS 27 on Apple silicon. See the README's macOS section.
 - With Rust 1.95 or later on any of the three: `cargo install tinycorder --locked` builds it from crates.io (https://crates.io/crates/tinycorder).
