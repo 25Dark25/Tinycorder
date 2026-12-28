@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Linux: during a recording, or while the replay buffer is on, the screen no longer turns off and the
+  computer no longer goes to sleep by themselves.
+
 ## [1.4.0] - 2026-12-27
 
 ### Added

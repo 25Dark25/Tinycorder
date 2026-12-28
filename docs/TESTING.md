@@ -41,6 +41,32 @@ These are skipped by default, as they need a graphics card, the network or the k
 Capture and encoding need a GPU and a desktop session, which CI runners do not have, so they were
 checked on real machines. What was checked, and what was not:
 
+2026-12-28, the screen kept on while recording on Linux, Linux Mint 22.3 with Cinnamon (X11) in a
+virtual machine, the screen saver set to come after 20 s and nobody touching the desktop:
+
+| What was tried | Result |
+|---|---|
+| A recording of 58 s with version 1.1.0 | The screen saver covers the screen after 20 s |
+| A recording of 40 s with the change | No screen saver; it comes back once the recording ends |
+| Ten recordings in a row | The desktop is asked in all ten, and let go after each |
+| The window open with only its preview, then the replay buffer on and off | Asked only while the buffer is on |
+| Tinycorder ended by a crash with the buffer on | Let go |
+
+Not verified: Wayland desktops, a computer about to sleep.
+
+The same day and place, *Take Screenshot* on X11: the clipboard has the same pixels as the file, also
+once Tinycorder is closed.
+
+2026-12-28, the replay buffer full, the published 1.4.0, Windows 11, Intel UHD with Quick Sync,
+1920x1080 at 60 fps, *High* quality, moving noise over the whole screen so that the video takes all
+the bitrate it may:
+
+| | 20 s | 2 min |
+|---|---|---|
+| Private memory: buffer off, full, at most while saving | 65, 229, 229 MB | 66, 377, 399 MB |
+| Buffer turned off again | 121 MB | 121 MB |
+| The saved replay | 20.8 s, 31 MB, no gaps | 121.9 s, 179 MB, no gaps |
+
 2026-12-27, a release build of version 1.4.0, before #506, Windows 11, Intel UHD with Quick Sync,
 1920x1080 at 144 Hz. Its installer run, with its windows, over the published 1.3.0; the 36 settings
 were the same afterwards, and the new version was open:

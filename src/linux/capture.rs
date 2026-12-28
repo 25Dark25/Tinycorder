@@ -345,6 +345,8 @@ impl Session {
             .spawn({
                 let (shared, stop, asking) = (shared.clone(), stop.clone(), asking.clone());
                 move || {
+                    // While it records, or keeps the replay buffer.
+                    let _awake = opts.record.is_some().then(portal::Awake::new).flatten();
                     let result = match monitor {
                         Some(monitor) => screen(monitor, opts, &shared, &stop),
                         None => run(opts, &shared, &stop, &asking),
