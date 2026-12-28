@@ -304,7 +304,7 @@ fn white_level(name: &[u16; 32]) -> Option<f32> {
     (white.header.adapterId, white.header.id) = (path.targetInfo.adapterId, path.targetInfo.id);
     let read = unsafe { DisplayConfigGetDeviceInfo(&mut white.header) };
     // In thousandths of 80 nits.
-    (read == 0 && white.SDRWhiteLevel > 0).then(|| white.SDRWhiteLevel as f32 / 1000.0)
+    (read == 0 && white.SDRWhiteLevel > 0).then_some(white.SDRWhiteLevel as f32 / 1000.0)
 }
 
 fn create_device(adapter: &IDXGIAdapter1) -> windows::core::Result<(ID3D11Device, ID3D11DeviceContext)> {
