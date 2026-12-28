@@ -4,8 +4,9 @@
 
 use std::collections::HashMap;
 use std::os::fd::OwnedFd;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+use ashpd::PortalError;
 use ashpd::desktop::screencast::{
     CursorMode, OpenPipeWireRemoteOptions, Screencast, SelectSourcesOptions, SourceType, StartCastOptions,
 };
@@ -44,27 +45,41 @@ fn token_path() -> Option<PathBuf> {
     Some(dirs::config_dir()?.join("tinycorder").join("screencast-token"))
 }
 
-/// Whether `text` can be a restore token, which are UUIDs. The portal refuses anything else, such
-/// as a file cut short by a power cut, and would do so every time; without one it asks the user.
-fn is_token(text: &str) -> bool {
-    text.len() == 36 && text.bytes().enumerate().all(|(i, b)| if matches!(i, 8 | 13 | 18 | 23) { b == b'-' } else { b.is_ascii_hexdigit() })
+/// The restore token in the file at `path`. A power cut can leave the file full of zeros, which
+/// D-Bus closes the connection for; whether anything else is a token is for the portal to say.
+fn saved_token(path: &Path) -> Option<String> {
+    std::fs::read_to_string(path).ok().filter(|t| !t.contains('\0'))
+}
+
+/// Tells the portal what to offer, and `token`, to skip the dialog. The portal refuses one that is
+/// not written as its own are (a file cut short, or a token of a newer portal: they were UUIDs
+/// before xdg-desktop-portal 1.22.1), and would do so every time; without it, it asks the user.
+async fn select_sources(proxy: &Screencast, session: &Session<Screencast>, cursor: CursorMode, token: Option<&str>) -> Result<(), ashpd::Error> {
+    let select = |token: Option<&str>| {
+        let options = SelectSourcesOptions::default()
+            .set_cursor_mode(cursor)
+            .set_sources(SourceType::Monitor | SourceType::Window)
+            .set_multiple(false)
+            .set_restore_token(token)
+            .set_persist_mode(PersistMode::ExplicitlyRevoked);
+        proxy.select_sources(session, options)
+    };
+    match select(token).await {
+        Err(ashpd::Error::Portal(PortalError::InvalidArgument(_))) if token.is_some() => select(None).await?,
+        selected => selected?,
+    };
+    Ok(())
 }
 
 /// Asks the portal for a stream; shows the dialog unless an earlier choice can be restored.
 pub fn start(cursor: bool) -> Result<Cast, String> {
-    let token = token_path().and_then(|p| std::fs::read_to_string(p).ok()).filter(|t| is_token(t));
+    let token = token_path().and_then(|p| saved_token(&p));
     let result = pollster::block_on(async {
         let proxy = Screencast::new().await?;
         let session = proxy.create_session(CreateSessionOptions::default()).await?;
         let closed = closed_signal(proxy.connection(), &session).await?;
         let cursor = if cursor { CursorMode::Embedded } else { CursorMode::Hidden };
-        let options = SelectSourcesOptions::default()
-            .set_cursor_mode(cursor)
-            .set_sources(SourceType::Monitor | SourceType::Window)
-            .set_multiple(false)
-            .set_restore_token(token.as_deref())
-            .set_persist_mode(PersistMode::ExplicitlyRevoked);
-        proxy.select_sources(&session, options).await?;
+        select_sources(&proxy, &session, cursor, token.as_deref()).await?;
         let streams = proxy.start(&session, None, StartCastOptions::default()).await?.response()?;
         let node = streams.streams().first().map(|s| s.pipe_wire_node_id());
         let new_token = streams.restore_token().map(str::to_owned);
@@ -168,17 +183,36 @@ const IDLE: u32 = 8;
 #[cfg(test)]
 mod tests {
     use std::io::{BufRead, BufReader};
-    use std::process::{Command, Stdio};
+    use std::process::{Child, Command, Stdio};
 
     use super::*;
 
+    /// A session bus of the test's own, for a pretend portal; it ends with the test, also with one
+    /// that fails.
+    struct Bus(Child);
+
+    impl Drop for Bus {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// Such a bus and its address.
+    fn own_bus() -> Option<(Bus, String)> {
+        let bus = Command::new("dbus-daemon").args(["--session", "--nofork", "--print-address"]).stdout(Stdio::piped()).spawn();
+        let Ok(bus) = bus else {
+            eprintln!("skipped, no dbus-daemon");
+            return None;
+        };
+        let (mut bus, mut address) = (Bus(bus), String::new());
+        BufReader::new(bus.0.stdout.take().unwrap()).read_line(&mut address).unwrap();
+        Some((bus, address))
+    }
+
     #[test]
     fn a_recording_asks_to_stay_awake_until_it_ends() {
-        // A session bus of the test's own, and on it a pretend portal.
-        let bus = Command::new("dbus-daemon").args(["--session", "--nofork", "--print-address"]).stdout(Stdio::piped()).spawn();
-        let Ok(mut bus) = bus else { return eprintln!("skipped, no dbus-daemon") };
-        let mut address = String::new();
-        BufReader::new(bus.stdout.take().unwrap()).read_line(&mut address).unwrap();
+        let Some((_bus, address)) = own_bus() else { return };
         let builder = || zbus::connection::Builder::address(address.trim()).unwrap();
         pollster::block_on(async {
             let portal = builder().name("org.freedesktop.portal.Desktop").unwrap().build().await.unwrap();
@@ -213,15 +247,71 @@ mod tests {
             let told = calls.next().await.unwrap();
             leaves(&told, awake).await;
         });
-        let _ = bus.kill();
-        let _ = bus.wait();
     }
 
     #[test]
-    fn a_token_cut_short_is_not_used() {
-        assert!(is_token("5f1c2b1e-0a4d-4f6b-9c3a-1b2d3e4f5a6b"));
-        for cut in ["", "5f1c2b1e-0a4d", "5f1c2b1e-0a4d-4f6b-9c3a-1b2d3e4f5a6\0", "5f1c2b1e_0a4d_4f6b_9c3a_1b2d3e4f5a6b"] {
-            assert!(!is_token(cut), "{cut:?}");
+    fn the_portal_decides_whether_a_token_is_one() {
+        type Options = HashMap<String, zvariant::OwnedValue>;
+        let Some((_bus, address)) = own_bus() else { return };
+        let builder = || zbus::connection::Builder::address(address.trim()).unwrap();
+        let new_token = "Vq3_x0aZ9bYc7dXe5fWg1h";
+        pollster::block_on(async {
+            let portal = builder().name("org.freedesktop.portal.Desktop").unwrap().build().await.unwrap();
+            let mut calls = MessageStream::from(&portal).filter_map(async |m| m.ok().filter(|m| m.message_type() == message::Type::MethodCall)).boxed_local();
+            let mut tokens = Vec::new();
+            // Takes one token and refuses all others; notes the ones it was given.
+            let pretend = async {
+                while let Some(call) = calls.next().await {
+                    let header = call.header();
+                    let options: Options = match header.member().unwrap().as_str() {
+                        "CreateSession" => call.body().deserialize().unwrap(),
+                        "SelectSources" => call.body().deserialize::<(OwnedObjectPath, Options)>().unwrap().1,
+                        _ => {
+                            portal.reply_error(&header, "org.freedesktop.DBus.Error.Failed", &"no such thing").await.unwrap();
+                            continue;
+                        }
+                    };
+                    let text = |key: &str| options.get(key).map(|v| String::try_from(v.clone()).unwrap());
+                    let sender = header.sender().unwrap();
+                    let own = |kind: &str, token: String| format!("/org/freedesktop/portal/desktop/{kind}/{}/{token}", sender[1..].replace('.', "_"));
+                    let mut results = HashMap::new();
+                    if let Some(token) = text("session_handle_token") {
+                        results.insert("session_handle", zvariant::Value::from(own("session", token)));
+                    } else {
+                        let token = text("restore_token");
+                        tokens.push(token.clone());
+                        if token.is_some_and(|t| t != new_token) {
+                            portal.reply_error(&header, "org.freedesktop.portal.Error.InvalidArgument", &"Restore token is not valid").await.unwrap();
+                            continue;
+                        }
+                    }
+                    let request = OwnedObjectPath::try_from(own("request", text("handle_token").unwrap())).unwrap();
+                    portal.reply(&header, &request).await.unwrap();
+                    portal.emit_signal(Some(sender.as_str()), &request, "org.freedesktop.portal.Request", "Response", &(0u32, results)).await.unwrap();
+                }
+            };
+            let app = async {
+                let proxy = Screencast::with_connection(builder().build().await.unwrap()).await.unwrap();
+                for token in [Some(new_token), Some("5f1c2b1e-0a4d"), Some(""), None] {
+                    let session = proxy.create_session(CreateSessionOptions::default()).await.unwrap();
+                    select_sources(&proxy, &session, CursorMode::Hidden, token).await.unwrap();
+                }
+            };
+            futures_util::future::select(std::pin::pin!(pretend), std::pin::pin!(app)).await;
+            let given: Vec<_> = tokens.iter().map(Option::as_deref).collect();
+            // The one it takes once, and each it refuses followed by none.
+            assert_eq!(given, [Some(new_token), Some("5f1c2b1e-0a4d"), None, Some(""), None, None]);
+        });
+    }
+
+    #[test]
+    fn a_token_file_full_of_zeros_is_not_used() {
+        let path = std::env::temp_dir().join(format!("tinycorder-token-{}", std::process::id()));
+        for (text, token) in [("Vq3_x0aZ9bYc7dXe5fWg1h", Some("Vq3_x0aZ9bYc7dXe5fWg1h")), ("\0\0\0\0", None)] {
+            std::fs::write(&path, text).unwrap();
+            assert_eq!(saved_token(&path).as_deref(), token);
         }
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(saved_token(&path), None);
     }
 }
