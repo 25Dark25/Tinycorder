@@ -2,6 +2,7 @@
 //! PipeWire stream of just that. The choice is remembered (a restore token) until the user
 //! picks again, so later sessions start without the dialog.
 
+use std::collections::HashMap;
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 
@@ -118,9 +119,95 @@ pub fn forget() {
     }
 }
 
+/// Keeps the screen on, and the computer from sleeping, while it lives: desktops turn both off when
+/// nobody touches them, and a screen that is off is recorded black or as a frozen picture.
+pub struct Awake(Option<zbus::Connection>);
+
+impl Awake {
+    /// Asks the Inhibit portal. The desktop holds to it for as long as the connection it was asked
+    /// on, so this one is its own and even a crash ends it. `None` without a session bus.
+    pub fn new() -> Option<Self> {
+        Self::on(zbus::connection::Builder::session().ok()?)
+    }
+
+    fn on(bus: zbus::connection::Builder) -> Option<Self> {
+        let connection = pollster::block_on(async {
+            let connection = bus.build().await?;
+            // Cinnamon refuses a request that does not say whose it is. In Flatpak the portal
+            // knows, and refuses to be told: no matter.
+            let options = HashMap::<&str, zvariant::Value>::new();
+            connection.send(&request("org.freedesktop.host.portal.Registry", "Register", &(super::APP_ID, options))?).await?;
+            let options = HashMap::from([("reason", zvariant::Value::from("Recording the screen"))]);
+            // The first is the window it is asked for: none.
+            connection.send(&request("org.freedesktop.portal.Inhibit", "Inhibit", &("", SUSPEND | IDLE, options))?).await?;
+            zbus::Result::Ok(connection)
+        });
+        Some(Self(Some(connection.ok()?)))
+    }
+}
+
+impl Drop for Awake {
+    fn drop(&mut self) {
+        if let Some(connection) = self.0.take() {
+            let _ = pollster::block_on(connection.close());
+        }
+    }
+}
+
+/// What the Inhibit portal is asked to keep from happening.
+const SUSPEND: u32 = 4;
+const IDLE: u32 = 8;
+
+/// A call to a portal that is not waited for: one that is slow, or missing, must not hold up the
+/// recording.
+fn request<B: serde::Serialize + zvariant::DynamicType>(interface: &str, method: &str, body: &B) -> zbus::Result<zbus::Message> {
+    zbus::Message::method_call("/org/freedesktop/portal/desktop", method)?
+        .destination("org.freedesktop.portal.Desktop")?
+        .interface(interface)?
+        .with_flags(message::Flags::NoReplyExpected)?
+        .build(body)
+}
+
 #[cfg(test)]
 mod tests {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+
     use super::*;
+
+    #[test]
+    fn a_recording_asks_to_stay_awake_until_it_ends() {
+        // A session bus of the test's own, and on it a portal that only listens.
+        let bus = Command::new("dbus-daemon").args(["--session", "--nofork", "--print-address"]).stdout(Stdio::piped()).spawn();
+        let Ok(mut bus) = bus else { return eprintln!("skipped, no dbus-daemon") };
+        let mut address = String::new();
+        BufReader::new(bus.stdout.take().unwrap()).read_line(&mut address).unwrap();
+        let builder = || zbus::connection::Builder::address(address.trim()).unwrap();
+        pollster::block_on(async {
+            let portal = builder().name("org.freedesktop.portal.Desktop").unwrap().build().await.unwrap();
+            let mut calls = MessageStream::from(&portal).filter_map(async |m| m.ok().filter(|m| m.message_type() == message::Type::MethodCall)).boxed_local();
+            let awake = Awake::on(builder()).expect("a connection");
+            let told = calls.next().await.unwrap();
+            assert_eq!(told.header().member().unwrap().as_str(), "Register");
+            assert_eq!(told.body().deserialize::<(String, HashMap<String, zvariant::OwnedValue>)>().unwrap().0, super::super::APP_ID);
+            let asked = calls.next().await.unwrap();
+            assert_eq!(asked.header().member().unwrap().as_str(), "Inhibit");
+            let (window, what, _): (String, u32, HashMap<String, zvariant::OwnedValue>) = asked.body().deserialize().unwrap();
+            assert_eq!((window.as_str(), what), ("", SUSPEND | IDLE));
+            // The desktop forgets the request when who made it leaves the bus.
+            let who = asked.header().sender().unwrap().to_owned();
+            let desktop = zbus::fdo::DBusProxy::new(&portal).await.unwrap();
+            assert!(desktop.name_has_owner(who.clone().into()).await.unwrap());
+            drop(awake);
+            let left = std::time::Instant::now();
+            while desktop.name_has_owner(who.clone().into()).await.unwrap() {
+                assert!(left.elapsed().as_secs() < 5, "still asking");
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        });
+        let _ = bus.kill();
+        let _ = bus.wait();
+    }
 
     #[test]
     fn a_token_cut_short_is_not_used() {
