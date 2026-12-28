@@ -11,6 +11,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Linux: during a recording, or while the replay buffer is on, the screen no longer turns off and the
   computer no longer goes to sleep by themselves.
+- Linux: on desktops with xdg-desktop-portal 1.22.1 or later, the dialog to choose the screen or window
+  is no longer shown for every recording: the choice is remembered again (#515). Thanks to @El3ubid and
+  @n3vzery.
 
 ## [1.4.0] - 2026-12-27
 
