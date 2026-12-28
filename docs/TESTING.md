@@ -41,6 +41,21 @@ These are skipped by default, as they need a graphics card, the network or the k
 Capture and encoding need a GPU and a desktop session, which CI runners do not have, so they were
 checked on real machines. What was checked, and what was not:
 
+2026-12-28, the colours of a screen in HDR, Windows 11, Intel UHD with Quick Sync, 1920×1080 at 144 Hz.
+This screen has no HDR: a build changed for the test took its pictures as those of a screen in HDR
+(16-bit floating point), with white at the brightness given. 16 patches of known colours, read from
+screenshots:
+
+| Step | Result |
+|---|---|
+| The screen and a window, as always (8-bit) | Every patch exact |
+| The same as 16-bit pictures, white at 80 nits | Within 1 of 255 of what was calculated: exact up to about 231, white 243 |
+| The screen with white at 200 nits | Every patch as calculated |
+| Self-test 7 s at 1080p60, 3 runs each, alternating | 16-bit: 167 MB at most, 8.9 % of the graphics card's 3D engine; 8-bit: 149 MB, 6.9 %. CPU time the same within what it varies |
+
+Not verified: a real screen in HDR, HDR games, HDR turned on or off during a recording, and other
+graphics cards.
+
 2026-12-28, the screen kept on while recording on Linux, Linux Mint 22.3 with Cinnamon (X11) in a
 virtual machine, the screen saver set to come after 20 s and nobody touching the desktop:
 

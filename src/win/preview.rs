@@ -36,13 +36,21 @@ float4 ps(float4 pos : SV_Position) : SV_Target {
 }
 ";
 
-/// A 16-bit floating point desktop picture (linear light, 1 = white) as the screen shows it in
-/// 8 bits: brighter than white is white, and the sRGB curve. Drawn with `vs` above.
+/// A 16-bit floating point desktop picture (linear light, `white` = white) as the screen shows it
+/// in 8 bits, with the sRGB curve. What is brighter than `knee` (1 = white) is eased towards white,
+/// all three colours alike so that none turns into another. Drawn with `vs` above.
 #[cfg(test)]
 const CONVERT_HLSL: &str = r"
 Texture2D<float4> src : register(t0);
+cbuffer Levels : register(b0) { float white; float knee; };
 float4 ps(float4 pos : SV_Position) : SV_Target {
-    float3 c = saturate(src.Load(int3(pos.xy, 0)).rgb);
+    float3 c = clamp(src.Load(int3(pos.xy, 0)).rgb, 0, 65504) / white;
+    float most = max(c.r, max(c.g, c.b));
+    if (most > knee) {
+        float over = (most - knee) / (1 - knee);
+        c *= (knee + (1 - knee) * over / (1 + over)) / most;
+    }
+    c = saturate(c);
     return float4(c <= 0.0031308 ? c * 12.92 : 1.055 * pow(c, 1 / 2.4) - 0.055, 1);
 }
 ";
@@ -329,28 +337,59 @@ impl Smaller {
 
 /// `CONVERT_HLSL` compiled (`ps` as ps_4_0), as `PS` is.
 const CONVERT_PS: &[u8] = &[
-    68, 88, 66, 67, 3, 22, 137, 83, 174, 174, 155, 231, 47, 46, 166, 202, 254, 72, 234, 51,
-    1, 0, 0, 0, 72, 3, 0, 0, 5, 0, 0, 0, 52, 0, 0, 0, 164, 0, 0, 0,
-    216, 0, 0, 0, 12, 1, 0, 0, 204, 2, 0, 0, 82, 68, 69, 70, 104, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 28, 0, 0, 0, 0, 4, 255, 255,
-    0, 1, 0, 0, 64, 0, 0, 0, 60, 0, 0, 0, 2, 0, 0, 0, 5, 0, 0, 0,
+    68, 88, 66, 67, 40, 255, 187, 8, 166, 116, 219, 139, 95, 129, 251, 175, 87, 105, 24, 34,
+    1, 0, 0, 0, 180, 5, 0, 0, 5, 0, 0, 0, 52, 0, 0, 0, 52, 1, 0, 0,
+    104, 1, 0, 0, 156, 1, 0, 0, 56, 5, 0, 0, 82, 68, 69, 70, 248, 0, 0, 0,
+    1, 0, 0, 0, 104, 0, 0, 0, 2, 0, 0, 0, 28, 0, 0, 0, 0, 4, 255, 255,
+    0, 1, 0, 0, 205, 0, 0, 0, 92, 0, 0, 0, 2, 0, 0, 0, 5, 0, 0, 0,
     4, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0, 1, 0, 0, 0, 13, 0, 0, 0,
-    115, 114, 99, 0, 77, 105, 99, 114, 111, 115, 111, 102, 116, 32, 40, 82, 41, 32, 72, 76,
-    83, 76, 32, 83, 104, 97, 100, 101, 114, 32, 67, 111, 109, 112, 105, 108, 101, 114, 32, 49,
-    48, 46, 49, 0, 73, 83, 71, 78, 44, 0, 0, 0, 1, 0, 0, 0, 8, 0, 0, 0,
-    32, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0,
-    15, 3, 0, 0, 83, 86, 95, 80, 111, 115, 105, 116, 105, 111, 110, 0, 79, 83, 71, 78,
-    44, 0, 0, 0, 1, 0, 0, 0, 8, 0, 0, 0, 32, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 15, 0, 0, 0, 83, 86, 95, 84,
-    97, 114, 103, 101, 116, 0, 171, 171, 83, 72, 68, 82, 184, 1, 0, 0, 64, 0, 0, 0,
-    110, 0, 0, 0, 88, 24, 0, 4, 0, 112, 16, 0, 0, 0, 0, 0, 85, 85, 0, 0,
+    96, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 115, 114, 99, 0, 76, 101, 118, 101,
+    108, 115, 0, 171, 96, 0, 0, 0, 2, 0, 0, 0, 128, 0, 0, 0, 16, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 176, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0,
+    2, 0, 0, 0, 184, 0, 0, 0, 0, 0, 0, 0, 200, 0, 0, 0, 4, 0, 0, 0,
+    4, 0, 0, 0, 2, 0, 0, 0, 184, 0, 0, 0, 0, 0, 0, 0, 119, 104, 105, 116,
+    101, 0, 171, 171, 0, 0, 3, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    107, 110, 101, 101, 0, 77, 105, 99, 114, 111, 115, 111, 102, 116, 32, 40, 82, 41, 32, 72,
+    76, 83, 76, 32, 83, 104, 97, 100, 101, 114, 32, 67, 111, 109, 112, 105, 108, 101, 114, 32,
+    49, 48, 46, 49, 0, 171, 171, 171, 73, 83, 71, 78, 44, 0, 0, 0, 1, 0, 0, 0,
+    8, 0, 0, 0, 32, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 3, 0, 0, 0,
+    0, 0, 0, 0, 15, 3, 0, 0, 83, 86, 95, 80, 111, 115, 105, 116, 105, 111, 110, 0,
+    79, 83, 71, 78, 44, 0, 0, 0, 1, 0, 0, 0, 8, 0, 0, 0, 32, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 15, 0, 0, 0,
+    83, 86, 95, 84, 97, 114, 103, 101, 116, 0, 171, 171, 83, 72, 68, 82, 148, 3, 0, 0,
+    64, 0, 0, 0, 229, 0, 0, 0, 89, 0, 0, 4, 70, 142, 32, 0, 0, 0, 0, 0,
+    1, 0, 0, 0, 88, 24, 0, 4, 0, 112, 16, 0, 0, 0, 0, 0, 85, 85, 0, 0,
     100, 32, 0, 4, 50, 16, 16, 0, 0, 0, 0, 0, 1, 0, 0, 0, 101, 0, 0, 3,
-    242, 32, 16, 0, 0, 0, 0, 0, 104, 0, 0, 2, 3, 0, 0, 0, 27, 0, 0, 5,
-    50, 0, 16, 0, 0, 0, 0, 0, 70, 16, 16, 0, 0, 0, 0, 0, 54, 0, 0, 8,
-    194, 0, 16, 0, 0, 0, 0, 0, 2, 64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 45, 0, 0, 7, 242, 0, 16, 0, 0, 0, 0, 0,
-    70, 14, 16, 0, 0, 0, 0, 0, 70, 126, 16, 0, 0, 0, 0, 0, 54, 32, 0, 5,
-    114, 0, 16, 0, 0, 0, 0, 0, 70, 2, 16, 0, 0, 0, 0, 0, 47, 0, 0, 5,
+    242, 32, 16, 0, 0, 0, 0, 0, 104, 0, 0, 2, 3, 0, 0, 0, 0, 0, 0, 9,
+    18, 0, 16, 0, 0, 0, 0, 0, 26, 128, 32, 128, 65, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 1, 64, 0, 0, 0, 0, 128, 63, 27, 0, 0, 5, 50, 0, 16, 0,
+    1, 0, 0, 0, 70, 16, 16, 0, 0, 0, 0, 0, 54, 0, 0, 8, 194, 0, 16, 0,
+    1, 0, 0, 0, 2, 64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 45, 0, 0, 7, 242, 0, 16, 0, 1, 0, 0, 0, 70, 14, 16, 0,
+    1, 0, 0, 0, 70, 126, 16, 0, 0, 0, 0, 0, 52, 0, 0, 10, 226, 0, 16, 0,
+    0, 0, 0, 0, 6, 9, 16, 0, 1, 0, 0, 0, 2, 64, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 51, 0, 0, 10, 226, 0, 16, 0,
+    0, 0, 0, 0, 86, 14, 16, 0, 0, 0, 0, 0, 2, 64, 0, 0, 0, 0, 0, 0,
+    0, 224, 127, 71, 0, 224, 127, 71, 0, 224, 127, 71, 14, 0, 0, 8, 226, 0, 16, 0,
+    0, 0, 0, 0, 86, 14, 16, 0, 0, 0, 0, 0, 6, 128, 32, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 52, 0, 0, 7, 18, 0, 16, 0, 1, 0, 0, 0, 58, 0, 16, 0,
+    0, 0, 0, 0, 42, 0, 16, 0, 0, 0, 0, 0, 52, 0, 0, 7, 18, 0, 16, 0,
+    1, 0, 0, 0, 26, 0, 16, 0, 0, 0, 0, 0, 10, 0, 16, 0, 1, 0, 0, 0,
+    0, 0, 0, 9, 34, 0, 16, 0, 1, 0, 0, 0, 10, 0, 16, 0, 1, 0, 0, 0,
+    26, 128, 32, 128, 65, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 14, 0, 0, 7,
+    18, 0, 16, 0, 0, 0, 0, 0, 26, 0, 16, 0, 1, 0, 0, 0, 10, 0, 16, 0,
+    0, 0, 0, 0, 0, 0, 0, 7, 18, 0, 16, 0, 0, 0, 0, 0, 10, 0, 16, 0,
+    0, 0, 0, 0, 1, 64, 0, 0, 0, 0, 128, 63, 14, 0, 0, 7, 18, 0, 16, 0,
+    0, 0, 0, 0, 26, 0, 16, 0, 1, 0, 0, 0, 10, 0, 16, 0, 0, 0, 0, 0,
+    0, 0, 0, 8, 18, 0, 16, 0, 0, 0, 0, 0, 10, 0, 16, 0, 0, 0, 0, 0,
+    26, 128, 32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 14, 0, 0, 7, 18, 0, 16, 0,
+    0, 0, 0, 0, 10, 0, 16, 0, 0, 0, 0, 0, 10, 0, 16, 0, 1, 0, 0, 0,
+    49, 0, 0, 8, 18, 0, 16, 0, 1, 0, 0, 0, 26, 128, 32, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 10, 0, 16, 0, 1, 0, 0, 0, 56, 0, 0, 7, 226, 0, 16, 0,
+    1, 0, 0, 0, 6, 0, 16, 0, 0, 0, 0, 0, 86, 14, 16, 0, 0, 0, 0, 0,
+    55, 32, 0, 9, 114, 0, 16, 0, 0, 0, 0, 0, 6, 0, 16, 0, 1, 0, 0, 0,
+    150, 7, 16, 0, 1, 0, 0, 0, 150, 7, 16, 0, 0, 0, 0, 0, 47, 0, 0, 5,
     114, 0, 16, 0, 1, 0, 0, 0, 70, 2, 16, 0, 0, 0, 0, 0, 56, 0, 0, 10,
     114, 0, 16, 0, 1, 0, 0, 0, 70, 2, 16, 0, 1, 0, 0, 0, 2, 64, 0, 0,
     85, 85, 213, 62, 85, 85, 213, 62, 85, 85, 213, 62, 0, 0, 0, 0, 25, 0, 0, 5,
@@ -365,19 +404,25 @@ const CONVERT_PS: &[u8] = &[
     114, 32, 16, 0, 0, 0, 0, 0, 70, 2, 16, 0, 2, 0, 0, 0, 70, 2, 16, 0,
     0, 0, 0, 0, 70, 2, 16, 0, 1, 0, 0, 0, 54, 0, 0, 5, 130, 32, 16, 0,
     0, 0, 0, 0, 1, 64, 0, 0, 0, 0, 128, 63, 62, 0, 0, 1, 83, 84, 65, 84,
-    116, 0, 0, 0, 13, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0,
-    6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
+    116, 0, 0, 0, 27, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0,
+    20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    3, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    2, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
 ];
 
+/// From how much of white's light on a picture in HDR is eased: below it (231 of 255) colours are
+/// exactly the screen's, white itself becomes 243, and the rest is left for what is brighter.
+const KNEE: f32 = 0.8;
+
 /// Makes 16-bit floating point desktop pictures 8-bit BGRA. Some drivers hand those on now and
 /// then even when asked for 8 bits (see `duplication::duplicate`); converted, they are not lost.
+/// A screen in HDR is asked for them: Windows cuts off what does not fit in 8 bits.
 pub struct Converter {
     vs: ID3D11VertexShader,
     ps: ID3D11PixelShader,
+    levels: ID3D11Buffer,
     /// A copy of the 16-bit picture the shader can read, for one made without that.
     readable: Option<ID3D11Texture2D>,
 }
@@ -393,12 +438,16 @@ impl Converter {
             device.CreateVertexShader(VS, None, Some(&mut vs)).ok()?;
             device.CreatePixelShader(CONVERT_PS, None, Some(&mut ps)).ok()?;
         }
-        Some(Self { vs: vs?, ps: ps?, readable: None })
+        let desc = D3D11_BUFFER_DESC { ByteWidth: 16, Usage: D3D11_USAGE_DEFAULT, BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32, ..Default::default() };
+        let mut levels = None;
+        unsafe { device.CreateBuffer(&desc, None, Some(&mut levels)).ok()? };
+        Some(Self { vs: vs?, ps: ps?, levels: levels?, readable: None })
     }
 
     /// Draws the 16-bit `from` into `to`, an 8-bit picture of the same size made to be drawn
-    /// into. The caller holds the context's lock.
-    pub fn convert(&mut self, device: &ID3D11Device, context: &ID3D11DeviceContext, from: &ID3D11Texture2D, to: &ID3D11Texture2D) -> windows::core::Result<()> {
+    /// into. `hdr_white` as [`super::duplication::hdr_white`] gives it. The caller holds the
+    /// context's lock.
+    pub fn convert(&mut self, device: &ID3D11Device, context: &ID3D11DeviceContext, from: &ID3D11Texture2D, to: &ID3D11Texture2D, hdr_white: Option<f32>) -> windows::core::Result<()> {
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { from.GetDesc(&mut desc) };
         let mut readable = from.clone();
@@ -418,9 +467,13 @@ impl Converter {
             readable = self.readable.clone().ok_or_else(windows::core::Error::empty)?;
             unsafe { context.CopyResource(&readable, from) };
         }
+        // Without HDR nothing is brighter than white, so nothing is eased.
+        let levels = hdr_white.map_or([1.0, f32::MAX, 0.0, 0.0], |white| [white, KNEE, 0.0, 0.0]);
         // Views made each time, as the shrinker's: none keeps an old picture after a size change.
         let (mut source, mut view) = (None, None);
         unsafe {
+            context.UpdateSubresource(&self.levels, 0, None, levels.as_ptr().cast(), 0, 0);
+            context.PSSetConstantBuffers(0, Some(&[Some(self.levels.clone())]));
             device.CreateShaderResourceView(&readable, None, Some(&mut source))?;
             device.CreateRenderTargetView(to, None, Some(&mut view))?;
             context.IASetInputLayout(None);
@@ -549,6 +602,9 @@ mod tests {
         let (zero, tiny, eighth, quarter, one, two) = (0x0000u16, 0x1400, 0x3000, 0x3400, 0x3C00, 0x4000);
         let rgba = [[one, quarter, zero, one], [tiny, eighth, two, one], [eighth, eighth, eighth, one]];
         let bgra: [[u8; 4]; 3] = [[0, 137, 255, 255], [255, 99, 3, 255], [99, 99, 99, 255]];
+        // In HDR with white at 2 (160 nits): half the light, and the blue, which is at white, eased
+        // to 243 with the red and green beside it.
+        let hdr: [[u8; 4]; 3] = [[0, 99, 188, 255], [243, 67, 1, 255], [71, 71, 71, 255]];
         for (device, context) in devices() {
             let mut converter = Converter::new(&device).expect("runs Direct3D 10 shaders");
             // A picture the shader can read, and one it cannot (copied first), each twice.
@@ -575,15 +631,17 @@ mod tests {
                     device.CreateTexture2D(&read, None, Some(&mut staging)).unwrap();
                 }
                 let (from, to, staging) = (from.unwrap(), to.unwrap(), staging.unwrap());
-                converter.convert(&device, &context, &from, &to).unwrap();
-                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-                unsafe {
-                    context.CopyResource(&staging, &to);
-                    context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).unwrap();
+                for (white, expected) in [(None, bgra), (Some(2.0), hdr)] {
+                    converter.convert(&device, &context, &from, &to, white).unwrap();
+                    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                    unsafe {
+                        context.CopyResource(&staging, &to);
+                        context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).unwrap();
+                    }
+                    let got = unsafe { std::slice::from_raw_parts(mapped.pData as *const [u8; 4], 3) }.to_vec();
+                    unsafe { context.Unmap(&staging, 0) };
+                    assert_eq!(got, expected, "bind flags {bind}, white {white:?}");
                 }
-                let got = unsafe { std::slice::from_raw_parts(mapped.pData as *const [u8; 4], 3) }.to_vec();
-                unsafe { context.Unmap(&staging, 0) };
-                assert_eq!(got, bgra, "bind flags {bind}");
             }
         }
     }

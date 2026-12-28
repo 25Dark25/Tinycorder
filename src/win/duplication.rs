@@ -13,19 +13,24 @@ use std::time::{Duration, Instant};
 use windows::Graphics::Capture::{Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession};
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
-use windows::Win32::Foundation::{E_ACCESSDENIED, E_FAIL, HMODULE};
+use windows::Win32::Devices::Display::{
+    DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO,
+    DISPLAYCONFIG_SDR_WHITE_LEVEL, DISPLAYCONFIG_SOURCE_DEVICE_NAME, DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS,
+    QueryDisplayConfig,
+};
+use windows::Win32::Foundation::{E_ACCESSDENIED, E_FAIL, ERROR_INSUFFICIENT_BUFFER, HMODULE};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_RESOURCE_MISC_GDI_COMPATIBLE,
     D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
     ID3D11Multithread, ID3D11Texture2D,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_MODE_ROTATION_IDENTITY, DXGI_MODE_ROTATION_UNSPECIFIED};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_MODE_ROTATION_IDENTITY, DXGI_MODE_ROTATION_UNSPECIFIED};
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_INVALID_CALL, DXGI_ERROR_NOT_CURRENTLY_AVAILABLE, DXGI_ERROR_NOT_FOUND, DXGI_ERROR_SESSION_DISCONNECTED,
     DXGI_ERROR_UNSUPPORTED, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_POINTER_SHAPE_INFO,
     DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR, DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR, DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME, IDXGIFactory1,
-    DXGI_OUTPUT_DESC, IDXGIAdapter1, IDXGIDevice, IDXGIOutput, IDXGIOutput1, IDXGIOutput5, IDXGIOutputDuplication, IDXGISurface1,
+    DXGI_OUTPUT_DESC, IDXGIAdapter1, IDXGIDevice, IDXGIOutput, IDXGIOutput1, IDXGIOutput5, IDXGIOutput6, IDXGIOutputDuplication, IDXGISurface1,
 };
 use windows::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject, HMONITOR, MONITOR_DEFAULTTONEAREST, MonitorFromPoint};
 use windows::Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess};
@@ -166,6 +171,8 @@ struct Output {
     monitor: HMONITOR,
     /// Where the monitor is on the desktop, to place the mouse pointer.
     origin: (i32, i32),
+    /// As [`hdr_white`] gives it.
+    hdr_white: Option<f32>,
 }
 
 impl Output {
@@ -178,7 +185,8 @@ impl Output {
                 return Err(windows::core::Error::new(E_FAIL, "the screen was rotated"));
             }
             self.origin = (desc.DesktopCoordinates.left, desc.DesktopCoordinates.top);
-            duplicate(&self.output, &self.device)
+            self.hdr_white = hdr_white(self.monitor.0 as isize);
+            duplicate(&self.output, &self.device, self.hdr_white.is_some())
         }
     }
 
@@ -197,9 +205,10 @@ impl Output {
             let lock: ID3D11Multithread = context.cast()?;
             let _ = lock.SetMultithreadProtected(true);
             let output: IDXGIOutput1 = output.cast()?;
-            let duplication = duplicate(&output, &device)?;
+            let hdr_white = hdr_white(monitor.0 as isize);
+            let duplication = duplicate(&output, &device, hdr_white.is_some())?;
             let origin = (desc.DesktopCoordinates.left, desc.DesktopCoordinates.top);
-            Ok((Self { device, context, lock, output, monitor, origin }, duplication))
+            Ok((Self { device, context, lock, output, monitor, origin, hdr_white }, duplication))
         }
     }
 }
@@ -208,13 +217,16 @@ impl Output {
 /// 16-bit floating point now and then (an Intel Iris Xe with an older driver, even with HDR off):
 /// read as BGRA they showed half the screen, twice as wide, in wrong colours, and the encoder
 /// could not copy them (frames were repeated). `DuplicateOutput1`
-/// converts them (that driver still sends some, which `copy` converts); it needs the thread to be per-monitor DPI aware, so it is made so for the call.
+/// converts them (that driver still sends some, which `Picture` converts); it needs the thread to be per-monitor DPI aware, so it is made so for the call.
 /// Where it fails (Windows 10 before 1803), the older call.
-fn duplicate(output: &IDXGIOutput1, device: &ID3D11Device) -> windows::core::Result<IDXGIOutputDuplication> {
+/// In `hdr` the pictures are asked for as they are, for `Picture` to convert: made 8-bit by
+/// Windows, all that is brighter than 80 nits is cut off to white, and white itself is some 200.
+fn duplicate(output: &IDXGIOutput1, device: &ID3D11Device, hdr: bool) -> windows::core::Result<IDXGIOutputDuplication> {
+    let formats: &[_] = if hdr { &[DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_B8G8R8A8_UNORM] } else { &[DXGI_FORMAT_B8G8R8A8_UNORM] };
     if let Ok(output5) = output.cast::<IDXGIOutput5>() {
         let duplicated = unsafe {
             let previous = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-            let duplicated = output5.DuplicateOutput1(device, 0, &[DXGI_FORMAT_B8G8R8A8_UNORM]);
+            let duplicated = output5.DuplicateOutput1(device, 0, formats);
             if !previous.is_invalid() {
                 SetThreadDpiAwarenessContext(previous);
             }
@@ -253,6 +265,48 @@ fn find(monitor: HMONITOR) -> windows::core::Result<(IDXGIAdapter1, IDXGIOutput,
     }
 }
 
+/// How bright white is on `monitor` while Windows shows it in HDR, `None` without HDR: 1 is 80 nits,
+/// and the user sets it ("SDR content brightness"). Only what is asked of Windows as 16-bit
+/// pictures has it so.
+pub fn hdr_white(monitor: isize) -> Option<f32> {
+    let (_, output, _) = find(HMONITOR(monitor as *mut _)).ok()?;
+    let desc = unsafe { output.cast::<IDXGIOutput6>().ok()?.GetDesc1() }.ok()?;
+    // Not told where Windows does not say: about 200 nits on most screens.
+    (desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020).then(|| white_level(&desc.DeviceName).unwrap_or(2.5))
+}
+
+/// The brightness of white on the display Windows calls `name` (`\\\\.\\DISPLAY1`), 1 for 80 nits.
+fn white_level(name: &[u16; 32]) -> Option<f32> {
+    let (mut paths, mut modes) = (Vec::new(), Vec::new());
+    // Another try if a screen was connected between the two calls.
+    for _ in 0..3 {
+        let (mut path_count, mut mode_count) = (0, 0);
+        unsafe { GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count) }.ok().ok()?;
+        paths.resize(path_count as usize, DISPLAYCONFIG_PATH_INFO::default());
+        modes.resize(mode_count as usize, DISPLAYCONFIG_MODE_INFO::default());
+        let read = unsafe { QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &mut path_count, paths.as_mut_ptr(), &mut mode_count, modes.as_mut_ptr(), None) };
+        paths.truncate(path_count as usize);
+        if read != ERROR_INSUFFICIENT_BUFFER {
+            read.ok().ok()?;
+            break;
+        }
+    }
+    let path = paths.iter().find(|path| {
+        let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
+        source.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+        source.header.size = size_of_val(&source) as u32;
+        (source.header.adapterId, source.header.id) = (path.sourceInfo.adapterId, path.sourceInfo.id);
+        unsafe { DisplayConfigGetDeviceInfo(&mut source.header) == 0 && source.viewGdiDeviceName == *name }
+    })?;
+    let mut white = DISPLAYCONFIG_SDR_WHITE_LEVEL::default();
+    white.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL;
+    white.header.size = size_of_val(&white) as u32;
+    (white.header.adapterId, white.header.id) = (path.targetInfo.adapterId, path.targetInfo.id);
+    let read = unsafe { DisplayConfigGetDeviceInfo(&mut white.header) };
+    // In thousandths of 80 nits.
+    (read == 0 && white.SDRWhiteLevel > 0).then(|| white.SDRWhiteLevel as f32 / 1000.0)
+}
+
 fn create_device(adapter: &IDXGIAdapter1) -> windows::core::Result<(ID3D11Device, ID3D11DeviceContext)> {
     let (mut device, mut context) = (None, None);
     unsafe {
@@ -274,8 +328,7 @@ fn run(
     let mut duplication = Some(duplication);
     // A new duplication's first picture can come before the desktop is in it (black).
     let mut have_image = false;
-    let mut picture: Option<Com<ID3D11Texture2D>> = None;
-    let mut converter = None;
+    let mut picture = Picture::default();
     let mut pointer = Pointer::default();
     let mut drawn = DrawnPointer::default();
     // Where the pictures come from while they have the pointer and it is not wanted (none where it
@@ -322,10 +375,10 @@ fn run(
                         return Ok(());
                     }
                     unsafe { output.lock.Enter() };
-                    let copied = copy(&output, &desktop, &mut picture, &mut converter);
+                    let copied = picture.take(&output.device, &output.context, &desktop, output.hdr_white);
                     unsafe { output.lock.Leave() };
-                    if copied.map_err(|e| e.to_string())? {
-                        on_frame(&output.device, &output.context, &picture.as_ref().expect("set by copy").0).map_err(|e| e.to_string())?;
+                    if let Some(picture) = copied.map_err(|e| e.to_string())? {
+                        on_frame(&output.device, &output.context, picture).map_err(|e| e.to_string())?;
                     }
                 }
                 next += interval;
@@ -376,19 +429,16 @@ fn run(
         // The picture is changed whole while no other thread uses the context: a screenshot
         // reading it in between would get it without the pointer.
         unsafe { output.lock.Enter() };
-        let copied = resource.ok_or_else(|| "no picture".into()).and_then(|r| copy(&output, &r.cast()?, &mut picture, &mut converter));
+        let copied = resource.ok_or_else(|| "no picture".into()).and_then(|r| picture.take(&output.device, &output.context, &r.cast()?, output.hdr_white));
         // Held as short as possible: Windows waits for it to draw the next desktop picture.
         let _ = unsafe { dup.ReleaseFrame() };
-        if matches!(copied, Ok(true)) && cursor && drawn.left_to_us() {
+        if let Ok(Some(picture)) = copied && cursor && drawn.left_to_us() {
             // A pointer that cannot be drawn leaves the picture without it.
-            let _ = pointer.draw(&picture.as_ref().expect("set by copy").0, &output);
+            let _ = pointer.draw(picture, &output);
         }
         unsafe { output.lock.Leave() };
         // A picture in another format was left out: as if the screen had not changed.
-        if !copied.map_err(|e: BoxError| e.to_string())? {
-            continue;
-        }
-        let picture = &picture.as_ref().expect("set by copy").0;
+        let Some(picture) = copied.map_err(|e: BoxError| e.to_string())? else { continue };
         on_frame(&output.device, &output.context, picture).map_err(|e| e.to_string())?;
         // Steady steps; after a hold-up (a slow picture, the thread held up), a step from now.
         next += interval;
@@ -399,43 +449,52 @@ fn run(
     Ok(())
 }
 
-/// Copies the desktop picture into `picture`, made (again) when its size changes. Our own copy
-/// can be drawn on with GDI, for the pointer. Everything after capture reads 8-bit BGRA: a 16-bit
-/// floating point picture (see `duplicate`) is converted, by a `converter` made the first time one
-/// comes. Says whether it copied: a picture in any other format, or one that could not be
-/// converted, is left out.
-fn copy(output: &Output, desktop: &ID3D11Texture2D, picture: &mut Option<Com<ID3D11Texture2D>>, converter: &mut Option<Option<Converter>>) -> Result<bool, BoxError> {
-    let mut desc = D3D11_TEXTURE2D_DESC::default();
-    unsafe { desktop.GetDesc(&mut desc) };
-    let wide = desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT;
-    if desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM && !wide {
-        return Ok(false);
+/// Our own 8-bit BGRA copy of a captured picture, which everything after capture reads.
+#[derive(Default)]
+pub struct Picture {
+    texture: Option<Com<ID3D11Texture2D>>,
+    /// Made the first time a 16-bit picture comes (none inside where it cannot be).
+    converter: Option<Option<Com<Converter>>>,
+}
+
+impl Picture {
+    /// Copies `from`, on a texture made (again) when its size changes. It can be drawn on with
+    /// GDI, for the pointer. A 16-bit floating point picture is converted, of a screen in HDR by
+    /// its `hdr_white` (see [`hdr_white`]). `None`, with a picture in any other format or one that
+    /// could not be converted: it is left out. The caller holds the context's lock.
+    pub fn take(&mut self, device: &ID3D11Device, context: &ID3D11DeviceContext, from: &ID3D11Texture2D, hdr_white: Option<f32>) -> Result<Option<&ID3D11Texture2D>, BoxError> {
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { from.GetDesc(&mut desc) };
+        let wide = desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+        if desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM && !wide {
+            return Ok(None);
+        }
+        desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        let same = self.texture.as_ref().is_some_and(|p| {
+            let mut have = D3D11_TEXTURE2D_DESC::default();
+            unsafe { p.0.GetDesc(&mut have) };
+            (have.Width, have.Height, have.Format) == (desc.Width, desc.Height, desc.Format)
+        });
+        if !same {
+            desc.Usage = D3D11_USAGE_DEFAULT;
+            desc.BindFlags = (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32;
+            desc.CPUAccessFlags = 0;
+            desc.MiscFlags = D3D11_RESOURCE_MISC_GDI_COMPATIBLE.0 as u32;
+            (desc.MipLevels, desc.ArraySize) = (1, 1);
+            let mut texture = None;
+            unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture))? };
+            self.texture = Some(Com(texture.expect("CreateTexture2D returned no texture")));
+        }
+        let picture = &self.texture.as_ref().expect("set above").0;
+        if !wide {
+            unsafe { context.CopyResource(picture, from) };
+            return Ok(Some(picture));
+        }
+        let Some(converter) = self.converter.get_or_insert_with(|| Converter::new(device).map(Com)) else {
+            return Ok(None);
+        };
+        Ok(converter.0.convert(device, context, from, picture, hdr_white).is_ok().then_some(picture))
     }
-    desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-    let same = picture.as_ref().is_some_and(|p| {
-        let mut have = D3D11_TEXTURE2D_DESC::default();
-        unsafe { p.0.GetDesc(&mut have) };
-        (have.Width, have.Height, have.Format) == (desc.Width, desc.Height, desc.Format)
-    });
-    if !same {
-        desc.Usage = D3D11_USAGE_DEFAULT;
-        desc.BindFlags = (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32;
-        desc.CPUAccessFlags = 0;
-        desc.MiscFlags = D3D11_RESOURCE_MISC_GDI_COMPATIBLE.0 as u32;
-        (desc.MipLevels, desc.ArraySize) = (1, 1);
-        let mut texture = None;
-        unsafe { output.device.CreateTexture2D(&desc, None, Some(&mut texture))? };
-        *picture = Some(Com(texture.expect("CreateTexture2D returned no texture")));
-    }
-    let picture = &picture.as_ref().expect("set above").0;
-    if !wide {
-        unsafe { output.context.CopyResource(picture, desktop) };
-        return Ok(true);
-    }
-    let Some(converter) = converter.get_or_insert_with(|| Converter::new(&output.device)) else {
-        return Ok(false);
-    };
-    Ok(converter.convert(&output.device, &output.context, desktop, picture).is_ok())
 }
 
 /// Whether Windows drew the pointer into the duplication's picture itself, as it does while a
@@ -491,7 +550,8 @@ impl WithoutPointer {
         unsafe {
             let item: GraphicsCaptureItem = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?.CreateForMonitor(output.monitor)?;
             let device: IDirect3DDevice = CreateDirect3D11DeviceFromDXGIDevice(&output.device.cast::<IDXGIDevice>()?)?.cast()?;
-            let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&device, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, item.Size()?)?;
+            let format = if output.hdr_white.is_some() { DirectXPixelFormat::R16G16B16A16Float } else { DirectXPixelFormat::B8G8R8A8UIntNormalized };
+            let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&device, format, 2, item.Size()?)?;
             let session = pool.CreateCaptureSession(&item)?;
             let capture = Self { pool, session };
             capture.session.SetIsCursorCaptureEnabled(false)?;
@@ -858,10 +918,10 @@ mod tests {
                 None => panic!("no picture came"),
             }
         };
-        let mut picture = None;
-        assert!(copy(&output, &desktop, &mut picture, &mut None).unwrap());
+        let mut picture = Picture::default();
+        assert!(picture.take(&output.device, &output.context, &desktop, None).unwrap().is_some());
         let (mut desc, screen) = (D3D11_TEXTURE2D_DESC::default(), unsafe { output.output.GetDesc() }.unwrap().DesktopCoordinates);
-        unsafe { picture.unwrap().0.GetDesc(&mut desc) };
+        unsafe { picture.texture.unwrap().0.GetDesc(&mut desc) };
         assert_eq!((desc.Width as i32, desc.Height as i32), (screen.right - screen.left, screen.bottom - screen.top));
     }
 }
