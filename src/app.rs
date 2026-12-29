@@ -1329,7 +1329,7 @@ impl App {
                 {
                     let mut outputs = session.shared.outputs.lock().unwrap();
                     let paused = outputs.file_paused();
-                    outputs.set_file_paused(!paused);
+                    outputs.set_file_paused(!paused, session.shared.clock.elapsed());
                 }
             }
             Action::Screenshot => self.take_screenshot(ctx),

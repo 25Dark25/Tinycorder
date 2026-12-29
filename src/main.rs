@@ -195,8 +195,9 @@ fn selftest(args: &[String]) -> Result<(), String> {
         })
     });
     std::thread::sleep(third);
+    let now = || if session.shared.encoder_ready.load(std::sync::atomic::Ordering::Acquire) { session.shared.clock.elapsed() } else { Duration::ZERO };
     if pause {
-        session.shared.outputs.lock().unwrap().set_file_paused(true);
+        session.shared.outputs.lock().unwrap().set_file_paused(true, now());
     }
     if shot {
         let (width, height, rgba) = session.snapshot()?;
@@ -207,7 +208,7 @@ fn selftest(args: &[String]) -> Result<(), String> {
         println!("screenshot: {} ({width}x{height})", path.display());
     }
     std::thread::sleep(third);
-    session.shared.outputs.lock().unwrap().set_file_paused(false);
+    session.shared.outputs.lock().unwrap().set_file_paused(false, now());
     std::thread::sleep(third);
     let replay = replay.then(|| session.shared.outputs.lock().unwrap().replay());
     drop(mixer);
