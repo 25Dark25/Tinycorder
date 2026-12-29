@@ -204,6 +204,9 @@ seen at first sight:
 - **Display Capture on X11**: in an X11 session each monitor is listed in *Sources › + Add Source ›
   Display Capture* and read directly, without a dialog, also where the desktop has no screen-sharing
   portal (Cinnamon, MATE, Xfce). It is the first source on a new installation there.
+- **Window Capture on X11**: windows are listed there too, in *Window Capture*, and recorded whole
+  with others in front of them. A minimized window, or one on another workspace, may keep its last
+  picture until it is shown again.
 - **Global hotkeys** go through the desktop, which keeps them: Tinycorder proposes its combinations
   and GNOME asks to confirm them; they can be changed in the system's keyboard settings.
   Push-to-talk needs a desktop that tells when a shortcut is let go; otherwise the
@@ -342,8 +345,7 @@ of the interface.
   `cp -r ~/.var/app/io.github._25Dark25.ObsLite ~/.var/app/io.github._25Dark25.Tinycorder`
 - A folder outside *Videos* can only be chosen with *Browse*, which grants access to it.
 - Cinnamon, MATE and Xfce (Linux Mint and others) have no portals for screen sharing or global
-  shortcuts: use *Display Capture* (X11); windows cannot be captured on their own and hotkeys do not
-  work there.
+  shortcuts: use *Display Capture* or *Window Capture* (X11); hotkeys do not work there.
 - COSMIC (Pop!_OS 24.04) has no global-shortcuts portal yet, so hotkeys do not work there. Its
   screen-sharing portal crashes now and then: a recording keeps going, with the picture frozen for
   under a second.

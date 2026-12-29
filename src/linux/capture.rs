@@ -1,7 +1,7 @@
 //! Screen/window capture: the ScreenCast portal gives a PipeWire stream, which GStreamer turns
 //! into BGRx frames for the preview, screenshots and the encoder. A recording VA-API can encode
-//! takes the frames as DMA-BUFs instead, which stay on the GPU (`gpu`). On X11 each monitor can
-//! also be read directly (`x11`), for desktops without the portal.
+//! takes the frames as DMA-BUFs instead, which stay on the GPU (`gpu`). On X11 each monitor and window
+//! can also be read directly (`x11`), for desktops without the portal.
 
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -31,8 +31,8 @@ const NO_GPU_FRAMES: Duration = Duration::from_secs(3);
 /// How long an X11 monitor may be missing: while its resolution changes it is for a moment.
 const MONITOR_GONE: Duration = Duration::from_secs(5);
 
-/// On X11 each monitor, read directly; then the portal's source, whose dialog lets the user
-/// choose a screen or window.
+/// On X11 each monitor and window, read directly; then the portal's source, whose dialog lets the
+/// user choose a screen or window.
 pub fn list_sources() -> Vec<Source> {
     let mut sources: Vec<Source> = x11::monitors()
         .into_iter()
@@ -42,8 +42,24 @@ pub fn list_sources() -> Vec<Source> {
             label: tr!("Pantalla {} ({}×{}) {}", "Display {} ({}×{}) {}", i + 1, m.width, m.height, m.name).trim_end().to_owned(),
         })
         .collect();
+    sources.extend(x11::windows().into_iter().map(|(id, label)| Source { id: SourceId::Window(id as isize), label }));
     sources.push(Source { id: SourceId::Portal, label: tr!("Pantalla o ventana", "Screen or window").to_owned() });
     sources
+}
+
+/// Whether the X11 window is still open.
+pub fn window_open(id: isize) -> bool {
+    u32::try_from(id).is_ok_and(x11::window_open)
+}
+
+/// The name of an X11 window, as in `list_sources`.
+pub fn window_name(id: isize) -> Option<String> {
+    x11::window_name(u32::try_from(id).ok()?)
+}
+
+/// The process an X11 window belongs to.
+pub fn window_owner(id: isize) -> Option<u32> {
+    x11::window_owner(u32::try_from(id).ok()?)
 }
 
 /// Capturing one application's audio is not available on Linux.
@@ -330,10 +346,11 @@ pub struct Session {
 impl Session {
     pub fn start(opts: SessionOptions, repaint: Option<eframe::egui::Context>) -> Result<Self, String> {
         let unavailable = || tr!("esta fuente no está disponible", "this source is not available").to_owned();
-        // The portal's source, or a monitor of this X11 desktop (a window is a Windows source).
-        let monitor = match opts.source {
+        // The portal's source, or a monitor or window of this X11 desktop.
+        let target = match opts.source {
             SourceId::Portal => None,
-            SourceId::Monitor(id) if x11::monitors().iter().any(|m| m.id as isize == id) => Some(id as u32),
+            SourceId::Monitor(id) if x11::monitors().iter().any(|m| m.id as isize == id) => Some(x11::Target::Monitor(id as u32)),
+            SourceId::Window(id) if window_open(id) => Some(x11::Target::Window(id as u32)),
             SourceId::Monitor(_) | SourceId::Window(_) => return Err(unavailable()),
         };
         gst::init().map_err(|e| e.to_string())?;
@@ -347,8 +364,8 @@ impl Session {
                 move || {
                     // While it records, or keeps the replay buffer.
                     let _awake = opts.record.is_some().then(portal::Awake::new).flatten();
-                    let result = match monitor {
-                        Some(monitor) => screen(monitor, opts, &shared, &stop),
+                    let result = match target {
+                        Some(target) => read_x11(target, opts, &shared, &stop),
                         None => run(opts, &shared, &stop, &asking),
                     };
                     if let Err(e) = result {
@@ -464,14 +481,15 @@ fn run(opts: SessionOptions, shared: &Arc<Shared>, stop: &AtomicBool, asking: &A
     }
 }
 
-/// Reads the X11 screen's monitor `id` (see `x11::Monitor`) until asked to stop, at the
-/// session's frame rate: unlike PipeWire, X11 does not say when the picture changes. Without the
-/// preview, a session not recording still reads one picture a second, for screenshots. A monitor
-/// that changes its resolution or its place is followed; one that is gone ends the capture after
-/// a few seconds, as it may be only changing.
-fn screen(id: u32, opts: SessionOptions, shared: &Arc<Shared>, stop: &AtomicBool) -> Result<(), String> {
+/// Reads an X11 monitor or window until asked to stop, at the session's frame rate: unlike
+/// PipeWire, X11 does not say when the picture changes. Without the preview, a session not
+/// recording still reads one picture a second, for screenshots. A monitor that changes its
+/// resolution or its place is followed; one that is gone ends the capture after a few seconds, as
+/// it may be only changing. A window's last picture stays while it is minimized, and closing it
+/// ends the capture.
+fn read_x11(target: x11::Target, opts: SessionOptions, shared: &Arc<Shared>, stop: &AtomicBool) -> Result<(), String> {
     let mut handler = Handler::new(shared.clone(), opts.record, opts.fps, opts.preview_fps);
-    let mut grabber = x11::Grabber::new(id, opts.cursor)?;
+    let mut grabber = x11::Grabber::new(target, opts.cursor)?;
     let caps = |grabber: &x11::Grabber| {
         let (width, height) = grabber.size();
         gst::Caps::builder("video/x-raw")
@@ -501,7 +519,12 @@ fn screen(id: u32, opts: SessionOptions, shared: &Arc<Shared>, stop: &AtomicBool
             Ok(())
         };
         let pixels = match there.and_then(|()| grabber.grab()) {
-            Ok(pixels) => pixels,
+            Ok(Some(pixels)) => pixels,
+            Ok(None) => {
+                next = Instant::now() + Duration::from_millis(100);
+                continue;
+            }
+            Err(_) if grabber.closed() => return Ok(()),
             Err(e) if lost.get_or_insert_with(Instant::now).elapsed() > MONITOR_GONE => return Err(e),
             Err(_) => {
                 next = Instant::now() + Duration::from_millis(100);
