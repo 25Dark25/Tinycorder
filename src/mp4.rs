@@ -718,8 +718,9 @@ fn convert(file: &mut impl Storage, cut_short: bool) -> io::Result<bool> {
     let moofs: Vec<&Header> = top.iter().filter(|h| &h.kind == b"moof").collect();
     for (n, header) in moofs.iter().enumerate() {
         let before: Vec<(usize, usize)> = tracks.iter().map(|t| (t.samples.len(), t.chunks.len())).collect();
-        let read = header.read_body(file).and_then(|moof| read_fragment(&moof, header.start, at, &mut tracks));
-        if let Err(e) = read {
+        // The whole box is there: not to read it is the disk's failure, to be tried again.
+        let moof = header.read_body(file)?;
+        if let Err(e) = read_fragment(&moof, header.start, at, &mut tracks) {
             // Only the last fragment can have been cut short; one before it is damaged.
             if !cut_short || n + 1 < moofs.len() {
                 return Err(e);
@@ -953,15 +954,19 @@ pub(crate) mod tests {
     }
 
     /// A file in memory that logs what is done to it, and can stop working after some writes,
-    /// as when tinycorder is stopped in the middle.
+    /// as when tinycorder is stopped in the middle, or fail to be read once somewhere.
     struct Logged {
         file: Cursor<Vec<u8>>,
         log: Vec<&'static str>,
         writes_left: usize,
+        unread: Option<u64>,
     }
 
     impl Read for Logged {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.unread.take_if(|at| *at == self.file.position()).is_some() {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
             self.file.read(buf)
         }
     }
@@ -1202,7 +1207,7 @@ pub(crate) mod tests {
     #[test]
     fn a_regular_file_is_left_alone() {
         let regular = [bx(b"ftyp", b"mp42\0\0\0\0mp41isom"), bx(b"mdat", &[1; 50]), bx(b"moov", &[])].concat();
-        let mut file = Logged { file: Cursor::new(regular.clone()), log: Vec::new(), writes_left: usize::MAX };
+        let mut file = Logged { file: Cursor::new(regular.clone()), log: Vec::new(), writes_left: usize::MAX, unread: None };
         assert!(!convert(&mut file, true).unwrap());
         assert!(file.log.is_empty(), "untouched: {:?}", file.log);
         assert_eq!(file.file.into_inner(), regular);
@@ -1211,7 +1216,7 @@ pub(crate) mod tests {
     #[test]
     fn the_new_index_is_on_disk_before_one_write_hides_the_old_ones() {
         let (original, _, _) = fragmented();
-        let mut file = Logged { file: Cursor::new(original), log: Vec::new(), writes_left: usize::MAX };
+        let mut file = Logged { file: Cursor::new(original), log: Vec::new(), writes_left: usize::MAX, unread: None };
         convert(&mut file, false).unwrap();
         // The last sync before the file is said to be saved: a power cut then loses nothing.
         assert_eq!(file.log, ["index", "sync", "cover", "sync"]);
@@ -1223,7 +1228,7 @@ pub(crate) mod tests {
     fn a_conversion_stopped_halfway_is_finished_with_one_index() {
         let (original, video, audio) = fragmented();
         // Stopped after the new index, before the write that hides the old ones.
-        let mut file = Logged { file: Cursor::new(original), log: Vec::new(), writes_left: 1 };
+        let mut file = Logged { file: Cursor::new(original), log: Vec::new(), writes_left: 1, unread: None };
         assert!(convert(&mut file, false).is_err());
         // Repaired at the next start.
         assert_regular(&converted(file.file.into_inner(), true).unwrap(), &video, &audio);
@@ -1234,7 +1239,7 @@ pub(crate) mod tests {
         // Stopped right after the new index was written, before it was on the disk: a power cut
         // left part of its tables zeroed, and the initial index and fragments are still whole.
         let (original, video, audio) = fragmented();
-        let mut file = Logged { file: Cursor::new(original), log: Vec::new(), writes_left: 1 };
+        let mut file = Logged { file: Cursor::new(original), log: Vec::new(), writes_left: 1, unread: None };
         assert!(convert(&mut file, false).is_err());
         let mut file = file.file.into_inner();
         let at = top_level(&file).into_iter().rfind(|(_, k)| k == b"moov").unwrap().0 as usize;
@@ -1247,13 +1252,26 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_fragment_the_disk_did_not_read_is_not_left_out() {
+        // A drive on the network that fails for a moment: the last fragment is whole.
+        let (original, video, audio) = fragmented();
+        let last = top_level(&original).into_iter().rfind(|(_, k)| k == b"moof").unwrap().0;
+        let mut file = Logged { file: Cursor::new(original.clone()), log: Vec::new(), writes_left: usize::MAX, unread: Some(last + 8) };
+        assert_eq!(convert(&mut file, true).unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(file.log.is_empty() && file.file.get_ref() == &original, "the file changed");
+        // The next time it is read.
+        assert!(convert(&mut file, true).unwrap());
+        assert_regular(file.file.get_ref(), &video, &audio);
+    }
+
+    #[test]
     fn a_repair_stopped_halfway_leaves_out_the_cut_fragment_again() {
         // The recording was cut inside its last fragment's data and the repair wrote the index
         // over what was left of it, but stopped before the initial index was hidden.
         let (mut original, _, _) = fragmented_with(init_moov(), &[]);
         original.truncate(original.len() - 42);
         let whole = converted(original.clone(), true).unwrap();
-        let mut file = Logged { file: Cursor::new(original), log: Vec::new(), writes_left: 1 };
+        let mut file = Logged { file: Cursor::new(original), log: Vec::new(), writes_left: 1, unread: None };
         assert!(convert(&mut file, true).is_err());
         // The next one reads the same samples, not the index's own bytes as the cut ones.
         assert!(converted(file.file.into_inner(), true).unwrap() == whole, "another index than the first time");
