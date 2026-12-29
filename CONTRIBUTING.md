@@ -59,8 +59,8 @@ make.
 - New dependencies need a good reason, as they add to the size and to what has to be trusted;
   their licenses must be accepted by `deny.toml`.
 
-Code written with an AI assistant is welcome on the same terms (most of Tinycorder was): you have
-read it, built it and tested it, and you say so in the pull request. If you have not reviewed it
-yourself yet, open the pull request as a draft and mark it ready once you have.
+Code written with an AI assistant is welcome on the same terms (most of Tinycorder was). Say so in the
+pull request, with what was tested and what was not. You do not have to review it by hand first, or
+keep it as a draft until then: I review every pull request before merging it.
 
 By contributing you agree that your contribution is licensed under the [MIT license](LICENSE).
