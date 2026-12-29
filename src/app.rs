@@ -5682,9 +5682,10 @@ fn not_just_tried(last: Option<Instant>) -> bool {
     last.is_none_or(|at| at.elapsed() >= Duration::from_secs(5))
 }
 
-/// An audio input that stopped with an error (its device was unplugged, say).
+/// An audio input that stopped with an error (its device was unplugged, say), and is not looking
+/// for its device by itself.
 fn input_failed(input: &Option<Input>) -> bool {
-    input.as_ref().is_some_and(|i| i.shared.error().is_some())
+    input.as_ref().is_some_and(|i| i.shared.gave_up())
 }
 
 /// Whether an input runs on another device than `wanted` (`None`: the default one).
