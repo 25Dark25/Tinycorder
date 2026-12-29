@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [1.5.0] - 2026-12-29
+## [1.5.0] - 2026-12-30
 
 ### Added
 
@@ -42,6 +42,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Windows: old graphics cards that cannot make the kind of picture video encoders take (NV12) can record,
   with Windows' software encoder, which needs more CPU. Not tried on such a card yet. Thanks to
   @LoganHCDE.
+
+### Security
+
+- Linux: another program of the same user could cut Tinycorder off from the desktop (D-Bus), or make it
+  use up memory, with a single message (RUSTSEC-2026-0724, -0740 and -0741, all in zbus, now 5.19.2).
 
 ## [1.4.0] - 2026-12-27
 

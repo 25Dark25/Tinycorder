@@ -21,11 +21,6 @@ ignore = [
     { id = "RUSTSEC-2026-0370", reason = "zvariant: unmaintained as a standalone crate (merged into zbus)" },
     { id = "RUSTSEC-2026-0371", reason = "zbus_names: unmaintained as a standalone crate (merged into zbus)" },
     { id = "RUSTSEC-2026-0372", reason = "zvariant_derive: unmaintained as a standalone crate (merged into zbus)" },
-    # Linux only, and corrected only in zbus 6.9, which the same three crates keep out. Tinycorder
-    # connects only to the buses of the user's own session, so the message has to come from a
-    # program in it, and what is lost is the portals, the tray icon or the screen reader until
-    # Tinycorder is opened again: no data is exposed. Drop it with the ones above.
-    { id = "RUSTSEC-2026-0724", reason = "zbus 5: a program of the same user can cut this one off from D-Bus; no corrected zbus 5" },
 ]
 
 [licenses]
