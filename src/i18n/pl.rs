@@ -101,6 +101,8 @@ pub const TEXT: &[(&str, &str)] = &[
     ("Vertical Region 9:16…", "Obszar pionowy 9:16…"),
     ("For TikTok, Shorts, Reels…", "Na TikToka, Shorts, Reels…"),
     ("Record Whole Source", "Nagrywaj całe źródło"),
+    ("Show Region Border", "Pokaż ramkę obszaru"),
+    ("On the screen while recording; not in the video", "Na ekranie podczas nagrywania, nie w filmie"),
     ("Remove Application Audio", "Usuń dźwięk aplikacji"),
     ("Camera", "Kamera"),
     ("Remove Camera", "Usuń kamerę"),

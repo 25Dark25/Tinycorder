@@ -129,7 +129,9 @@ seen at first sight:
   display is duplicated (DXGI Desktop Duplication), which also records a game in exclusive
   full screen; windows go through Windows Graphics Capture, and a window that fills its screen alone
   (a game in full screen) is recorded by duplicating that screen.
-- **Region recording**: drag a rectangle on the preview to record only that part.
+- **Region recording**: drag a rectangle on the preview to record only that part. On Windows, a red
+  border on the screen shows where the region of a display is while it is recorded. It is not in the
+  video, and *Show Region Border*, in the source's options, turns it off.
 - **Vertical 9:16 recording** for TikTok, Shorts or Reels: *Vertical Region 9:16…*, in the options of
   the source, gives a frame of that shape; click on the preview to place it (608×1080 on a 1080p
   screen), or drag to draw a smaller one.
