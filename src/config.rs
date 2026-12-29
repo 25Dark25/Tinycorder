@@ -385,6 +385,9 @@ pub struct Config {
     pub source_label: Option<String>,
     /// Record only this part of the source.
     pub region: Option<Region>,
+    /// Show a border around the region of a screen while it is recorded (see `sys::RegionBorder`).
+    /// On Windows only so far.
+    pub region_border: bool,
     /// The region of `source_label` while that source is not there: another one is selected, which
     /// it does not belong to, but it is wanted again with its own.
     pub absent_region: Option<Region>,
@@ -447,6 +450,7 @@ impl Default for Config {
             mic_device: None,
             source_label: None,
             region: None,
+            region_border: true,
             absent_region: None,
             camera: None,
             hotkeys: Hotkeys::default(),

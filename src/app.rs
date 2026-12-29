@@ -406,6 +406,9 @@ pub struct App {
     /// `rest`).
     resting: bool,
     region_drag: Option<(egui::Pos2, egui::Pos2)>,
+    /// The border on the screen around the region being recorded.
+    #[cfg(windows)]
+    region_border: Option<crate::platform::sys::RegionBorder>,
     /// The webcam overlay being dragged on the preview (see `CameraDrag`).
     camera_drag: Option<CameraDrag>,
     status: Option<Status>,
@@ -566,6 +569,8 @@ impl App {
             preview_was_off: false,
             resting: false,
             region_drag: None,
+            #[cfg(windows)]
+            region_border: None,
             camera_drag: None,
             status: None,
             errors: Errors::default(),
@@ -2263,6 +2268,25 @@ impl App {
         }
     }
 
+    /// Shows the border around the region while it is recorded to a file, paused or not, and takes
+    /// it away after. Not for the replay buffer by itself, which can be on all day. Looked at every
+    /// pass: the screen can change size meanwhile.
+    #[cfg(windows)]
+    fn update_region_border(&mut self) {
+        use crate::platform::sys::RegionBorder;
+        let place = match self.selected {
+            Some(SourceId::Monitor(screen)) if self.config.region_border && self.is_recording() => {
+                self.config.recorded_region().and_then(|region| RegionBorder::place(screen, region))
+            }
+            _ => None,
+        };
+        if self.region_border.as_ref().map(|border| border.at) != place {
+            // The old one goes first.
+            self.region_border = None;
+            self.region_border = place.map(RegionBorder::show);
+        }
+    }
+
     /// `with_screen`: a new picture of the screen goes on screen in this pass.
     fn update_camera_texture(&mut self, ctx: &egui::Context, with_screen: bool) {
         // One recorded by itself is the preview's own picture.
@@ -2925,6 +2949,12 @@ impl App {
                 if ui.add_enabled(self.config.region.is_some(), whole).clicked() {
                     self.config.region = None;
                     ui.close();
+                }
+                #[cfg(windows)]
+                if matches!(self.selected, Some(SourceId::Monitor(_))) {
+                    let border = egui::Checkbox::new(&mut self.config.region_border, tr!("Mostrar borde de la región", "Show Region Border"));
+                    ui.add_enabled(self.config.region.is_some(), border)
+                        .on_hover_text(tr!("En la pantalla al grabar; no sale en el vídeo", "On the screen while recording; not in the video"));
                 }
             });
         }
@@ -3935,6 +3965,8 @@ impl eframe::App for App {
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll(ctx);
+        #[cfg(windows)]
+        self.update_region_border();
         self.ask_before_exit(ctx);
         self.save_changed_settings();
         // On Windows only: on Linux, a capture that starts again can ask for the screen again.
@@ -4030,6 +4062,9 @@ impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         #[cfg(windows)]
         crate::platform::sys::stop_show_requests();
+        // Finishing the recording can take a while, and nothing is recorded meanwhile.
+        #[cfg(windows)]
+        drop(self.region_border.take());
         if self.window_place.is_some() {
             self.config.window = self.window_place;
         }
@@ -5794,6 +5829,8 @@ mod tests {
             preview_was_off: false,
             resting: false,
             region_drag: None,
+            #[cfg(windows)]
+            region_border: None,
             camera_drag: None,
             status: None,
             errors: Errors::default(),

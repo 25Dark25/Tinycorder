@@ -41,6 +41,21 @@ These are skipped by default, as they need a graphics card, the network or the k
 Capture and encoding need a GPU and a desktop session, which CI runners do not have, so they were
 checked on real machines. What was checked, and what was not:
 
+2026-12-29, the border around a region being recorded, a release build, Windows 11, Intel UHD with
+Quick Sync, 1920x1080 at 100 %:
+
+| What was tried | Result |
+|---|---|
+| A region of 900x600 | A border 3 pixels thick right outside it, gone once the recording stops |
+| A picture of that recording | None of the border's red on its edges |
+| A vertical region as high as the screen, with the window minimized and with it in the tray, recorded with the hotkey | A line at each side, gone after |
+| The window that gets the mouse on the border | The one below it |
+| *Show Region Border* off | No border |
+| Recording a region under moving noise, against the version before it, 5 runs of each in turn | 335 million cycles a second against 339, 196 to 200 MB at most against 196 to 201, and no more work for the GPU, neither Tinycorder's nor the desktop's |
+| Executable | 6 KB larger |
+
+Not verified: a second screen, other display scales, Windows 10, a game in full screen.
+
 2026-12-28, the colours of a screen in HDR, Windows 11, Intel UHD with Quick Sync, 1920×1080 at 144 Hz.
 This screen has no HDR: a build changed for the test took its pictures as those of a screen in HDR
 (16-bit floating point), with white at the brightness given. 16 patches of known colours, read from

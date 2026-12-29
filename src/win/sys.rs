@@ -13,6 +13,7 @@ use eframe::egui::epaint::text::Blob;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
 use windows::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_READ, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, PAGE_READONLY, UnmapViewOfFile};
 
+use crate::config::Region;
 use crate::i18n::Language;
 
 /// The main window's handle, for the calls below.
@@ -651,6 +652,121 @@ pub fn install_and_restart(msi: &Path, exe: &Path) -> Result<(), String> {
     Command::new(system.join("cmd.exe")).raw_arg(line).creation_flags(CREATE_NO_WINDOW).spawn().map(drop).map_err(|e| e.to_string())
 }
 
+/// A border on the screen around the region being recorded, until dropped. It is drawn outside the
+/// region, so it is never in the recording, and it does not have to be kept out of captures, which
+/// would make Windows draw the screen twice. Four strips, not one window with a hole: they take
+/// only the memory of what they show. To be used on the window's thread, which draws them.
+pub struct RegionBorder {
+    pub at: BorderPlace,
+    strips: Vec<HWND>,
+}
+
+/// Where a border goes, in pixels of the desktop: the screen and the region in it (left, top,
+/// right, bottom), and how thick it is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct BorderPlace {
+    screen: [i32; 4],
+    region: [i32; 4],
+    thick: i32,
+}
+
+impl BorderPlace {
+    fn new(screen: [i32; 4], region: Region, dpi: u32) -> Option<Self> {
+        let [left, top, right, bottom] = screen;
+        let r = region.fit((u32::try_from(right - left).ok()?, u32::try_from(bottom - top).ok()?))?;
+        let (x, y) = (left + r.x as i32, top + r.y as i32);
+        // 3 points, on whole pixels.
+        Some(Self { screen, region: [x, y, x + r.width as i32, y + r.height as i32], thick: (dpi as i32 * 3 + 48) / 96 })
+    }
+
+    /// The strips around the region (left, top, right, bottom), the upper and lower ones with the
+    /// corners. A side of the region at the edge of the screen has none.
+    fn strips(&self) -> impl Iterator<Item = [i32; 4]> {
+        let Self { screen, region: [left, top, right, bottom], thick } = *self;
+        let (outer_left, outer_right) = (left - thick, right + thick);
+        [
+            [outer_left, top - thick, outer_right, top],
+            [outer_left, bottom, outer_right, bottom + thick],
+            [outer_left, top, left, bottom],
+            [right, top, outer_right, bottom],
+        ]
+        .into_iter()
+        .map(move |[l, t, r, b]| [l.max(screen[0]), t.max(screen[1]), r.min(screen[2]), b.min(screen[3])])
+        .filter(|[l, t, r, b]| l < r && t < b)
+    }
+}
+
+impl RegionBorder {
+    /// Where the border of `region` of `screen` goes; `None` once the screen is gone or the region
+    /// is no longer on it.
+    pub fn place(screen: isize, region: Region) -> Option<BorderPlace> {
+        use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITORINFO};
+        use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+        let monitor = HMONITOR(screen as *mut _);
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        unsafe { GetMonitorInfoW(monitor, &mut info) }.ok().ok()?;
+        let (mut dpi, mut dpi_y) = (96, 96);
+        let _ = unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y) };
+        let screen = info.rcMonitor;
+        BorderPlace::new([screen.left, screen.top, screen.right, screen.bottom], region, dpi)
+    }
+
+    /// Shows it; a strip Windows cannot make is left out.
+    pub fn show(at: BorderPlace) -> Self {
+        Self { strips: at.strips().filter_map(|strip| border_strip(strip).ok()).collect(), at }
+    }
+}
+
+impl Drop for RegionBorder {
+    fn drop(&mut self) {
+        for &strip in &self.strips {
+            let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(strip) };
+        }
+    }
+}
+
+fn border_strip([left, top, right, bottom]: [i32; 4]) -> windows::core::Result<HWND> {
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, LWA_ALPHA, RegisterClassW, SW_SHOWNOACTIVATE, SetLayeredWindowAttributes, ShowWindow, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    };
+    use windows::core::{PCWSTR, w};
+    let instance = unsafe { GetModuleHandleW(None) }?;
+    let class = w!("TinycorderBorder");
+    let window_class = WNDCLASSW { lpfnWndProc: Some(border_procedure), hInstance: instance.into(), lpszClassName: class, ..Default::default() };
+    // Fails once the class is registered, which is fine.
+    unsafe { RegisterClassW(&window_class) };
+    // Never activated, and the mouse goes through it.
+    let style = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT;
+    let (width, height) = (right - left, bottom - top);
+    unsafe {
+        let window = CreateWindowExW(style, class, PCWSTR::null(), WS_POPUP, left, top, width, height, None, None, Some(instance.into()), None)?;
+        // A layered window shows nothing until it is told how opaque it is.
+        let _ = SetLayeredWindowAttributes(window, Default::default(), 255, LWA_ALPHA);
+        let _ = ShowWindow(window, SW_SHOWNOACTIVATE);
+        Ok(window)
+    }
+}
+
+unsafe extern "system" fn border_procedure(window: HWND, message: u32, wparam: windows::Win32::Foundation::WPARAM, lparam: windows::Win32::Foundation::LPARAM) -> windows::Win32::Foundation::LRESULT {
+    use windows::Win32::Foundation::{COLORREF, LRESULT, RECT};
+    use windows::Win32::Graphics::Gdi::{DC_BRUSH, FillRect, GetStockObject, HBRUSH, HDC, SetDCBrushColor};
+    use windows::Win32::UI::WindowsAndMessaging::{DefWindowProcW, GetClientRect, WM_ERASEBKGND};
+    if message != WM_ERASEBKGND {
+        return unsafe { DefWindowProcW(window, message, wparam, lparam) };
+    }
+    let dc = HDC(wparam.0 as *mut _);
+    let mut area = RECT::default();
+    unsafe {
+        let _ = GetClientRect(window, &mut area);
+        // The red of the recording's dot (#E33B57).
+        SetDCBrushColor(dc, COLORREF(0x57_3B_E3));
+        FillRect(dc, &area, HBRUSH(GetStockObject(DC_BRUSH).0));
+    }
+    LRESULT(1)
+}
+
 /// Shows `text` for two seconds in a small box at the top of the screen with the mouse, kept out
 /// of every capture as the window can be: a toast would end up in a recording of the screen. A
 /// red dot heads it when `on`, a grey one otherwise. A newer one replaces it. Nothing is shown
@@ -1096,6 +1212,31 @@ mod tests {
         let kept = unsafe { RegGetValueW(HKEY_CURRENT_USER, &run, STARTUP_NAME, RRF_RT_REG_SZ, None, None, Some(&mut bytes)) };
         assert!(kept.is_ok(), "the other copy no longer starts");
         clear_test_startup();
+    }
+
+    #[test]
+    fn the_region_border_is_never_on_the_region_nor_off_its_screen() {
+        // A second screen, left of the first one.
+        let screen = [-1920, 100, 0, 1180];
+        let place = |x, y, width, height, dpi| BorderPlace::new(screen, Region { x, y, width, height }, dpi);
+        let strips = |place: Option<BorderPlace>| place.unwrap().strips().collect::<Vec<_>>();
+        assert_eq!(
+            strips(place(100, 200, 600, 400, 96)),
+            [[-1823, 297, -1217, 300], [-1823, 700, -1217, 703], [-1823, 300, -1820, 700], [-1220, 300, -1217, 700]]
+        );
+        // A vertical region, as high as the screen: a line at each side.
+        assert_eq!(strips(place(656, 0, 608, 1080, 144)), [[-1269, 100, -1264, 1180], [-656, 100, -651, 1180]]);
+        // The whole screen has no border, and a region off a screen made smaller has no place.
+        assert!(strips(place(0, 0, 1920, 1080, 96)).is_empty());
+        assert_eq!(place(1920, 0, 600, 400, 96), None);
+        for (x, y) in [(0, 0), (1, 1), (2, 500), (1318, 679), (1320, 680)] {
+            let place = place(x, y, 600, 400, 192).unwrap();
+            for [l, t, r, b] in place.strips() {
+                let [left, top, right, bottom] = place.region;
+                assert!(r <= left || l >= right || b <= top || t >= bottom, "{x},{y}: over the region");
+                assert!(l >= screen[0] && t >= screen[1] && r <= screen[2] && b <= screen[3], "{x},{y}: off the screen");
+            }
+        }
     }
 
     #[test]
