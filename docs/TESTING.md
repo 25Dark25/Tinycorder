@@ -42,6 +42,39 @@ These are skipped by default, as they need a graphics card, the network or the k
 Capture and encoding need a GPU and a desktop session, which CI runners do not have, so they were
 checked on real machines. What was checked, and what was not:
 
+2026-12-29, release builds of version 1.5.0, Windows 11, Intel UHD with Quick Sync, 1920x1080 at
+144 Hz. Its installer run, with its windows, over the published 1.4.0; the 38 settings were the same
+afterwards, and the new version was open:
+
+| 1.4.0 was | Result |
+|---|---|
+| Open | Closed by itself, 1.5.0 installed 4 s after *Install* |
+| In the system tray | The same, 4.3 s |
+| Recording, 2 runs | It asked first. After *Exit* the video is whole, 15.2 and 16.7 s without gaps |
+| Recording, an earlier run | The question was not on the screen 7 s after *Install*, for a reason not found. Not answered, the installer went on by itself; the recording too, and its video is whole, 98 s without gaps |
+
+Asked to close by an installer during a recording, 1.5.0 shows the question within 0.2 s, 8 times out
+of 8. The border around a region stays while the recording goes on; without its fix it was gone.
+
+Resource use against 1.4.0, portable copies with the settings of a new installation and a window
+changing colour on the screen, 6 runs each in turn. CPU in millions of cycles a second:
+
+| | 1.4.0 | 1.5.0 |
+|---|---|---|
+| Window open | 113 to 117; 94-95 MB | 107 to 119; 93-95 MB |
+| Recording at 60 fps | 559 on average (535 to 588); 215 MB | 555 on average (501 to 594); 213-216 MB |
+| Minimized | 12 to 14; 76-80 MB | 13 to 15; 76-78 MB |
+| `tinycorder.exe` | 8,527,360 bytes | 8,548,352 bytes |
+
+No recording had gaps, nor had the self-tests with a pause at 1080p and 720p.
+
+The Flatpak of 1.5.0 on Linux Mint 22.3 with Cinnamon (X11) in a virtual machine: a window recorded in
+sight, behind another, resized, minimized and until closed; the whole screen; and no screen saver in a
+recording of 32 s with one set to come after 20 s.
+
+Not verified: a real screen in HDR, a graphics card without NV12, unplugging a microphone,
+xdg-desktop-portal 1.22.1 or later, Wayland desktops, *Update now* to this version.
+
 2026-12-29, recording one window on X11 and cancelling the choice of a source, Linux Mint 22.3 with
 Cinnamon (X11) in a virtual machine, a debug build:
 
