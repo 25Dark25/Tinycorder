@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Windows: while a region of a display is recorded, a red border on the screen shows where it is
+  (#520). It is not in the video, and the mouse goes through it. *Show Region Border*, in the source's
+  options, turns it off. Thanks to @jcyrss for the idea.
+
 ### Fixed
 
 - Linux: during a recording, or while the replay buffer is on, the screen no longer turns off and the

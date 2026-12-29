@@ -95,6 +95,8 @@ pub const TEXT: &[(&str, &str)] = &[
     ("Vertical Region 9:16…", "竖屏区域 9:16…"),
     ("For TikTok, Shorts, Reels…", "用于 TikTok、Shorts、Reels 等"),
     ("Record Whole Source", "录制整个来源"),
+    ("Show Region Border", "显示区域边框"),
+    ("On the screen while recording; not in the video", "录制时显示在屏幕上，不会出现在视频中"),
     ("Remove Application Audio", "移除应用程序音频"),
     ("Camera", "摄像头"),
     ("Remove Camera", "移除摄像头"),

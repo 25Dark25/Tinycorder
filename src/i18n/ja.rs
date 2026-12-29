@@ -98,6 +98,8 @@ pub const TEXT: &[(&str, &str)] = &[
     ("Vertical Region 9:16…", "縦長の範囲 9:16…"),
     ("For TikTok, Shorts, Reels…", "TikTok、ショート、リールなどに"),
     ("Record Whole Source", "ソース全体を録画"),
+    ("Show Region Border", "範囲の枠を表示"),
+    ("On the screen while recording; not in the video", "録画中に画面に表示されます。動画には映りません"),
     ("Remove Application Audio", "アプリケーション音声を削除"),
     ("Camera", "カメラ"),
     ("Remove Camera", "カメラを削除"),
