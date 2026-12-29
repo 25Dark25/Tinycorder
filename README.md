@@ -65,7 +65,7 @@ On Windows, recording 1080p60 with audio takes about 200 MB of memory and 1.5 % 
 
 ## Requirements
 
-> **Status: stable (1.4.0).** Tested on one Windows 11 laptop and three Linux desktops;
+> **Status: stable (1.5.0).** Tested on one Windows 11 laptop and three Linux desktops;
 > [docs/TESTING.md](docs/TESTING.md) says what was and was not verified. It has not had any security
 > audit or independent code review. Most of the code was written with an AI coding assistant (Claude
 > Code) and then built and tested as described there.
@@ -370,14 +370,14 @@ A7FC EDEA D7E6 C343 7312  284A 442D A687 E0FF 73EE
 2. Verify the signature of the zip (or, the same way, of the `.msi` or the `.flatpak`):
 
    ```sh
-   gpg --verify tinycorder-1.4.0-portable-windows-x64.zip.asc tinycorder-1.4.0-portable-windows-x64.zip
+   gpg --verify tinycorder-1.5.0-portable-windows-x64.zip.asc tinycorder-1.5.0-portable-windows-x64.zip
    ```
 
    The output must say `Good signature` and show the fingerprint above.
 
 3. Optionally, compare the file's SHA-256 with the one in the release notes:
-   `sha256sum tinycorder-1.4.0-portable-windows-x64.zip`, or on Windows
-   `Get-FileHash tinycorder-1.4.0-portable-windows-x64.zip -Algorithm SHA256`.
+   `sha256sum tinycorder-1.5.0-portable-windows-x64.zip`, or on Windows
+   `Get-FileHash tinycorder-1.5.0-portable-windows-x64.zip -Algorithm SHA256`.
 
 Releases after 0.8.0 also have a build provenance attestation from GitHub for each file. It shows
 that the file was built by this repository's *Release build* workflow, and from which commit. With
