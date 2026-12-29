@@ -179,6 +179,8 @@ pub struct Grabber {
     cursor: bool,
     /// The window was closed. Asking for it is not enough: another may have its id already.
     closed: bool,
+    /// The property where a window says how wide the shadow is that it draws around itself.
+    shadow: u32,
 }
 
 /// A shared memory segment attached to the X server.
@@ -212,7 +214,8 @@ impl Grabber {
         };
         let red_first = red_first(conn.setup(), depth, visual)
             .ok_or_else(|| tr!("los colores de esta pantalla no son compatibles", "this screen's colours are not supported").to_owned())?;
-        let mut grabber = Self { conn, root, target, place, red_first, shm: None, cursor: false, closed: false };
+        let shadow = atom(&conn, "_GTK_FRAME_EXTENTS").unwrap_or_default();
+        let mut grabber = Self { conn, root, target, place, red_first, shm: None, cursor: false, closed: false, shadow };
         if matches!(target, Target::Monitor(_)) {
             grabber.follow()?;
         }
@@ -247,7 +250,8 @@ impl Grabber {
         let geometry = self.conn.get_geometry(window).map_err(could_not_read)?;
         let size = self.conn.get_geometry(picture).map_err(could_not_read)?;
         let corner = self.conn.translate_coordinates(window, self.root, 0, 0).map_err(could_not_read)?;
-        let (geometry, size, corner) = (geometry.reply(), size.reply(), corner.reply());
+        let shadow = self.conn.get_property(false, window, self.shadow, AtomEnum::CARDINAL, 0, 4).map_err(could_not_read)?;
+        let (geometry, size, corner, shadow) = (geometry.reply(), size.reply(), corner.reply(), shadow.reply());
         // Told before the answers if it was closed before it was asked for: the picture is then of
         // another window with its id.
         while let Some(event) = self.conn.poll_for_event().map_err(could_not_read)? {
@@ -266,15 +270,18 @@ impl Grabber {
         }
         let place = geometry.map_err(could_not_read).and_then(|window| {
             let (size, corner) = (size.map_err(could_not_read)?, corner.map_err(could_not_read)?);
-            // The picture has the window's border around it.
+            // The picture has the window's border around it, and inside it the shadow of one that
+            // draws its own title bar (GTK), which would be black.
             let border = window.border_width;
+            let (width, height) = (size.width.saturating_sub(2 * border).max(1), size.height.saturating_sub(2 * border).max(1));
+            let [left, right, top, bottom] = shadow.ok().and_then(|r| shadow_inside(&r.value32()?.collect::<Vec<_>>(), width, height)).unwrap_or_default();
             Ok(Place {
                 drawable: picture,
-                x: border as i16,
-                y: border as i16,
-                screen: (corner.dst_x.into(), corner.dst_y.into()),
-                width: size.width.saturating_sub(2 * border).max(1),
-                height: size.height.saturating_sub(2 * border).max(1),
+                x: (border + left) as i16,
+                y: (border + top) as i16,
+                screen: (i32::from(corner.dst_x) + i32::from(left), i32::from(corner.dst_y) + i32::from(top)),
+                width: width - left - right,
+                height: height - top - bottom,
             })
         });
         match place {
@@ -362,6 +369,13 @@ impl Grabber {
         // The server has written the picture by the time it replies.
         Ok(unsafe { std::slice::from_raw_parts(shm.addr, shm.size) }.to_vec())
     }
+}
+
+/// A window's shadow (left, right, top, bottom), if it leaves something of its picture.
+fn shadow_inside(sides: &[u32], width: u16, height: u16) -> Option<[u16; 4]> {
+    let &[left, right, top, bottom] = sides else { return None };
+    let fits = |a: u32, b: u32, size: u16| a.checked_add(b).is_some_and(|sum| sum < u32::from(size));
+    (fits(left, right, width) && fits(top, bottom, height)).then_some([left as u16, right as u16, top as u16, bottom as u16])
 }
 
 fn could_not_read(e: impl std::fmt::Display) -> String {
@@ -469,6 +483,13 @@ mod tests {
         draw();
         whole(&mut grabber, (100, 30));
         assert_eq!(grabber.place.screen, (13, 33), "inside the border");
+        // The shadow it draws around itself is left out; not one larger than the window.
+        list("_GTK_FRAME_EXTENTS", red, AtomEnum::CARDINAL, &[10, 20, 3, 5]);
+        whole(&mut grabber, (70, 22));
+        assert_eq!(grabber.place.screen, (23, 36), "inside the shadow");
+        list("_GTK_FRAME_EXTENTS", red, AtomEnum::CARDINAL, &[60, 60, 0, 0]);
+        whole(&mut grabber, (100, 30));
+        conn.delete_property(red, atom(&conn, "_GTK_FRAME_EXTENTS").unwrap()).unwrap().check().unwrap();
         conn.unmap_window(red).unwrap().check().unwrap();
         assert!(grabber.grab().unwrap().is_none() && !grabber.closed(), "minimized");
         conn.map_window(red).unwrap().check().unwrap();
