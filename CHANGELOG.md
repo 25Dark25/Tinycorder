@@ -12,6 +12,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Windows: while a region of a display is recorded, a red border on the screen shows where it is
   (#520). It is not in the video, and the mouse goes through it. *Show Region Border*, in the source's
   options, turns it off. Thanks to @jcyrss for the idea.
+- Linux: *Window Capture* on X11 desktops, such as Cinnamon, MATE and Xfce, where only a whole screen
+  could be recorded (#513). The window is recorded whole, also with others in front of it. Thanks to
+  @ekalcom for the idea and to @LoganHCDE.
 
 ### Fixed
 
@@ -23,6 +26,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Linux: on desktops with xdg-desktop-portal 1.22.1 or later, the dialog to choose the screen or window
   is no longer shown for every recording: the choice is remembered again (#515). Thanks to @El3ubid and
   @n3vzery.
+- After a pause, a recording could go on with the last moments of what was shown during it (#522). Now
+  nothing from the pause is in the file. A pause right at the start no longer leaves the sound late
+  until the end (#523). Thanks to @LoganHCDE.
+- A recording that was interrupted no longer loses its last seconds when the drive fails for a moment
+  while it is repaired: it is tried again at the next start (#524). Thanks to @LoganHCDE.
+- The error of a recording that could not be saved stays in sight when a screenshot or replay is saved at
+  the same moment (#525). Thanks to @LoganHCDE.
+- Windows: with the microphone on *Default*, a message says when the only one goes away during a
+  recording, and when there is sound again. The same for desktop audio (#526). Thanks to @LoganHCDE.
+- Linux: cancelling *Screen or Window Capture…* keeps the source there was (#527). Thanks to @LoganHCDE.
+- Windows: old graphics cards that cannot make the kind of picture video encoders take (NV12) can record,
+  with Windows' software encoder, which needs more CPU. Not tried on such a card yet. Thanks to
+  @LoganHCDE.
 
 ## [1.4.0] - 2026-12-27
 
