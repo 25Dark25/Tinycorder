@@ -3,6 +3,7 @@
 //! planes of the same texture. The video processor did it before, and still does when the picture
 //! is scaled: on an Intel card it took about 50 MB (31 MB to make, 21 MB more at its first frame).
 //! Where a driver has none that works, the canvas is made small first by the preview's shader.
+//! A card that knows no NV12 at all draws the planes into a texture each, for the CPU to read.
 //!
 //! BT.709, limited range, worked out in whole numbers so the graphics card's result can be checked
 //! to the byte. Chroma is the average of each 2x2 block. The video processor of an Intel card
@@ -231,6 +232,13 @@ pub struct Planes {
     chroma: ID3D11RenderTargetView,
 }
 
+/// The two planes as a texture each, and the copies the CPU reads them from.
+pub struct Apart {
+    planes: Planes,
+    /// Luma, then chroma: what is drawn into and its copy.
+    textures: [(ID3D11Texture2D, ID3D11Texture2D); 2],
+}
+
 impl Shaders {
     /// For `canvas`, `size` (BGRA): `None` where the graphics card cannot draw into NV12, or
     /// draws it wrong (some older drivers put the chroma into the luma plane): tried once on a
@@ -249,6 +257,19 @@ impl Shaders {
         let smaller = Smaller::new(device, canvas, input, size).ok()?;
         let shaders = Self::new(device, smaller.picture(), size)?;
         Some(Self { smaller: Some(smaller), ..shaders })
+    }
+
+    /// As `new` or `scaled`, for a card that cannot draw into NV12: only for `convert_apart`.
+    pub fn apart(device: &ID3D11Device, canvas: &ID3D11Texture2D, input: (u32, u32), size: (u32, u32)) -> Result<Self> {
+        if !size.0.is_multiple_of(2) || !size.1.is_multiple_of(2) {
+            return Err(windows::core::Error::empty());
+        }
+        if input == size {
+            return Self::reading(device, canvas, size);
+        }
+        let smaller = Smaller::new(device, canvas, input, size)?;
+        let shaders = Self::reading(device, smaller.picture(), size)?;
+        Ok(Self { smaller: Some(smaller), ..shaders })
     }
 
     fn reading(device: &ID3D11Device, canvas: &ID3D11Texture2D, size: (u32, u32)) -> Result<Self> {
@@ -272,8 +293,12 @@ impl Shaders {
 
     /// The planes of `texture`, an NV12 texture of the canvas's size made to be drawn into.
     pub fn planes(&self, device: &ID3D11Device, texture: &ID3D11Texture2D) -> Result<Planes> {
-        let view = |format: DXGI_FORMAT| -> Result<ID3D11RenderTargetView> {
-            // The format picks the plane: R8 the luma, R8G8 the chroma.
+        Self::views(device, texture, texture)
+    }
+
+    fn views(device: &ID3D11Device, luma: &ID3D11Texture2D, chroma: &ID3D11Texture2D) -> Result<Planes> {
+        let view = |texture: &ID3D11Texture2D, format: DXGI_FORMAT| -> Result<ID3D11RenderTargetView> {
+            // In an NV12 texture the format picks the plane: R8 the luma, R8G8 the chroma.
             let desc = D3D11_RENDER_TARGET_VIEW_DESC {
                 Format: format,
                 ViewDimension: D3D11_RTV_DIMENSION_TEXTURE2D,
@@ -283,7 +308,41 @@ impl Shaders {
             unsafe { device.CreateRenderTargetView(texture, Some(&desc), Some(&mut view))? };
             view.ok_or_else(windows::core::Error::empty)
         };
-        Ok(Planes { luma: view(DXGI_FORMAT_R8_UNORM)?, chroma: view(DXGI_FORMAT_R8G8_UNORM)? })
+        Ok(Planes { luma: view(luma, DXGI_FORMAT_R8_UNORM)?, chroma: view(chroma, DXGI_FORMAT_R8G8_UNORM)? })
+    }
+
+    /// Where `convert_apart` draws.
+    pub fn planes_apart(&self, device: &ID3D11Device) -> Result<Apart> {
+        let (width, height) = self.size;
+        let plane = |size, format| -> Result<_> { Ok((texture(device, size, format, None)?, staging(device, size, format)?)) };
+        let textures = [plane((width, height), DXGI_FORMAT_R8_UNORM)?, plane((width / 2, height / 2), DXGI_FORMAT_R8G8_UNORM)?];
+        Ok(Apart { planes: Self::views(device, &textures[0].0, &textures[1].0)?, textures })
+    }
+
+    /// Draws the canvas into `apart` and has the GPU copy it to where `read_apart` reads it.
+    pub fn convert_apart(&self, apart: &Apart) {
+        self.convert(&apart.planes);
+        for (drawn, copy) in &apart.textures {
+            unsafe { self.context.CopyResource(copy, drawn) };
+        }
+    }
+
+    /// Writes the bytes `convert_apart` drew to `out`, as `nv12` lays them out. It waits for the GPU.
+    ///
+    /// # Safety
+    /// `out` must have room for them: a byte and a half for each pixel.
+    pub unsafe fn read_apart(&self, apart: &Apart, out: *mut u8) -> Result<()> {
+        let (width, height) = (self.size.0 as usize, self.size.1 as usize);
+        for ((_, copy), (from, rows)) in apart.textures.iter().zip([(0, height), (height, height / 2)]) {
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            unsafe { self.context.Map(copy, 0, D3D11_MAP_READ, 0, Some(&mut mapped))? };
+            for y in 0..rows {
+                // Both have `width` bytes a row: chroma has half the pixels, of two bytes.
+                unsafe { mapped.pData.cast::<u8>().add(y * mapped.RowPitch as usize).copy_to_nonoverlapping(out.add((from + y) * width), width) };
+            }
+            unsafe { self.context.Unmap(copy, 0) };
+        }
+        Ok(())
     }
 
     /// Draws the canvas into `planes`.
@@ -366,14 +425,14 @@ pub(super) fn texture(device: &ID3D11Device, (width, height): (u32, u32), format
     texture.ok_or_else(windows::core::Error::empty)
 }
 
-/// The bytes of an NV12 texture, as `nv12` lays them out.
-pub(super) fn read(device: &ID3D11Device, texture: &ID3D11Texture2D, (width, height): (u32, u32)) -> Result<Vec<u8>> {
+/// A texture the CPU can read, for the GPU to copy another into.
+fn staging(device: &ID3D11Device, (width, height): (u32, u32), format: DXGI_FORMAT) -> Result<ID3D11Texture2D> {
     let desc = D3D11_TEXTURE2D_DESC {
         Width: width,
         Height: height,
         MipLevels: 1,
         ArraySize: 1,
-        Format: DXGI_FORMAT_NV12,
+        Format: format,
         SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
         Usage: D3D11_USAGE_STAGING,
         BindFlags: 0,
@@ -382,7 +441,12 @@ pub(super) fn read(device: &ID3D11Device, texture: &ID3D11Texture2D, (width, hei
     };
     let mut staging = None;
     unsafe { device.CreateTexture2D(&desc, None, Some(&mut staging))? };
-    let staging = staging.ok_or_else(windows::core::Error::empty)?;
+    staging.ok_or_else(windows::core::Error::empty)
+}
+
+/// The bytes of an NV12 texture, as `nv12` lays them out.
+pub(super) fn read(device: &ID3D11Device, texture: &ID3D11Texture2D, (width, height): (u32, u32)) -> Result<Vec<u8>> {
+    let staging = staging(device, (width, height), DXGI_FORMAT_NV12)?;
     let context = unsafe { device.GetImmediateContext()? };
     let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
     unsafe {
@@ -503,6 +567,27 @@ mod tests {
             let out = read(&device, &target, size).unwrap();
             assert!(out == nv12(&bgra, 64, 36), "the shaders and the CPU differ");
             assert!(Shaders::new(&device, &picture, (63, 36)).is_none(), "NV12 needs even sizes");
+        }
+    }
+
+    #[test]
+    fn a_card_without_nv12_converts_exactly_as_the_cpu() {
+        for (input, size) in [((66, 38), (66, 38)), ((101, 57), (66, 38))] {
+            let bgra = noise(input);
+            let (w, h) = (size.0 as usize, size.1 as usize);
+            let mut small = crate::capture::downscale(&bgra, (input.0 as usize, input.1 as usize), input.0 as usize * 4, (w, h));
+            // It gives RGBA.
+            small.as_chunks_mut::<4>().0.iter_mut().for_each(|p| p.swap(0, 2));
+            for device in devices() {
+                let picture = texture(&device, input, DXGI_FORMAT_B8G8R8A8_UNORM, Some(&bgra)).unwrap();
+                let shaders = Shaders::apart(&device, &picture, input, size).unwrap();
+                let apart = shaders.planes_apart(&device).unwrap();
+                shaders.convert_apart(&apart);
+                let mut out = vec![0; w * h * 3 / 2];
+                unsafe { shaders.read_apart(&apart, out.as_mut_ptr()) }.unwrap();
+                assert!(out == nv12(&small, w, h), "{input:?} to {size:?}");
+                assert!(Shaders::apart(&device, &picture, input, (65, 38)).is_err(), "NV12 needs even sizes");
+            }
         }
     }
 
