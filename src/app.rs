@@ -287,6 +287,16 @@ struct DisplayGone {
     said: String,
 }
 
+/// The source there was when the portal's dialog was opened to choose another.
+#[cfg(target_os = "linux")]
+struct ChosenBefore {
+    source: Option<SourceId>,
+    label: Option<String>,
+    region: Option<Region>,
+    absent_region: Option<Region>,
+    camera_only: bool,
+}
+
 /// The selected window was closed (see `App::follow_window`).
 #[cfg_attr(target_os = "linux", allow(dead_code))]
 struct WindowGone {
@@ -382,6 +392,9 @@ pub struct App {
     preview_after_saving: bool,
     /// What the status bar said of the last source that was lost, no longer so with another one.
     source_lost_said: Option<String>,
+    /// What to go back to if nothing is chosen in the portal's dialog, once it was opened.
+    #[cfg(target_os = "linux")]
+    chosen_before: Option<ChosenBefore>,
     /// The process of the window last selected, to know its new one by.
     #[cfg(not(target_os = "linux"))]
     window_owner: Option<u32>,
@@ -551,6 +564,8 @@ impl App {
             display_back: None,
             preview_after_saving: false,
             source_lost_said: None,
+            #[cfg(target_os = "linux")]
+            chosen_before: None,
             #[cfg(not(target_os = "linux"))]
             display_gone: None,
             #[cfg(not(target_os = "linux"))]
@@ -889,6 +904,20 @@ impl App {
     }
 
     fn select_source(&mut self, ctx: &egui::Context, id: SourceId) {
+        #[cfg(target_os = "linux")]
+        if id == SourceId::Portal {
+            // Not when the dialog was open already: that is no source yet.
+            if self.selected != Some(SourceId::Portal) || !capture::choosing() {
+                self.chosen_before = Some(ChosenBefore {
+                    source: self.selected,
+                    label: self.config.source_label.clone(),
+                    region: self.config.region,
+                    absent_region: self.config.absent_region,
+                    camera_only: self.config.camera_only(),
+                });
+            }
+            capture::ask_again(true);
+        }
         self.selected = Some(id);
         #[cfg(not(target_os = "linux"))]
         {
@@ -914,6 +943,30 @@ impl App {
         let said = self.source_lost_said.take();
         self.status.take_if(|s| said.as_ref() == Some(&s.text));
         self.restart_preview(ctx);
+    }
+
+    /// Nothing was chosen in the portal's dialog (it was cancelled, or the desktop has none): goes back
+    /// to the source there was. False if there was none, or it was chosen in that dialog too and is
+    /// not remembered: it would open again. The preview is still to be started.
+    #[cfg(target_os = "linux")]
+    fn go_back(&mut self, ctx: &egui::Context) -> bool {
+        // Once it was chosen, the remembered choice is that one.
+        if self.selected != Some(SourceId::Portal) || !capture::choosing() {
+            return false;
+        }
+        let Some(before) = self.chosen_before.take() else { return false };
+        let there = before.source.is_some() && (before.source != Some(SourceId::Portal) || capture::choice_remembered());
+        if !there && !before.camera_only {
+            return false;
+        }
+        self.selected = before.source.filter(|_| there);
+        (self.config.source_label, self.config.region, self.config.absent_region) = (before.label, before.region, before.absent_region);
+        capture::ask_again(false);
+        if before.camera_only && let Some(camera) = &mut self.config.camera {
+            camera.only = true;
+            self.restart_camera(ctx);
+        }
+        true
     }
 
     fn set_status(&mut self, text: impl Into<String>, file: Option<PathBuf>, error: bool) {
@@ -1764,6 +1817,11 @@ impl App {
         if matches!(why, StopReason::Ended) && stop_error.is_none() && self.selected == Some(SourceId::Portal) {
             (self.selected, self.texture) = (None, None);
         }
+        // Its dialog was cancelled: not opened again for the preview.
+        #[cfg(target_os = "linux")]
+        if stop_error.is_some() && self.selected == Some(SourceId::Portal) && capture::choosing() && !self.go_back(ctx) {
+            (self.selected, self.texture) = (None, None);
+        }
         self.capture_error = stop_error.clone().filter(|_| matches!(why, StopReason::Ended));
         if recording.is_none() {
             // Only the replay buffer: nothing to write; let the encoder wind down elsewhere.
@@ -2223,6 +2281,13 @@ impl App {
                 Some(_) if !by_user && (retry_display(self.selected, self.display_retried) || self.config.camera_only() && not_just_tried(self.display_retried)) => {
                     self.display_retried = Some(Instant::now());
                     self.restart_preview(ctx);
+                }
+                #[cfg(target_os = "linux")]
+                Some(e) if !started && self.go_back(ctx) => {
+                    self.restart_preview(ctx);
+                    let message = tr!("No se pudo capturar la fuente: {}", "Could not capture the source: {}", e);
+                    self.source_lost_said = Some(message.clone());
+                    self.set_status(message, None, true);
                 }
                 Some(e) => {
                     // On macOS a capture that cannot start says so a moment later: where the
@@ -2831,7 +2896,6 @@ impl App {
         // The portal's dialog lets the user pick the screen or window.
         #[cfg(target_os = "linux")]
         if ui.button(tr!("Captura de pantalla o ventana…", "Screen or Window Capture…")).clicked() {
-            capture::forget_choice();
             chosen = Some(AddChoice::Source(SourceId::Portal));
         }
         #[cfg(not(target_os = "linux"))]
@@ -5814,6 +5878,8 @@ mod tests {
             display_back: None,
             preview_after_saving: false,
             source_lost_said: None,
+            #[cfg(target_os = "linux")]
+            chosen_before: None,
             #[cfg(not(target_os = "linux"))]
             display_gone: None,
             #[cfg(not(target_os = "linux"))]
