@@ -298,7 +298,6 @@ struct ChosenBefore {
 }
 
 /// The selected window was closed (see `App::follow_window`).
-#[cfg_attr(target_os = "linux", allow(dead_code))]
 struct WindowGone {
     /// Until when a new window of the same name is looked for.
     until: Instant,
@@ -396,7 +395,6 @@ pub struct App {
     #[cfg(target_os = "linux")]
     chosen_before: Option<ChosenBefore>,
     /// The process of the window last selected, to know its new one by.
-    #[cfg(not(target_os = "linux"))]
     window_owner: Option<u32>,
     /// macOS lists sources in the background: the listing last read, and whether the saved
     /// source is still to be picked once the first listing is there.
@@ -570,7 +568,6 @@ impl App {
             display_gone: None,
             #[cfg(not(target_os = "linux"))]
             display_id: None,
-            #[cfg(not(target_os = "linux"))]
             window_owner: None,
             #[cfg(target_os = "macos")]
             listing: 0,
@@ -853,9 +850,10 @@ impl App {
             if saved_source(&capture::list_sources(), label).is_none() {
                 return false;
             }
+            self.window_owner = None;
             #[cfg(not(target_os = "linux"))]
             {
-                (self.display_gone, self.display_id, self.window_owner) = (None, None, None);
+                (self.display_gone, self.display_id) = (None, None);
             }
             self.texture = None;
             self.pick_saved_source();
@@ -919,9 +917,10 @@ impl App {
             capture::ask_again(true);
         }
         self.selected = Some(id);
+        (self.window_owner, self.window_gone) = (None, None);
         #[cfg(not(target_os = "linux"))]
         {
-            (self.display_gone, self.display_id, self.window_owner) = (None, None, None);
+            (self.display_gone, self.display_id) = (None, None);
         }
         #[cfg(target_os = "macos")]
         {
@@ -1206,16 +1205,14 @@ impl App {
             }
             return;
         }
-        #[cfg(not(target_os = "linux"))]
         if let Some(SourceId::Window(w)) = self.selected
-            && !capture::window_open(w)
+            && self.window_closed(w)
             && !self.follow_window(ctx)
         {
             return;
         }
         self.window_gone = None;
         let Some(source) = self.selected else { return };
-        #[cfg(not(target_os = "linux"))]
         if let SourceId::Window(w) = source {
             self.window_owner = capture::window_owner(w);
         }
@@ -1238,20 +1235,45 @@ impl App {
         }
     }
 
+    /// Whether the selected window was closed.
+    fn window_closed(&self, window: isize) -> bool {
+        #[cfg(target_os = "linux")]
+        if self.window_gone.is_some() || !self.same_window(window) {
+            return true;
+        }
+        !capture::window_open(window)
+    }
+
+    /// Whether the window with the selected one's id is still that one: X11 gives the id of a closed
+    /// window to the next that opens, maybe at once and another application's.
+    #[cfg(target_os = "linux")]
+    fn same_window(&self, window: isize) -> bool {
+        if self.window_owner.is_some() && capture::window_owner(window) != self.window_owner {
+            return false;
+        }
+        let known = self.window_owner.is_some();
+        let (Some(label), Some(name)) = (self.config.source_label.as_deref(), capture::window_name(window)) else { return known };
+        match (window_app(&name), window_app(label)) {
+            // Its title may be another by now.
+            (Some(app), Some(selected)) => app == selected,
+            _ => known || name == label,
+        }
+    }
+
     /// The selected window was closed. A game switching between full screen and a window closes
     /// its window and opens a new one with the same name, maybe a moment later: that one is
     /// selected instead. It is looked for every 250 ms for 2 s; then the source is lost.
-    #[cfg(not(target_os = "linux"))]
     fn follow_window(&mut self, ctx: &egui::Context) -> bool {
         // Only a window that was not there before: not another one already open with that name.
         // Those listed when the window was first missed: by the next try a listing taken in the
         // background (macOS) may already hold the new window.
         let now = Instant::now();
-        let sources = &self.sources;
+        let (sources, selected) = (&self.sources, self.selected);
         let gone = self.window_gone.get_or_insert_with(|| WindowGone {
             until: now + Duration::from_secs(2),
             next: now,
-            known: sources.iter().map(|s| s.id).collect(),
+            // On X11 the new one may have the closed one's id.
+            known: sources.iter().map(|s| s.id).filter(|&id| cfg!(not(target_os = "linux")) || Some(id) != selected).collect(),
             error: self.status.as_ref().filter(|s| s.error).map(|s| s.text.clone()),
         });
         let known = std::mem::take(&mut gone.known);
@@ -1694,9 +1716,8 @@ impl App {
         }
         // A game that just changed between full screen and a window closed the one selected: the new
         // one is recorded.
-        #[cfg(not(target_os = "linux"))]
         let source = match source {
-            Some(SourceId::Window(w)) if !capture::window_open(w) => match self.follow_window(ctx).then_some(self.selected).flatten() {
+            Some(SourceId::Window(w)) if self.window_closed(w) => match self.follow_window(ctx).then_some(self.selected).flatten() {
                 Some(new) => {
                     self.window_gone = None;
                     Some(new)
@@ -1821,6 +1842,11 @@ impl App {
         #[cfg(target_os = "linux")]
         if stop_error.is_some() && self.selected == Some(SourceId::Portal) && capture::choosing() && !self.go_back(ctx) {
             (self.selected, self.texture) = (None, None);
+        }
+        // The window was closed: the one with its id now, if any, is another.
+        #[cfg(target_os = "linux")]
+        if matches!(why, StopReason::Ended) && stop_error.is_none() && matches!(self.selected, Some(SourceId::Window(_))) && self.follow_window(ctx) {
+            self.window_gone = None;
         }
         self.capture_error = stop_error.clone().filter(|_| matches!(why, StopReason::Ended));
         if recording.is_none() {
@@ -2314,8 +2340,13 @@ impl App {
                     .into(),
                 ),
                 // Its window was closed: a new one of the same name is looked for.
-                #[cfg(not(target_os = "linux"))]
-                None if matches!(self.selected, Some(SourceId::Window(_))) => self.restart_preview(ctx),
+                None if matches!(self.selected, Some(SourceId::Window(_))) => {
+                    // On X11 the one with its id now, if any, is another.
+                    if cfg!(not(target_os = "linux")) || self.follow_window(ctx) {
+                        self.window_gone = None;
+                        self.restart_preview(ctx);
+                    }
+                }
                 None => self.source_lost(source_gone().into()),
             }
         }
@@ -2882,9 +2913,11 @@ impl App {
             ui.label(RichText::new(e).color(TEXT_MUTED));
             ui.separator();
         }
-        // On Linux only an X11 desktop lists its screens; the portal's dialog is the other way.
+        // On Linux only an X11 desktop lists its screens and windows; the portal's dialog is the
+        // other way.
         let monitors: Vec<&Source> = self.sources.iter().filter(|s| matches!(s.id, SourceId::Monitor(_))).collect();
-        if cfg!(not(target_os = "linux")) || !monitors.is_empty() {
+        let listed = cfg!(not(target_os = "linux")) || !monitors.is_empty();
+        if listed {
             icon_menu(ui, Icon::Display, tr!("Captura de pantalla", "Display Capture"), |ui| {
                 for s in monitors {
                     if ui.button(&s.label).clicked() {
@@ -2893,21 +2926,22 @@ impl App {
                 }
             });
         }
+        if listed {
+            icon_menu(ui, Icon::Window, tr!("Captura de ventana", "Window Capture"), |ui| {
+                egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
+                    for s in self.sources.iter().filter(|s| matches!(s.id, SourceId::Window(_))) {
+                        if called(ui.add(egui::Button::new(&s.label).truncate()).on_hover_text(&s.label), || s.label.clone(), "").clicked() {
+                            chosen = Some(AddChoice::Source(s.id));
+                        }
+                    }
+                });
+            });
+        }
         // The portal's dialog lets the user pick the screen or window.
         #[cfg(target_os = "linux")]
         if ui.button(tr!("Captura de pantalla o ventana…", "Screen or Window Capture…")).clicked() {
             chosen = Some(AddChoice::Source(SourceId::Portal));
         }
-        #[cfg(not(target_os = "linux"))]
-        icon_menu(ui, Icon::Window, tr!("Captura de ventana", "Window Capture"), |ui| {
-            egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
-                for s in self.sources.iter().filter(|s| matches!(s.id, SourceId::Window(_))) {
-                    if called(ui.add(egui::Button::new(&s.label).truncate()).on_hover_text(&s.label), || s.label.clone(), "").clicked() {
-                        chosen = Some(AddChoice::Source(s.id));
-                    }
-                }
-            });
-        });
         #[cfg(not(target_os = "linux"))]
         icon_menu(ui, Icon::Speaker, tr!("Captura de audio de aplicación", "Application Audio Capture"), |ui| {
             egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
@@ -5713,7 +5747,6 @@ fn repair_given_up(e: &std::io::Error, path: &Path) -> bool {
 
 /// The window that takes the place of one that closed: with the same name, not there before
 /// (`known`) and, when it is known, of the same process: another program's may have that name too.
-#[cfg(not(target_os = "linux"))]
 fn new_window(sources: &[Source], known: &[SourceId], label: Option<&str>, owner: Option<u32>, owner_of: impl Fn(isize) -> Option<u32>) -> Option<SourceId> {
     let same_owner = |window| owner.is_none() || owner_of(window) == owner;
     sources
@@ -5737,6 +5770,7 @@ fn source_gone() -> &'static str {
 fn retry_display(selected: Option<SourceId>, last: Option<Instant>) -> bool {
     let there = match selected {
         Some(SourceId::Monitor(_)) => true,
+        // On X11 its capture has tried again by itself.
         #[cfg(not(target_os = "linux"))]
         Some(SourceId::Window(w)) => capture::window_open(w),
         _ => false,
@@ -5884,7 +5918,6 @@ mod tests {
             display_gone: None,
             #[cfg(not(target_os = "linux"))]
             display_id: None,
-            #[cfg(not(target_os = "linux"))]
             window_owner: None,
             #[cfg(target_os = "macos")]
             listing: 0,
@@ -6870,7 +6903,6 @@ mod tests {
         assert_eq!(found("Display 2 (1920×1080)"), None);
     }
 
-    #[cfg(not(target_os = "linux"))]
     #[test]
     fn a_closed_window_is_followed_only_to_a_new_one_of_its_process() {
         let sources: Vec<_> = [(1, "Game — game.exe"), (2, "Game — game.exe"), (3, "Game — game.exe"), (4, "Other — game.exe")]
@@ -7050,19 +7082,15 @@ mod tests {
         assert_eq!(status.file.as_deref(), Some(std::path::Path::new("rec.mp4")));
         // A new window of the same name is looked for a moment (a game switching to full screen
         // opens one), then the closed window is no longer the source.
-        #[cfg(not(target_os = "linux"))]
-        {
-            assert!(app.window_gone.is_some(), "a new window is not looked for");
-            let now = Instant::now();
-            app.window_gone = Some(WindowGone { until: now, next: now, known: Vec::new(), error: None });
-            app.restart_preview(&ctx);
-        }
+        assert!(app.window_gone.is_some(), "a new window is not looked for");
+        let now = Instant::now();
+        app.window_gone = Some(WindowGone { until: now, next: now, known: Vec::new(), error: None });
+        app.restart_preview(&ctx);
         assert!(app.selected.is_none(), "the closed window is still shown as the source");
         let status = app.status.as_ref().expect("status");
         assert!(status.text.starts_with("Grabación guardada"), "status: {}", status.text);
     }
 
-    #[cfg(not(target_os = "linux"))]
     #[test]
     fn a_display_whose_capture_broke_off_is_tried_again_once() {
         let display = Some(SourceId::Monitor(1));
