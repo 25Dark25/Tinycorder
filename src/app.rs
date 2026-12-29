@@ -2137,6 +2137,7 @@ impl App {
             tray.update(state);
         }
 
+        let mut recording = None;
         if let RecState::Saving(rx) = &self.rec
             && let Ok(result) = rx.try_recv()
         {
@@ -2146,8 +2147,9 @@ impl App {
             self.preview_after_saving = true;
             // Said again: why the recording is shorter than expected must not go with "saving…".
             let stopped = self.capture_error.take();
-            match result {
+            recording = Some(match result {
                 Ok(path) => {
+                    // Before a repair, below, saves the settings.
                     self.config.recording_finished(&path);
                     // Shown with where the file is, which is no error.
                     if let Some(e) = &stopped {
@@ -2158,21 +2160,21 @@ impl App {
                         Some(e) => tr!("La captura se detuvo: {}. Grabación guardada: {}", "Capture stopped: {}. Recording saved: {}", e, name),
                         None => tr!("Grabación guardada: {}", "Recording saved: {}", name),
                     };
-                    self.announce(saved(msg, path));
+                    saved(msg, path)
                 }
                 Err(e) => {
                     let e = stopped.filter(|stopped| *stopped != e).map(|stopped| format!("{stopped}; {e}")).unwrap_or(e);
-                    self.announce(failed(tr!("Error al guardar la grabación: {}", "Error saving the recording: {}", e)));
+                    failed(tr!("Error al guardar la grabación: {}", "Error saving the recording: {}", e))
                 }
-            }
+            });
         }
 
         self.repair_recordings();
         let (done, running) = std::mem::take(&mut self.jobs).into_iter().partition(JoinHandle::is_finished);
         self.jobs = running;
-        // A recording saved while the replay buffer goes on, a replay or a screenshot. Errors
-        // last: a file saved at the same moment must not hide them.
-        let mut statuses: Vec<Status> = done.into_iter().filter_map(|job| job.join().ok()).collect();
+        // The recording above, one saved while the replay buffer goes on, a replay or a screenshot.
+        // Errors last: a file saved at the same moment must not hide them.
+        let mut statuses: Vec<Status> = done.into_iter().filter_map(|job| job.join().ok()).chain(recording).collect();
         statuses.sort_by_key(|s| s.error);
         for status in statuses {
             if let Some(path) = &status.file {
@@ -7177,15 +7179,26 @@ mod tests {
 
     #[test]
     fn a_file_saved_at_the_same_moment_does_not_hide_a_failed_save() {
+        let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
         let ctx = test_context();
-        let mut app = test_app();
-        app.spawn_job(&ctx, || failed("disk full".into()));
-        app.spawn_job(&ctx, || saved("replay saved".into(), PathBuf::from("replay.mp4")));
-        while !app.jobs.iter().all(JoinHandle::is_finished) {
-            thread::sleep(Duration::from_millis(1));
+        // The recording by itself, or with the replay buffer going on.
+        for by_itself in [true, false] {
+            let mut app = test_app();
+            if by_itself {
+                let (tx, rx) = mpsc::channel();
+                tx.send(Err("disk full".into())).unwrap();
+                app.rec = RecState::Saving(rx);
+            } else {
+                app.spawn_job(&ctx, || failed("disk full".into()));
+            }
+            app.spawn_job(&ctx, || saved("replay saved".into(), PathBuf::from("replay.mp4")));
+            while !app.jobs.iter().all(JoinHandle::is_finished) {
+                thread::sleep(Duration::from_millis(1));
+            }
+            app.poll(&ctx);
+            let status = &app.status.as_ref().unwrap().text;
+            assert!(status.contains("disk full"), "{status}");
         }
-        app.poll(&ctx);
-        assert_eq!(app.status.as_ref().unwrap().text, "disk full");
     }
 
     #[test]
