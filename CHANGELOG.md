@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-29
+
 ### Added
 
 - Windows: while a region of a display is recorded, a red border on the screen shows where it is
@@ -20,7 +22,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Windows: recordings, screenshots and the preview of a screen in HDR are no longer washed out and too
   white. The colours are those of the screen; what is brighter than white, as in HDR games, is eased
-  instead of cut off. The files are still in the usual range (SDR), so they look right anywhere.
+  instead of cut off. The files are still in the usual range (SDR), so they look right anywhere. Not
+  tried on a real HDR screen yet.
 - Linux: during a recording, or while the replay buffer is on, the screen no longer turns off and the
   computer no longer goes to sleep by themselves.
 - Linux: on desktops with xdg-desktop-portal 1.22.1 or later, the dialog to choose the screen or window
@@ -1390,7 +1393,8 @@ changes.
 - Minimum supported Rust version: 1.95.
 - Releases ship `THIRD-PARTY-LICENSES.html` with the licenses of the bundled crates.
 
-[Unreleased]: https://github.com/25Dark25/Tinycorder/compare/v1.4.0...HEAD
+[Unreleased]: https://github.com/25Dark25/Tinycorder/compare/v1.5.0...HEAD
+[1.5.0]: https://github.com/25Dark25/Tinycorder/compare/v1.4.0...v1.5.0
 [1.4.0]: https://github.com/25Dark25/Tinycorder/compare/v1.3.0...v1.4.0
 [1.3.0]: https://github.com/25Dark25/Tinycorder/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/25Dark25/Tinycorder/compare/v1.1.0...v1.2.0

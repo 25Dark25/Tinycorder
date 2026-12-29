@@ -49,6 +49,11 @@
     <control>keyboard</control>
   </supports>
   <releases>
+    <release version="1.5.0" date="2026-12-29">
+      <description>
+        <p>On X11 desktops, such as Cinnamon, MATE and Xfce, a single window can be recorded, also with others in front of it. The screen no longer turns off during a recording. On desktops with a recent xdg-desktop-portal, the chosen screen or window is remembered again. Nothing shown during a pause is left in the recording.</p>
+      </description>
+    </release>
     <release version="1.4.0" date="2026-12-27">
       <description>
         <p>Tinycorder can be used with a screen reader: buttons, settings and dialogs have names. Help › Diagnostics shows what a bug report needs, to read and copy. A lower recording quality, Low, makes files half the size of Standard. The window no longer freezes when the recordings folder is on a network drive that does not answer.</p>
