@@ -272,11 +272,14 @@ impl Encoder {
         let fps = s.fps.max(1);
         let h264 = H264::new(device, s.output, fps, s.bitrate)
             .map_err(|e| tr!("no se pudo iniciar el codificador H.264: {}", "could not start the H.264 encoder: {}", e))?;
-        let name = Mutex::new(h264.name.clone());
         let aacs = (0..s.audio_tracks).map(|_| Aac::new().map(Com)).collect::<windows::core::Result<Vec<_>>>().map_err(|e| e.to_string())?;
         let audio = (!aacs.is_empty()).then(|| Audio { format: Format::aac(AAC_BITRATE), tracks: aacs.len() });
         outputs.lock().unwrap().set_audio_format(audio);
         let canvas = create_canvas(device, s.input, s.output)?;
+        // Frames in memory are for the software encoder, should the card's have started.
+        let software = if canvas.converter.0.in_memory() { h264.software_instead(device, fps, s.bitrate) } else { None };
+        let h264 = software.unwrap_or(h264);
+        let name = Mutex::new(h264.name.clone());
         let inner = Arc::new(Inner {
             canvas,
             clock,
@@ -761,7 +764,8 @@ fn feed(inner: &Inner, h264: &H264) -> Result<(), Failed> {
                     if inner.output.lock().unwrap().take_keyframe_request() {
                         h264.force_keyframe();
                     }
-                    h264.push(inner.canvas.converter.0.texture(slot), time(n), TICKS_PER_SECOND / fps).map_err(failed)?;
+                    let frame = inner.canvas.converter.0.frame(slot).map_err(failed)?;
+                    h264.push(&frame, time(n), TICKS_PER_SECOND / fps).map_err(failed)?;
                     given += 1;
                     inner.encoded.fetch_add(1, Ordering::Relaxed);
                 }

@@ -10,7 +10,7 @@ use crate::i18n::tr;
 
 pub use crate::platform::capture::{Session, app_running, list_audio_apps, list_sources, window_open, window_owner};
 #[cfg(target_os = "linux")]
-pub use crate::platform::capture::{forget_choice, window_name};
+pub use crate::platform::capture::{ask_again, choice_remembered, choosing, window_name};
 #[cfg(target_os = "macos")]
 pub use crate::platform::capture::audio_app;
 #[cfg(target_os = "macos")]

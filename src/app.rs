@@ -287,6 +287,16 @@ struct DisplayGone {
     said: String,
 }
 
+/// The source there was when the portal's dialog was opened to choose another.
+#[cfg(target_os = "linux")]
+struct ChosenBefore {
+    source: Option<SourceId>,
+    label: Option<String>,
+    region: Option<Region>,
+    absent_region: Option<Region>,
+    camera_only: bool,
+}
+
 /// The selected window was closed (see `App::follow_window`).
 struct WindowGone {
     /// Until when a new window of the same name is looked for.
@@ -381,6 +391,9 @@ pub struct App {
     preview_after_saving: bool,
     /// What the status bar said of the last source that was lost, no longer so with another one.
     source_lost_said: Option<String>,
+    /// What to go back to if nothing is chosen in the portal's dialog, once it was opened.
+    #[cfg(target_os = "linux")]
+    chosen_before: Option<ChosenBefore>,
     /// The process of the window last selected, to know its new one by.
     window_owner: Option<u32>,
     /// macOS lists sources in the background: the listing last read, and whether the saved
@@ -549,6 +562,8 @@ impl App {
             display_back: None,
             preview_after_saving: false,
             source_lost_said: None,
+            #[cfg(target_os = "linux")]
+            chosen_before: None,
             #[cfg(not(target_os = "linux"))]
             display_gone: None,
             #[cfg(not(target_os = "linux"))]
@@ -887,6 +902,20 @@ impl App {
     }
 
     fn select_source(&mut self, ctx: &egui::Context, id: SourceId) {
+        #[cfg(target_os = "linux")]
+        if id == SourceId::Portal {
+            // Not when the dialog was open already: that is no source yet.
+            if self.selected != Some(SourceId::Portal) || !capture::choosing() {
+                self.chosen_before = Some(ChosenBefore {
+                    source: self.selected,
+                    label: self.config.source_label.clone(),
+                    region: self.config.region,
+                    absent_region: self.config.absent_region,
+                    camera_only: self.config.camera_only(),
+                });
+            }
+            capture::ask_again(true);
+        }
         self.selected = Some(id);
         (self.window_owner, self.window_gone) = (None, None);
         #[cfg(not(target_os = "linux"))]
@@ -913,6 +942,30 @@ impl App {
         let said = self.source_lost_said.take();
         self.status.take_if(|s| said.as_ref() == Some(&s.text));
         self.restart_preview(ctx);
+    }
+
+    /// Nothing was chosen in the portal's dialog (it was cancelled, or the desktop has none): goes back
+    /// to the source there was. False if there was none, or it was chosen in that dialog too and is
+    /// not remembered: it would open again. The preview is still to be started.
+    #[cfg(target_os = "linux")]
+    fn go_back(&mut self, ctx: &egui::Context) -> bool {
+        // Once it was chosen, the remembered choice is that one.
+        if self.selected != Some(SourceId::Portal) || !capture::choosing() {
+            return false;
+        }
+        let Some(before) = self.chosen_before.take() else { return false };
+        let there = before.source.is_some() && (before.source != Some(SourceId::Portal) || capture::choice_remembered());
+        if !there && !before.camera_only {
+            return false;
+        }
+        self.selected = before.source.filter(|_| there);
+        (self.config.source_label, self.config.region, self.config.absent_region) = (before.label, before.region, before.absent_region);
+        capture::ask_again(false);
+        if before.camera_only && let Some(camera) = &mut self.config.camera {
+            camera.only = true;
+            self.restart_camera(ctx);
+        }
+        true
     }
 
     fn set_status(&mut self, text: impl Into<String>, file: Option<PathBuf>, error: bool) {
@@ -1351,7 +1404,7 @@ impl App {
                 {
                     let mut outputs = session.shared.outputs.lock().unwrap();
                     let paused = outputs.file_paused();
-                    outputs.set_file_paused(!paused);
+                    outputs.set_file_paused(!paused, session.shared.clock.elapsed());
                 }
             }
             Action::Screenshot => self.take_screenshot(ctx),
@@ -1785,6 +1838,11 @@ impl App {
         if matches!(why, StopReason::Ended) && stop_error.is_none() && self.selected == Some(SourceId::Portal) {
             (self.selected, self.texture) = (None, None);
         }
+        // Its dialog was cancelled: not opened again for the preview.
+        #[cfg(target_os = "linux")]
+        if stop_error.is_some() && self.selected == Some(SourceId::Portal) && capture::choosing() && !self.go_back(ctx) {
+            (self.selected, self.texture) = (None, None);
+        }
         // The window was closed: the one with its id now, if any, is another.
         #[cfg(target_os = "linux")]
         if matches!(why, StopReason::Ended) && stop_error.is_none() && matches!(self.selected, Some(SourceId::Window(_))) && self.follow_window(ctx) {
@@ -2163,6 +2221,7 @@ impl App {
             tray.update(state);
         }
 
+        let mut recording = None;
         if let RecState::Saving(rx) = &self.rec
             && let Ok(result) = rx.try_recv()
         {
@@ -2172,8 +2231,9 @@ impl App {
             self.preview_after_saving = true;
             // Said again: why the recording is shorter than expected must not go with "saving…".
             let stopped = self.capture_error.take();
-            match result {
+            recording = Some(match result {
                 Ok(path) => {
+                    // Before a repair, below, saves the settings.
                     self.config.recording_finished(&path);
                     // Shown with where the file is, which is no error.
                     if let Some(e) = &stopped {
@@ -2184,21 +2244,21 @@ impl App {
                         Some(e) => tr!("La captura se detuvo: {}. Grabación guardada: {}", "Capture stopped: {}. Recording saved: {}", e, name),
                         None => tr!("Grabación guardada: {}", "Recording saved: {}", name),
                     };
-                    self.announce(saved(msg, path));
+                    saved(msg, path)
                 }
                 Err(e) => {
                     let e = stopped.filter(|stopped| *stopped != e).map(|stopped| format!("{stopped}; {e}")).unwrap_or(e);
-                    self.announce(failed(tr!("Error al guardar la grabación: {}", "Error saving the recording: {}", e)));
+                    failed(tr!("Error al guardar la grabación: {}", "Error saving the recording: {}", e))
                 }
-            }
+            });
         }
 
         self.repair_recordings();
         let (done, running) = std::mem::take(&mut self.jobs).into_iter().partition(JoinHandle::is_finished);
         self.jobs = running;
-        // A recording saved while the replay buffer goes on, a replay or a screenshot. Errors
-        // last: a file saved at the same moment must not hide them.
-        let mut statuses: Vec<Status> = done.into_iter().filter_map(|job| job.join().ok()).collect();
+        // The recording above, one saved while the replay buffer goes on, a replay or a screenshot.
+        // Errors last: a file saved at the same moment must not hide them.
+        let mut statuses: Vec<Status> = done.into_iter().filter_map(|job| job.join().ok()).chain(recording).collect();
         statuses.sort_by_key(|s| s.error);
         for status in statuses {
             if let Some(path) = &status.file {
@@ -2247,6 +2307,13 @@ impl App {
                 Some(_) if !by_user && (retry_display(self.selected, self.display_retried) || self.config.camera_only() && not_just_tried(self.display_retried)) => {
                     self.display_retried = Some(Instant::now());
                     self.restart_preview(ctx);
+                }
+                #[cfg(target_os = "linux")]
+                Some(e) if !started && self.go_back(ctx) => {
+                    self.restart_preview(ctx);
+                    let message = tr!("No se pudo capturar la fuente: {}", "Could not capture the source: {}", e);
+                    self.source_lost_said = Some(message.clone());
+                    self.set_status(message, None, true);
                 }
                 Some(e) => {
                     // On macOS a capture that cannot start says so a moment later: where the
@@ -2873,7 +2940,6 @@ impl App {
         // The portal's dialog lets the user pick the screen or window.
         #[cfg(target_os = "linux")]
         if ui.button(tr!("Captura de pantalla o ventana…", "Screen or Window Capture…")).clicked() {
-            capture::forget_choice();
             chosen = Some(AddChoice::Source(SourceId::Portal));
         }
         #[cfg(not(target_os = "linux"))]
@@ -5716,9 +5782,10 @@ fn not_just_tried(last: Option<Instant>) -> bool {
     last.is_none_or(|at| at.elapsed() >= Duration::from_secs(5))
 }
 
-/// An audio input that stopped with an error (its device was unplugged, say).
+/// An audio input that stopped with an error (its device was unplugged, say), and is not looking
+/// for its device by itself.
 fn input_failed(input: &Option<Input>) -> bool {
-    input.as_ref().is_some_and(|i| i.shared.error().is_some())
+    input.as_ref().is_some_and(|i| i.shared.gave_up())
 }
 
 /// Whether an input runs on another device than `wanted` (`None`: the default one).
@@ -5845,6 +5912,8 @@ mod tests {
             display_back: None,
             preview_after_saving: false,
             source_lost_said: None,
+            #[cfg(target_os = "linux")]
+            chosen_before: None,
             #[cfg(not(target_os = "linux"))]
             display_gone: None,
             #[cfg(not(target_os = "linux"))]
@@ -7205,15 +7274,26 @@ mod tests {
 
     #[test]
     fn a_file_saved_at_the_same_moment_does_not_hide_a_failed_save() {
+        let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
         let ctx = test_context();
-        let mut app = test_app();
-        app.spawn_job(&ctx, || failed("disk full".into()));
-        app.spawn_job(&ctx, || saved("replay saved".into(), PathBuf::from("replay.mp4")));
-        while !app.jobs.iter().all(JoinHandle::is_finished) {
-            thread::sleep(Duration::from_millis(1));
+        // The recording by itself, or with the replay buffer going on.
+        for by_itself in [true, false] {
+            let mut app = test_app();
+            if by_itself {
+                let (tx, rx) = mpsc::channel();
+                tx.send(Err("disk full".into())).unwrap();
+                app.rec = RecState::Saving(rx);
+            } else {
+                app.spawn_job(&ctx, || failed("disk full".into()));
+            }
+            app.spawn_job(&ctx, || saved("replay saved".into(), PathBuf::from("replay.mp4")));
+            while !app.jobs.iter().all(JoinHandle::is_finished) {
+                thread::sleep(Duration::from_millis(1));
+            }
+            app.poll(&ctx);
+            let status = &app.status.as_ref().unwrap().text;
+            assert!(status.contains("disk full"), "{status}");
         }
-        app.poll(&ctx);
-        assert_eq!(app.status.as_ref().unwrap().text, "disk full");
     }
 
     #[test]

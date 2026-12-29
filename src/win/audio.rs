@@ -39,17 +39,37 @@ pub fn list_devices(kind: InputKind) -> Vec<Device> {
 pub fn capture(kind: InputKind, device_id: Option<&str>, shared: &InputShared) -> Result<(), Box<dyn Error>> {
     wasapi::initialize_mta().ok()?;
     let follows_default = device_id.is_none() && matches!(kind, InputKind::System | InputKind::Microphone);
+    keep_open(kind, follows_default, shared, |opened| stream(kind, device_id, shared, follows_default, opened))
+}
+
+/// Opens `stream` again when it ends, as `capture` says; it sets its argument once it runs.
+pub(crate) fn keep_open(
+    kind: InputKind,
+    follows_default: bool,
+    shared: &InputShared,
+    mut stream: impl FnMut(&mut bool) -> Result<(), Box<dyn Error>>,
+) -> Result<(), Box<dyn Error>> {
     let mut opened = false;
+    // When the stream in use was lost.
+    let mut lost = Instant::now();
     while !shared.stopped() {
         let started = Instant::now();
-        match stream(kind, device_id, shared, follows_default, &mut opened) {
-            Ok(()) => {}
-            Err(_) if follows_default && opened => {
+        let mut ran = false;
+        let ended = stream(&mut ran);
+        opened |= ran;
+        match ended {
+            Ok(()) => lost = Instant::now(),
+            Err(e) if follows_default && opened => {
                 shared.silent();
                 // The device went away, or its format changed, while it was in use: the default one
                 // may be ready already.
-                if started.elapsed() >= Duration::from_secs(1) {
+                if ran && started.elapsed() >= Duration::from_secs(1) {
+                    lost = Instant::now();
                     continue;
+                }
+                // Windows can take a moment to switch to another: only then is it told.
+                if lost.elapsed() >= Duration::from_secs(2) {
+                    shared.failed(explain(kind, e).to_string());
                 }
                 // No default device for now (the only one was unplugged): try again shortly, still
                 // stopping at once when asked.
@@ -70,6 +90,9 @@ pub fn capture(kind: InputKind, device_id: Option<&str>, shared: &InputShared) -
 fn explain(kind: InputKind, e: Box<dyn Error>) -> Box<dyn Error> {
     const AUDCLNT_E_DEVICE_INVALIDATED: HRESULT = HRESULT(0x88890004_u32 as i32);
     const AUDCLNT_E_DEVICE_IN_USE: HRESULT = HRESULT(0x8889000A_u32 as i32);
+    // There is no default device: the only one is gone.
+    const ERROR_NOT_FOUND: HRESULT = HRESULT(0x80070490_u32 as i32);
+    let gone = tr!("el dispositivo se desconectó o se desactivó", "the device was unplugged or turned off");
     let windows = match e.downcast_ref::<wasapi::WasapiError>() {
         Some(wasapi::WasapiError::Windows(w)) => Some(w),
         _ => e.downcast_ref::<windows::core::Error>(),
@@ -77,7 +100,8 @@ fn explain(kind: InputKind, e: Box<dyn Error>) -> Box<dyn Error> {
     let Some(windows) = windows else { return e };
     let mut known = vec![
         (AUDCLNT_E_DEVICE_IN_USE, tr!("otra aplicación usa este dispositivo en modo exclusivo", "another app is using this device in exclusive mode")),
-        (AUDCLNT_E_DEVICE_INVALIDATED, tr!("el dispositivo se desconectó o se desactivó", "the device was unplugged or turned off")),
+        (AUDCLNT_E_DEVICE_INVALIDATED, gone),
+        (ERROR_NOT_FOUND, gone),
     ];
     // Windows' privacy settings block microphones only.
     if kind == InputKind::Microphone {

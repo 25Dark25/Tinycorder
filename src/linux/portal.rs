@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use ashpd::PortalError;
 use ashpd::desktop::screencast::{
@@ -71,9 +72,17 @@ async fn select_sources(proxy: &Screencast, session: &Session<Screencast>, curso
     Ok(())
 }
 
+/// Another choice was asked for and not made yet: `start` shows the dialog, whatever is remembered.
+static ASK: AtomicBool = AtomicBool::new(false);
+/// How many times the portal was asked: only the answer to the last one is a choice. An earlier
+/// dialog may still be open, and answered later.
+static ASKED: AtomicU64 = AtomicU64::new(0);
+
 /// Asks the portal for a stream; shows the dialog unless an earlier choice can be restored.
 pub fn start(cursor: bool) -> Result<Cast, String> {
-    let token = token_path().and_then(|p| saved_token(&p));
+    let request = ASKED.fetch_add(1, Ordering::Relaxed) + 1;
+    let ask = choosing();
+    let token = if ask { None } else { remembered() };
     let result = pollster::block_on(async {
         let proxy = Screencast::new().await?;
         let session = proxy.create_session(CreateSessionOptions::default()).await?;
@@ -82,11 +91,14 @@ pub fn start(cursor: bool) -> Result<Cast, String> {
         select_sources(&proxy, &session, cursor, token.as_deref()).await?;
         let streams = proxy.start(&session, None, StartCastOptions::default()).await?.response()?;
         let node = streams.streams().first().map(|s| s.pipe_wire_node_id());
-        let new_token = streams.restore_token().map(str::to_owned);
+        if node.is_some() && ASKED.load(Ordering::Relaxed) == request {
+            let settled = remember(streams.restore_token(), ask);
+            ASK.store(!settled, Ordering::Relaxed);
+        }
         let fd = proxy.open_pipe_wire_remote(&session, OpenPipeWireRemoteOptions::default()).await?;
-        Ok::<_, ashpd::Error>((session, closed, fd, node, new_token))
+        Ok::<_, ashpd::Error>((session, closed, fd, node))
     });
-    let (session, closed, fd, node, new_token) = result.map_err(|e| match e {
+    let (session, closed, fd, node) = result.map_err(|e| match e {
         ashpd::Error::Response(ashpd::desktop::ResponseError::Cancelled) => {
             tr!("se canceló la elección de pantalla o ventana", "choosing a screen or window was cancelled").to_owned()
         }
@@ -100,17 +112,29 @@ pub fn start(cursor: bool) -> Result<Cast, String> {
         }
         e => e.to_string(),
     })?;
+    let node = node.ok_or_else(|| tr!("el portal no devolvió ninguna imagen", "the portal returned no stream").to_owned())?;
+    Ok(Cast { fd, node, session, closed })
+}
+
+/// Keeps the token of the choice just made, for the next session. Of another choice (`another`) the
+/// one before is forgotten first, whether this one can be kept or not. False if the one before is
+/// still there: the next session has to ask.
+fn remember(token: Option<&str>, another: bool) -> bool {
+    let Some(path) = token_path() else { return true };
+    if another {
+        let _ = std::fs::remove_file(&path);
+    }
     // Restore tokens are single use: keep the new one for next time.
-    if let (Some(token), Some(path)) = (new_token, token_path()) {
+    if let Some(token) = token {
         let _ = std::fs::create_dir_all(path.parent().unwrap_or(&path));
         // Whole or not at all: a disk that is full leaves the file empty.
         let new = path.with_extension("new");
-        if std::fs::write(&new, token).and_then(|()| std::fs::rename(&new, &path)).is_err() {
-            let _ = std::fs::remove_file(&new);
+        if std::fs::write(&new, token).and_then(|()| std::fs::rename(&new, &path)).is_ok() {
+            return true;
         }
+        let _ = std::fs::remove_file(&new);
     }
-    let node = node.ok_or_else(|| tr!("el portal no devolvió ninguna imagen", "the portal returned no stream").to_owned())?;
-    Ok(Cast { fd, node, session, closed })
+    !another || !path.exists()
 }
 
 /// The `Closed` signal of `session`, on the connection the portal sends it to.
@@ -127,11 +151,20 @@ pub(super) async fn closed_signal<T: SessionPortal>(connection: &zbus::Connectio
     Ok(MessageStream::for_match_rule(rule, connection, Some(1)).await?)
 }
 
-/// Forgets the remembered choice, so the next session asks again.
-pub fn forget() {
-    if let Some(path) = token_path() {
-        let _ = std::fs::remove_file(path);
-    }
+/// The next sessions ask, until a choice is made (`ask`), or go on with the one remembered. That one
+/// stays until there is another: the dialog may be cancelled.
+pub fn ask_again(ask: bool) {
+    ASK.store(ask, Ordering::Relaxed);
+}
+
+/// Whether another choice was asked for and not made yet.
+pub fn choosing() -> bool {
+    ASK.load(Ordering::Relaxed)
+}
+
+/// The token of the choice a session can go on with, without asking.
+pub fn remembered() -> Option<String> {
+    saved_token(&token_path()?)
 }
 
 /// Keeps the screen on, and the computer from sleeping, while it lives: desktops turn both off when

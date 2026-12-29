@@ -137,6 +137,8 @@ pub struct Outputs<M: Muxer> {
     /// its times moved back by the pause; the replay buffer keeps everything.
     paused: bool,
     resuming: bool,
+    /// When it was last resumed: the encoder may still have frames from the pause to hand over.
+    resumed: i64,
     /// Time taken out of the file by pauses, where the last pause began and ended (its video), the
     /// file's first time and the end of its last video packet (encoder times).
     skipped: i64,
@@ -166,6 +168,7 @@ impl<M: Muxer> Default for Outputs<M> {
             encoder_error: None,
             paused: false,
             resuming: false,
+            resumed: 0,
             skipped: 0,
             paused_from: 0,
             resumed_at: 0,
@@ -188,8 +191,9 @@ impl<M: Muxer> Outputs<M> {
         (self.audio_end, self.audio_from, self.file_bytes) = (i64::MIN, i64::MIN, 0);
     }
 
-    /// Pauses or resumes the recording (not the replay buffer).
-    pub fn set_file_paused(&mut self, paused: bool) {
+    /// Pauses or resumes the recording (not the replay buffer), `now` on the recording clock, which
+    /// starts again with the encoder: zero before that.
+    pub fn set_file_paused(&mut self, paused: bool, now: Duration) {
         if self.path.is_none() || paused == self.paused {
             return;
         }
@@ -202,7 +206,7 @@ impl<M: Muxer> Outputs<M> {
             self.pending_audio.clear();
         } else {
             // The file goes on at a keyframe, asked for now; audio from then on waits for it.
-            (self.resuming, self.keyframe_wanted) = (true, true);
+            (self.resuming, self.keyframe_wanted, self.resumed) = (true, true, (now.as_nanos() / 100) as i64);
             self.pending_audio.clear();
         }
     }
@@ -279,25 +283,26 @@ impl<M: Muxer> Outputs<M> {
                 }
             }
         }
+        // Shown during the pause, so not for the file. The one asked for may be such a frame too.
+        let early = self.resuming && packet.time < self.resumed;
+        self.keyframe_wanted |= early && packet.key;
         // A file that could not be created is not tried again at every keyframe.
         if let (Some(path), None, None, true, false, Some(video)) =
-            (&self.path, &self.file, &self.error, packet.key, self.paused, &self.video_format)
+            (&self.path, &self.file, &self.error, packet.key && !early, self.paused, &self.video_format)
         {
             match Paced::create(path, video, self.audio_format.as_ref(), packet.time) {
                 Ok(file) => {
-                    for audio in self.pending_audio.drain(..) {
-                        if let Err(e) = file.write(false, &audio) {
-                            self.error.get_or_insert(e);
-                        }
-                    }
                     (self.file, self.file_start, self.file_end, self.resuming) = (Some(file), packet.time, packet.time, false);
+                    for audio in std::mem::take(&mut self.pending_audio) {
+                        self.write_file(false, &audio);
+                    }
                 }
                 Err(e) => {
                     self.error.get_or_insert(e);
                 }
             }
         }
-        if self.resuming && packet.key && self.file.is_some() {
+        if self.resuming && packet.key && !early && self.file.is_some() {
             // The pause is taken out: the file goes on from where it stopped.
             self.skipped += packet.time - self.file_end;
             (self.resuming, self.resumed_at, self.audio_from) = (false, packet.time, self.audio_end);
@@ -905,6 +910,11 @@ mod tests {
         assert_eq!(*written.lock().unwrap(), vec![(true, 0), (false, 10), (true, 20)]);
     }
 
+    /// The time of frame `n` at 30 fps.
+    fn at(n: i64) -> Duration {
+        Duration::from_nanos((n * (TICKS_PER_SECOND / 30) * 100) as u64)
+    }
+
     /// 30 fps video (a keyframe every 2 s, or when asked for) and audio every 1/30 s, from `from`
     /// to `to` seconds, given to `outputs`.
     fn feed(outputs: &mut Outputs<FakeMuxer>, written: &Arc<Mutex<Vec<(bool, i64)>>>, from: i64, to: i64) {
@@ -924,10 +934,10 @@ mod tests {
         let step = TICKS_PER_SECOND / 30;
         outputs.video(Packet { duration: step, ..packet(0, true) }, || Ok(written.clone()));
         outputs.video(Packet { duration: step, ..packet(step, false) }, || unreachable!());
-        outputs.set_file_paused(true);
+        outputs.set_file_paused(true, Duration::ZERO);
         // Made before the video stopped, and after.
         outputs.audio(vec![packet(step, true), packet(2 * step, true)]);
-        outputs.set_file_paused(false);
+        outputs.set_file_paused(false, Duration::ZERO);
         // Late, from the pause, and then the file goes on.
         outputs.audio(vec![packet(3 * step, true)]);
         outputs.video(Packet { duration: step, ..packet(10 * step, true) }, || unreachable!());
@@ -953,8 +963,8 @@ mod tests {
             }
         }
         // The file's video ends at frame 22 and its sound at 30.
-        outputs.set_file_paused(true);
-        outputs.set_file_paused(false);
+        outputs.set_file_paused(true, at(30));
+        outputs.set_file_paused(false, at(30));
         for n in 60..90 {
             audio(&mut outputs, n);
             video(&mut outputs, n, n == 60);
@@ -966,19 +976,40 @@ mod tests {
     }
 
     #[test]
+    fn a_pause_right_after_the_first_frame_does_not_delay_the_sound() {
+        // The encoder takes 10 frames' time to make the first, whose sound waits for it.
+        let step = TICKS_PER_SECOND / 30;
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let mut outputs = Outputs::<FakeMuxer>::default();
+        outputs.start_file(PathBuf::from("rec.mp4"));
+        outputs.audio((0..10).map(|n| packet(n * step, true)).collect());
+        let video = |outputs: &mut Outputs<FakeMuxer>, n: i64, key| outputs.video(Packet { duration: step, ..packet(n * step, key) }, || Ok(written.clone()));
+        video(&mut outputs, 0, true);
+        outputs.set_file_paused(true, at(30));
+        outputs.set_file_paused(false, at(30));
+        for n in 60..90 {
+            outputs.audio(vec![packet(n * step, true)]);
+            video(&mut outputs, n, n == 60);
+        }
+        let times: Vec<i64> = written.lock().unwrap().iter().filter(|(v, _)| !*v).map(|(_, t)| *t / step).collect();
+        // Each once and in order, as above.
+        assert_eq!(times, (0..31).collect::<Vec<_>>());
+    }
+
+    #[test]
     fn a_pause_is_left_out_of_the_file_but_not_out_of_the_replay_buffer() {
         let written = Arc::new(Mutex::new(Vec::new()));
         let mut outputs = Outputs::<FakeMuxer>::default();
         outputs.set_replay(Some(20));
         outputs.start_file(PathBuf::from("rec.mp4"));
         feed(&mut outputs, &written, 0, 2);
-        outputs.set_file_paused(true);
+        outputs.set_file_paused(true, at(60));
         assert!(outputs.file_paused());
         feed(&mut outputs, &written, 2, 5);
         let frames = |n: i64| Duration::from_nanos((n * (TICKS_PER_SECOND / 30) * 100) as u64);
         assert_eq!(outputs.recorded(), frames(60), "the timer stops while paused");
         // At 5 s, between keyframes: the file goes on at the one asked for.
-        outputs.set_file_paused(false);
+        outputs.set_file_paused(false, at(150));
         feed(&mut outputs, &written, 5, 7);
         assert_eq!(outputs.recorded(), frames(120));
         outputs.take_file().unwrap().finish().unwrap();
@@ -1024,20 +1055,58 @@ mod tests {
     }
 
     #[test]
+    fn nothing_shown_during_a_pause_is_recorded_when_the_encoder_is_behind() {
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let mut outputs = Outputs::<FakeMuxer>::default();
+        outputs.start_file(PathBuf::from("rec.mp4"));
+        let step = TICKS_PER_SECOND / 30;
+        // The encoder hands each frame over 4 frames late, so the request reaches it 4 frames
+        // before the one it is made at, and it makes a keyframe every 60 frames anyway.
+        let mut asked = Vec::new();
+        for now in 0..100i64 {
+            match now {
+                30 => outputs.set_file_paused(true, at(now)),
+                64 => outputs.set_file_paused(false, at(now)),
+                _ => {}
+            }
+            let n = now - 4;
+            if n < 0 {
+                continue;
+            }
+            if outputs.take_keyframe_request() {
+                asked.push(n);
+            }
+            let key = n % 60 == 0 || asked.last() == Some(&n);
+            outputs.audio(vec![Packet { duration: step, ..packet(now * step, true) }]);
+            outputs.video(Packet { duration: step, ..packet(n * step, key) }, || Ok(written.clone()));
+        }
+        // Up to the pause, then from the resume on: frame 64, where frame 60 is a keyframe too.
+        assert_eq!((outputs.paused_from / step, outputs.resumed_at / step), (26, 64));
+        // Paused and resumed before its first frame: that is not one from the pause either.
+        outputs.start_file(PathBuf::from("rec.mp4"));
+        outputs.set_file_paused(true, at(100));
+        outputs.set_file_paused(false, at(130));
+        for n in [120, 130] {
+            outputs.video(Packet { duration: step, ..packet(n * step, true) }, || unreachable!());
+        }
+        assert_eq!(outputs.file_start / step, 130);
+    }
+
+    #[test]
     fn pausing_again_before_the_file_goes_on_takes_the_pause_out_once() {
         let written = Arc::new(Mutex::new(Vec::new()));
         let mut outputs = Outputs::<FakeMuxer>::default();
         outputs.start_file(PathBuf::from("rec.mp4"));
         feed(&mut outputs, &written, 0, 2);
-        outputs.set_file_paused(true);
+        outputs.set_file_paused(true, at(60));
         feed(&mut outputs, &written, 2, 5);
         // Resumed and paused again before the keyframe the file would go on at.
-        outputs.set_file_paused(false);
-        outputs.set_file_paused(true);
+        outputs.set_file_paused(false, at(150));
+        outputs.set_file_paused(true, at(150));
         feed(&mut outputs, &written, 5, 8);
         let frames = |n: i64| Duration::from_nanos((n * (TICKS_PER_SECOND / 30) * 100) as u64);
         assert_eq!(outputs.recorded(), frames(60), "still 2 s while paused");
-        outputs.set_file_paused(false);
+        outputs.set_file_paused(false, at(240));
         feed(&mut outputs, &written, 8, 10);
         assert_eq!(outputs.recorded(), frames(120));
         outputs.take_file().unwrap().finish().unwrap();
