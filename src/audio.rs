@@ -90,6 +90,8 @@ struct Failure {
     why: Option<String>,
     /// When its stream was last opened, unless it failed since.
     opened: Option<Instant>,
+    /// Its capture is opening it again by itself.
+    retried: bool,
 }
 
 impl InputShared {
@@ -144,6 +146,17 @@ impl InputShared {
     /// The capture's stream runs.
     pub(crate) fn opened(&self) {
         self.failure.lock().unwrap().opened = Some(Instant::now());
+    }
+
+    /// The capture's stream failed, and is tried again.
+    #[cfg(windows)]
+    pub(crate) fn failed(&self, why: String) {
+        *self.failure.lock().unwrap() = Failure { why: Some(why), opened: None, retried: true };
+    }
+
+    /// Whether it failed and has to be started again to work.
+    pub fn gave_up(&self) -> bool {
+        self.error().is_some() && !self.failure.lock().unwrap().retried
     }
 
     /// Whether the capture thread should stop.
@@ -237,7 +250,7 @@ impl Input {
                         let why = result.err().unwrap_or_else(|| {
                             tr!("la entrada de audio dejó de enviar sonido", "the audio input stopped sending sound").to_owned()
                         });
-                        *shared.failure.lock().unwrap() = Failure { why: Some(why), opened: None };
+                        *shared.failure.lock().unwrap() = Failure { why: Some(why), opened: None, retried: false };
                         // Dropping the input wakes it.
                         let failed = Instant::now();
                         while !shared.stopped() && (ended || failed.elapsed() < RETRY || !shared.recorded.load(Ordering::Relaxed)) {
@@ -636,6 +649,40 @@ mod tests {
             drop(input);
             assert!(removed.elapsed() < Duration::from_millis(40));
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_default_device_that_goes_away_is_told_until_there_is_one_again() {
+        let there = Arc::new(AtomicBool::new(true));
+        let input = Input::start_with(InputKind::Microphone, None, 1.0, None, {
+            let there = there.clone();
+            move |shared| {
+                let stream = |opened: &mut bool| {
+                    if there.load(Ordering::Relaxed) {
+                        (*opened, _) = (true, shared.opened());
+                    }
+                    while there.load(Ordering::Relaxed) && !shared.stopped() {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    if shared.stopped() { Ok(()) } else { Err("unplugged".into()) }
+                };
+                crate::platform::audio::keep_open(InputKind::Microphone, true, shared, stream).map_err(|e| e.to_string())
+            }
+        });
+        wait_for(|| input.shared.failure.lock().unwrap().opened.is_some());
+        assert!(input.shared.failure.lock().unwrap().opened.is_some());
+        // Not at once: there may be another a moment later.
+        there.store(false, Ordering::Relaxed);
+        thread::sleep(Duration::from_millis(500));
+        assert_eq!(input.shared.error(), None);
+        // Told after 2 s, and looked for every second.
+        (0..4).for_each(|_| wait_for(|| input.shared.error().is_some()));
+        assert_eq!(input.shared.error().as_deref(), Some("unplugged"));
+        assert!(!input.shared.gave_up(), "started again, it would no longer look for the device");
+        there.store(true, Ordering::Relaxed);
+        (0..3).for_each(|_| wait_for(|| input.shared.error().is_none()));
+        assert_eq!(input.shared.error(), None);
     }
 
     #[test]
