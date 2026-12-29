@@ -55,9 +55,20 @@ pub fn app_running(_pid: u32, _exe: &str) -> bool {
     false
 }
 
-/// Forgets the screen or window chosen in the portal, so the next session asks again.
-pub fn forget_choice() {
-    portal::forget();
+/// The next sessions ask for a screen or window until one is chosen, though one is remembered; or,
+/// without `ask`, go on with that one.
+pub fn ask_again(ask: bool) {
+    portal::ask_again(ask);
+}
+
+/// Whether another screen or window was asked for and not chosen yet.
+pub fn choosing() -> bool {
+    portal::choosing()
+}
+
+/// Whether a session can go on with the screen or window chosen before, without asking.
+pub fn choice_remembered() -> bool {
+    portal::remembered().is_some()
 }
 
 /// State shared between the capture thread, the audio mixer and the UI (as on Windows).
