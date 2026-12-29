@@ -128,7 +128,8 @@ seen at first sight:
 - **Display or window capture**, with or without the cursor. On Windows a
   display is duplicated (DXGI Desktop Duplication), which also records a game in exclusive
   full screen; windows go through Windows Graphics Capture, and a window that fills its screen alone
-  (a game in full screen) is recorded by duplicating that screen.
+  (a game in full screen) is recorded by duplicating that screen. There, a display in HDR is
+  recorded in the usual range (SDR), with its colours converted.
 - **Region recording**: drag a rectangle on the preview to record only that part. On Windows, a red
   border on the screen shows where the region of a display is while it is recorded. It is not in the
   video, and *Show Region Border*, in the source's options, turns it off.
