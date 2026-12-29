@@ -752,9 +752,12 @@ fn border_strip([left, top, right, bottom]: [i32; 4]) -> windows::core::Result<H
 unsafe extern "system" fn border_procedure(window: HWND, message: u32, wparam: windows::Win32::Foundation::WPARAM, lparam: windows::Win32::Foundation::LPARAM) -> windows::Win32::Foundation::LRESULT {
     use windows::Win32::Foundation::{COLORREF, LRESULT, RECT};
     use windows::Win32::Graphics::Gdi::{DC_BRUSH, FillRect, GetStockObject, HBRUSH, HDC, SetDCBrushColor};
-    use windows::Win32::UI::WindowsAndMessaging::{DefWindowProcW, GetClientRect, WM_ERASEBKGND};
-    if message != WM_ERASEBKGND {
-        return unsafe { DefWindowProcW(window, message, wparam, lparam) };
+    use windows::Win32::UI::WindowsAndMessaging::{DefWindowProcW, GetClientRect, WM_CLOSE, WM_ERASEBKGND};
+    match message {
+        WM_ERASEBKGND => {}
+        // An installer asks every window to close (see `notice_installers`): the recording may go on.
+        WM_CLOSE => return LRESULT(0),
+        _ => return unsafe { DefWindowProcW(window, message, wparam, lparam) },
     }
     let dc = HDC(wparam.0 as *mut _);
     let mut area = RECT::default();
@@ -1237,6 +1240,21 @@ mod tests {
                 assert!(l >= screen[0] && t >= screen[1] && r <= screen[2] && b <= screen[3], "{x},{y}: off the screen");
             }
         }
+    }
+
+    #[test]
+    fn an_installer_does_not_take_the_region_border_away() {
+        use windows::Win32::UI::WindowsAndMessaging::{IsWindow, SendMessageW, WM_CLOSE};
+        let border = RegionBorder::show(BorderPlace { screen: [0, 0, 60, 60], region: [10, 10, 50, 50], thick: 3 });
+        let strips = border.strips.clone();
+        let there = || strips.iter().filter(|&&strip| unsafe { IsWindow(Some(strip)) }.as_bool()).count();
+        assert_eq!(there(), 4);
+        for &strip in &strips {
+            unsafe { SendMessageW(strip, WM_CLOSE, None, None) };
+        }
+        assert_eq!(there(), 4, "gone from a recording that goes on");
+        drop(border);
+        assert_eq!(there(), 0);
     }
 
     #[test]
