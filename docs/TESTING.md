@@ -33,6 +33,7 @@ These are skipped by default, as they need a graphics card, the network or the k
 | `win::mf::a_still_picture_does_not_take_the_whole_bitrate` | A picture that does not change takes less than 70 % of the bitrate after two seconds. | `cargo test --release a_still_picture -- --ignored` |
 | `win::hotkeys::another_key_held_down_is_seen` | Another key held down with push-to-talk's is seen. It presses Left Shift and F24. | `cargo test another_key_held_down -- --ignored` |
 | `app::the_replay_buffer_keeps_what_the_closed_application_did` | An application closed and opened again: the replay buffer keeps its last seconds, and starts again with its sound once they are out of it. It opens a window. | `cargo test keeps_what_the_closed_application_did -- --ignored` |
+| `linux::x11::a_window_is_read_behind_others_resized_minimized_and_until_closed` | A window on X11: behind another, resized, with a shadow of its own, minimized and closed. It needs an X server without a window manager. | `xvfb-run cargo test until_closed -- --ignored` |
 | `update::the_latest_installer_is_downloaded_and_checked` | The latest release's installer is downloaded and matches its SHA-256; with a wrong one it is refused. | `cargo test the_latest_installer -- --ignored` |
 | `camera::resize_speed`, `capture::preview_downscale_speed` | How long scaling the webcam and the preview takes. | `cargo test --release _speed -- --ignored --nocapture` |
 
@@ -40,6 +41,29 @@ These are skipped by default, as they need a graphics card, the network or the k
 
 Capture and encoding need a GPU and a desktop session, which CI runners do not have, so they were
 checked on real machines. What was checked, and what was not:
+
+2026-12-29, recording one window on X11 and cancelling the choice of a source, Linux Mint 22.3 with
+Cinnamon (X11) in a virtual machine, a debug build:
+
+| What was tried | Result |
+|---|---|
+| A window with another over all of it | Only the window is recorded |
+| Made smaller while recording | Followed; the rest of the video is black |
+| Minimized and shown again, and closed | The last picture stays; the recording is saved |
+| A GTK window with its own title bar | Recorded without the shadow around it, also once maximized |
+| A program that closes its window and opens another of the same name, with the preview and while recording | The new one is followed; the recording is saved |
+| *Screen or Window Capture…*, which this desktop does not have, with a display or a window as the source | The source stays, and the status bar says why |
+
+Not verified: the dialogs of GNOME and KDE, a real graphics driver, games in full screen.
+
+The same day, recording without NV12 textures, as on old graphics cards, Windows 11, Intel UHD, in a build
+changed to always do so: 1080p and 720p at 60 fps with no frame lost and the colours of a screenshot,
+7 s of CPU for a recording of 6 s against about 1 s with Quick Sync. Not verified: a real card of that
+kind.
+
+Pausing, the same computer, 3 recordings with their middle third paused, at 1080p and 720p: picture and
+sound end within 20 ms of each other. Recordings of 4 s, 6 of each in turn: 0.70 s of CPU against 0.69 s
+before these changes, and the same memory. Not verified: unplugging the only microphone.
 
 2026-12-29, the border around a region being recorded, a release build, Windows 11, Intel UHD with
 Quick Sync, 1920x1080 at 100 %:
