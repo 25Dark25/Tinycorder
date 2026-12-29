@@ -15,6 +15,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Windows: recordings, screenshots and the preview of a screen in HDR are no longer washed out and too
+  white. The colours are those of the screen; what is brighter than white, as in HDR games, is eased
+  instead of cut off. The files are still in the usual range (SDR), so they look right anywhere.
 - Linux: during a recording, or while the replay buffer is on, the screen no longer turns off and the
   computer no longer goes to sleep by themselves.
 - Linux: on desktops with xdg-desktop-portal 1.22.1 or later, the dialog to choose the screen or window

@@ -17,7 +17,7 @@ use windows_capture::settings::{
 };
 use windows::System::DispatcherQueueController;
 use windows::Win32::Foundation::{CloseHandle, E_INVALIDARG, HANDLE, HWND, LPARAM, RECT, TRUE, WPARAM};
-use windows::Win32::Graphics::Dxgi::DXGI_ERROR_UNSUPPORTED;
+use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, DXGI_ERROR_UNSUPPORTED, IDXGIFactory1};
 use windows::Win32::System::Power::{PowerCreateRequest, PowerRequestDisplayRequired, PowerRequestSystemRequired, PowerSetRequest};
 use windows::Win32::System::Threading::{
     GetCurrentProcessId, GetCurrentThreadId, OpenProcess, POWER_REQUEST_CONTEXT_SIMPLE_STRING, PROCESS_NAME_WIN32,
@@ -42,7 +42,7 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::core::{BOOL, Interface, PCWSTR, PWSTR};
 use windows_capture::window::Window;
 
-use super::duplication::{Duplication, OnFrame, Screen, device_for};
+use super::duplication::{Duplication, OnFrame, Picture, Screen, device_for, hdr_white};
 use super::encoder::{Com, Encoder, EncoderSettings, Outputs};
 use super::preview::Shrinker;
 use crate::camera::{CameraFrame, CameraShared};
@@ -90,6 +90,12 @@ pub fn list_displays() -> Vec<Source> {
         out[..=i].rotate_right(1);
     }
     out
+}
+
+/// How bright white is on each display in HDR, in nits, for the diagnostics.
+pub fn hdr_displays() -> Vec<u32> {
+    let displays = Monitor::enumerate().unwrap_or_default();
+    displays.iter().filter_map(|m| hdr_white(m.as_raw_hmonitor() as isize)).map(|white| (white * 80.0).round() as u32).collect()
 }
 
 /// What tells the monitor from any other while it is connected and when it is back, when Windows
@@ -269,22 +275,51 @@ struct Sink {
 }
 
 /// Windows Graphics Capture's side of a capture.
-struct Handler(Sink);
+struct Handler {
+    sink: Sink,
+    /// Of the screen captured, or the window's, as [`hdr_white`] gives it.
+    hdr_white: Option<f32>,
+    /// The pictures of a screen in HDR, made 8-bit.
+    picture: Picture,
+}
+
+impl Handler {
+    fn of(sink: Sink, hdr_white: Option<f32>) -> Self {
+        Self { sink, hdr_white, picture: Picture::default() }
+    }
+}
+
+/// What Windows Graphics Capture is asked for: a screen in HDR as it is, see `duplication::duplicate`.
+fn color_format(hdr_white: Option<f32>) -> ColorFormat {
+    if hdr_white.is_some() { ColorFormat::Rgba16F } else { ColorFormat::Bgra8 }
+}
 
 impl GraphicsCaptureApiHandler for Handler {
-    type Flags = Flags;
+    type Flags = (Flags, Option<f32>);
     type Error = BoxError;
 
     fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
-        Ok(Self(Sink::new(ctx.flags)))
+        let (flags, hdr_white) = ctx.flags;
+        Ok(Self::of(Sink::new(flags), hdr_white))
     }
 
     fn on_frame_arrived(&mut self, frame: &mut Frame, _control: InternalCaptureControl) -> Result<(), Self::Error> {
-        self.0.frame(frame.device(), frame.device_context(), frame.as_raw_texture(), false)
+        let (device, context, texture) = (frame.device(), frame.device_context(), frame.as_raw_texture());
+        if self.hdr_white.is_none() {
+            return self.sink.frame(device, context, texture, false);
+        }
+        let lock: ID3D11Multithread = context.cast()?;
+        unsafe { lock.Enter() };
+        let taken = self.picture.take(device, context, texture, self.hdr_white);
+        unsafe { lock.Leave() };
+        match taken? {
+            Some(picture) => self.sink.frame(device, context, picture, true),
+            None => Ok(()),
+        }
     }
 
     fn on_closed(&mut self) -> Result<(), Self::Error> {
-        self.0.ended();
+        self.sink.ended();
         Ok(())
     }
 }
@@ -375,13 +410,13 @@ fn capture_window(window: HWND, options: &WindowOptions, sink: Sink, stop: &Atom
     // The encoder, the screenshot and the window use the device from other threads.
     let _ = unsafe { context.cast::<ID3D11Multithread>().map_err(|e| e.to_string())?.SetMultithreadProtected(true) };
     let thread_id = unsafe { GetCurrentThreadId() };
-    let handler = Arc::new(parking_lot::Mutex::new(Handler(sink)));
+    let handler = Arc::new(parking_lot::Mutex::new(Handler::of(sink, None)));
     // A picture that could not be recorded ends the capture; a duplication that fails does not.
     let unusable = Arc::new(Mutex::new(None));
     let mut on_frame: OnFrame = Box::new({
         let (handler, unusable) = (handler.clone(), unusable.clone());
         move |device: &_, context: &_, texture: &_| {
-            let used = handler.lock().0.frame(device, context, texture, true);
+            let used = handler.lock().sink.frame(device, context, texture, true);
             if let Err(e) = &used {
                 *unusable.lock().unwrap() = Some(e.to_string());
             }
@@ -423,17 +458,19 @@ fn capture_window(window: HWND, options: &WindowOptions, sink: Sink, stop: &Atom
             }
         }
         if !window_open(window.0 as isize) {
-            handler.lock().0.ended();
+            handler.lock().sink.ended();
             break Ok(());
         }
         let failed = Arc::new(parking_lot::Mutex::new(None));
         let monitor = monitor_of(window);
         let interval = update_interval(options.fps, monitor);
+        let hdr_white = hdr_white(monitor);
+        handler.lock().hdr_white = hdr_white;
         let capture = match capture_with_extras(window, options, interval, &device, &context, &handler, &failed) {
             Ok(c) => c,
             // Closing: it ends as when it closes during the capture.
             Err(_) if !window_open(window.0 as isize) || unsafe { !IsWindowVisible(window).as_bool() } => {
-                handler.lock().0.ended();
+                handler.lock().sink.ended();
                 break Ok(());
             }
             Err(e) => break Err(e),
@@ -441,12 +478,17 @@ fn capture_window(window: HWND, options: &WindowOptions, sink: Sink, stop: &Atom
         if let Some(s) = started.take() {
             let _ = s.send(thread_id);
         }
+        // Out of date once a screen changes, HDR turned on or off included.
+        let screens: Option<IDXGIFactory1> = unsafe { CreateDXGIFactory1() }.ok();
         // The graphics driver restarted: Windows sends no more frames, and says nothing.
         let lost = || unsafe { device.GetDeviceRemovedReason() }.err();
         let again = || {
             fills_screen(window).is_some_and(|m| may_duplicate(no_duplication, m))
                 // Moved to a screen with another refresh rate: started again with its interval.
                 || (monitor_of(window) != monitor && update_interval(options.fps, monitor_of(window)) != interval)
+                // The same with a screen in HDR, or the same screen now in it, or no longer.
+                || ((monitor_of(window) != monitor || screens.as_ref().is_some_and(|s| unsafe { !s.IsCurrent().as_bool() }))
+                    && self::hdr_white(monitor_of(window)) != hdr_white)
         };
         let fills = pump(again, || lost().is_some());
         // Set when Windows stopped the capture (the window closed) or a picture could not be used.
@@ -456,7 +498,7 @@ fn capture_window(window: HWND, options: &WindowOptions, sink: Sink, stop: &Atom
             break Err(e.to_string());
         }
         if let Some(e) = lost() {
-            handler.lock().0.ended();
+            handler.lock().sink.ended();
             break Err(e.to_string());
         }
         // Stopped by Windows while the window is still open and fills its screen: duplicated.
@@ -494,6 +536,7 @@ fn capture_with_extras(
     handler: &Arc<parking_lot::Mutex<Handler>>,
     failed: &Arc<parking_lot::Mutex<Option<BoxError>>>,
 ) -> Result<GraphicsCaptureApi, String> {
+    let hdr_white = handler.lock().hdr_white;
     with_extras(options.cursor, interval, |cursor, border, interval| {
         let item = Window::from_raw_hwnd(window.0).try_into().map_err(|e: windows::core::Error| e.to_string())?;
         let mut capture = GraphicsCaptureApi::new(
@@ -506,7 +549,7 @@ fn capture_with_extras(
             SecondaryWindowSettings::Default,
             interval,
             DirtyRegionSettings::Default,
-            ColorFormat::Bgra8,
+            color_format(hdr_white),
             unsafe { GetCurrentThreadId() },
             failed.clone(),
         )
@@ -1255,6 +1298,7 @@ fn preview_interval(fps: u32) -> Option<Duration> {
 /// Windows Graphics Capture of a screen that cannot be duplicated.
 fn start_wgc(opts: &SessionOptions, shared: &Arc<Shared>) -> Result<CaptureControl<Handler, BoxError>, String> {
     let SourceId::Monitor(monitor) = opts.source else { unreachable!("windows are captured by WindowCapture") };
+    let hdr_white = hdr_white(monitor);
     with_extras(opts.cursor, update_interval(opts.fps, monitor), |cursor, border, interval| {
         Handler::start_free_threaded(Settings::new(
             Monitor::from_raw_hmonitor(monitor as *mut _),
@@ -1263,8 +1307,8 @@ fn start_wgc(opts: &SessionOptions, shared: &Arc<Shared>) -> Result<CaptureContr
             SecondaryWindowSettings::Default,
             interval,
             DirtyRegionSettings::Default,
-            ColorFormat::Bgra8,
-            flags(opts, shared),
+            color_format(hdr_white),
+            (flags(opts, shared), hdr_white),
         ))
         .map_err(|e| e.to_string())
     })

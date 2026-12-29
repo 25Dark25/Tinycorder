@@ -98,10 +98,15 @@ pub fn diagnostics(facts: &Facts) -> String {
     let drivers = crate::platform::sys::graphics_drivers();
     #[cfg(not(windows))]
     let drivers = Vec::new();
-    text(facts, &system, &drivers)
+    #[cfg(windows)]
+    let hdr = crate::platform::capture::hdr_displays();
+    #[cfg(not(windows))]
+    let hdr = Vec::new();
+    text(facts, &system, &drivers, &hdr)
 }
 
-fn text(facts: &Facts, system: &str, drivers: &[String]) -> String {
+/// `hdr`: how bright white is on each display in HDR, in nits.
+fn text(facts: &Facts, system: &str, drivers: &[String], hdr: &[u32]) -> String {
     let c = facts.config;
     let on = |on: bool| if on { "on" } else { "off" };
     let heard = |on: bool, muted: bool| if on && muted { "muted" } else if on { "on" } else { "off" };
@@ -114,6 +119,9 @@ fn text(facts: &Facts, system: &str, drivers: &[String]) -> String {
     line(format!("System: {system}"));
     if !drivers.is_empty() {
         line(format!("Graphics drivers: {}", drivers.join(", ")));
+    }
+    for nits in hdr {
+        line(format!("Display in HDR, white at {nits} nits"));
     }
     if let Some(renderer) = facts.renderer {
         line(format!("Window drawn by: {renderer}"));
@@ -364,11 +372,12 @@ mod tests {
             by_itself: true,
         };
         let facts = Facts { renderer: Some("Intel Iris Xe, OpenGL 4.6"), scale: Some(1.75), session: Some(&session), ..facts(&config, &errors) };
-        let text = text(&facts, "Windows 11 26H2 (build 26300), Intel Iris Xe", &["Intel Iris Xe 30.0.101.1298".into()]);
+        let text = text(&facts, "Windows 11 26H2 (build 26300), Intel Iris Xe", &["Intel Iris Xe 30.0.101.1298".into()], &[240]);
         for line in [
             concat!("Tinycorder ", env!("CARGO_PKG_VERSION"), ", "),
             "System: Windows 11 26H2 (build 26300), Intel Iris Xe\n",
             "Graphics drivers: Intel Iris Xe 30.0.101.1298\n",
+            "Display in HDR, white at 240 nits\n",
             "Window drawn by: Intel Iris Xe, OpenGL 4.6\n",
             "Scaling of the window's display: 175 %\n",
             "Settings now:\n  Source: display, 2880x1800\n  Recording: 1080p, 60 FPS, quality High, region off, stretch to 16:9 off, cursor on\n",
@@ -392,7 +401,7 @@ mod tests {
         config.mic_device = Some("secret microphone".into());
         config.source_label = Some("secret window".into());
         config.camera = Some(CameraConfig { device: "secret id".into(), name: "secret camera".into(), place: Place::default(), only: false });
-        let text = text(&facts(&config, &Errors::default()), "Windows 11", &[]);
+        let text = text(&facts(&config, &Errors::default()), "Windows 11", &[], &[]);
         assert!(!text.contains("secret"), "{text}");
         assert!(text.contains("application on"), "{text}");
         assert!(text.contains("Nothing recorded since Tinycorder started."), "{text}");
@@ -403,7 +412,7 @@ mod tests {
     fn a_session_whose_encoder_never_started_says_so() {
         let session = SessionReport { source: "display", sizes: None, fps: 60, encoder: None, captured: 0, ended: None, by_itself: false };
         let (config, errors) = (Config::default(), Errors::default());
-        let text = text(&Facts { session: Some(&session), ..facts(&config, &errors) }, "Windows 11", &[]);
+        let text = text(&Facts { session: Some(&session), ..facts(&config, &errors) }, "Windows 11", &[], &[]);
         assert!(text.contains("Recording or replay buffer now:\n  Source: display\n  Encoder: none started\n  Pictures from the system: 0\n"), "{text}");
     }
 
@@ -415,7 +424,7 @@ mod tests {
         }
         assert_eq!((errors.seen.len(), errors.seen[0].times), (1, 3));
         let config = Config::default();
-        assert!(text(&facts(&config, &errors), "Windows 11", &[]).contains("  00:00:01 disk full (3 times, the last at 00:00:03)\n"));
+        assert!(text(&facts(&config, &errors), "Windows 11", &[], &[]).contains("  00:00:01 disk full (3 times, the last at 00:00:03)\n"));
         for n in 0..MOST_ERRORS {
             errors.add(format!("error {n}"));
         }
