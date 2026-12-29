@@ -22,7 +22,7 @@ use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIDevice, IDXGIFacto
 use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVDefaultBPictureCount,
     CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoMinQP,
-    CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode, MFT_ENUM_HARDWARE_VENDOR_ID_Attribute, ICodecAPI, IMF2DBuffer, IMFActivate,
+    CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode, MFT_ENUM_HARDWARE_VENDOR_ID_Attribute, ICodecAPI, IMF2DBuffer, IMFActivate, IMFMediaBuffer,
     IMFDXGIDeviceManager, IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFTransform,
     MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NONE, MF_MT_AAC_PAYLOAD_TYPE,
     MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_BLOCK_ALIGNMENT,
@@ -46,7 +46,7 @@ use windows::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLi
 use windows::Win32::System::Variant::VARIANT;
 use windows::core::{GUID, Interface, PCWSTR, Result, w};
 
-use super::nv12::{Planes, Shaders};
+use super::nv12::{Apart, Planes, Shaders};
 use crate::fmp4::Format;
 use crate::i18n::tr;
 use crate::media::{Packet, TICKS_PER_SECOND};
@@ -181,42 +181,54 @@ impl Processor {
 
 /// Converts the BGRA canvas into NV12 textures at the output size, on the GPU: with our own
 /// shaders where the size stays the same (see `nv12`), else with the video processor, which also
-/// scales, or with our shaders again if the driver has none that works. A texture is made the first time its slot is used: while the encoder keeps up only a
-/// few are, and each is 3 MB at 1080p, 12 MB at 4K.
+/// scales, or with our shaders again if the driver has none that works. A card that can do neither,
+/// as an old one that knows no NV12, has its frames read back for Windows' software encoder. A
+/// texture is made the first time its slot is used: while the encoder keeps up only a few are, and
+/// each is 3 MB at 1080p, 12 MB at 4K.
 pub struct Converter {
     by: By,
     device: ID3D11Device,
     output: (u32, u32),
-    outputs: Vec<OnceLock<(ID3D11Texture2D, Target)>>,
+    outputs: Vec<OnceLock<Target>>,
 }
 
 enum By {
     Shaders(Shaders),
+    /// Into memory, for the software encoder.
+    Apart(Shaders),
     Processor(Processor, ID3D11VideoProcessorInputView),
 }
 
-/// Where a slot's texture is drawn into, for the way the converter draws.
+/// What a slot is drawn into, for the way the converter draws.
 enum Target {
-    Planes(Planes),
-    Processor(ID3D11VideoProcessorOutputView),
+    Planes(ID3D11Texture2D, Planes),
+    Apart(Apart),
+    Processor(ID3D11Texture2D, ID3D11VideoProcessorOutputView),
 }
 
 impl Converter {
     pub fn new(device: &ID3D11Device, canvas: &ID3D11Texture2D, input: (u32, u32), output: (u32, u32), count: usize) -> Result<Self> {
-        let with = |shaders| Self::with(device, canvas, input, output, count, shaders);
-        if input != output {
+        let with = |by| Self::with(device, canvas, input, output, count, by);
+        let made = if input != output {
             // The software device of a PC without a graphics driver has no video processor, and an
             // old driver's may fail.
-            return with(None).or_else(|e| Shaders::scaled(device, canvas, input, output).and_then(|s| with(Some(s)).ok()).ok_or(e));
-        }
-        // Should the first texture not take the shaders' views, the video processor does it.
-        Shaders::new(device, canvas, output).and_then(|s| with(Some(s)).ok()).map_or_else(|| with(None), Ok)
+            with(None).or_else(|e| Shaders::scaled(device, canvas, input, output).and_then(|s| with(Some(By::Shaders(s))).ok()).ok_or(e))
+        } else {
+            // Should the first texture not take the shaders' views, the video processor does it.
+            Shaders::new(device, canvas, output).and_then(|s| with(Some(By::Shaders(s))).ok()).map_or_else(|| with(None), Ok)
+        };
+        made.or_else(|e| Self::apart(device, canvas, input, output, count).map_err(|_| e))
     }
 
-    /// With `shaders`, or the video processor if none.
-    fn with(device: &ID3D11Device, canvas: &ID3D11Texture2D, input: (u32, u32), output: (u32, u32), count: usize, shaders: Option<Shaders>) -> Result<Self> {
-        let by = match shaders {
-            Some(shaders) => By::Shaders(shaders),
+    /// For a card that cannot make NV12 textures.
+    fn apart(device: &ID3D11Device, canvas: &ID3D11Texture2D, input: (u32, u32), output: (u32, u32), count: usize) -> Result<Self> {
+        Self::with(device, canvas, input, output, count, Some(By::Apart(Shaders::apart(device, canvas, input, output)?)))
+    }
+
+    /// With these shaders, or the video processor if none.
+    fn with(device: &ID3D11Device, canvas: &ID3D11Texture2D, input: (u32, u32), output: (u32, u32), count: usize, by: Option<By>) -> Result<Self> {
+        let by = match by {
+            Some(by) => by,
             None => {
                 let processor = Processor::new(device, input, output)?;
                 // Full-range RGB in; BT.709 limited-range YCbCr out (what players expect for HD).
@@ -236,34 +248,65 @@ impl Converter {
         Ok(converter)
     }
 
-    /// Output texture `slot` and its target, made if it was never used.
-    fn slot(&self, slot: usize) -> Result<&(ID3D11Texture2D, Target)> {
+    /// What `slot` is drawn into, made if it was never used.
+    fn slot(&self, slot: usize) -> Result<&Target> {
         if let Some(made) = self.outputs[slot].get() {
             return Ok(made);
         }
-        let texture = nv12_texture(&self.device, self.output)?;
+        let texture = || nv12_texture(&self.device, self.output);
         let target = match &self.by {
-            By::Shaders(shaders) => Target::Planes(shaders.planes(&self.device, &texture)?),
-            By::Processor(processor, _) => Target::Processor(processor.output_view(&texture)?),
+            By::Shaders(shaders) => {
+                let texture = texture()?;
+                let planes = shaders.planes(&self.device, &texture)?;
+                Target::Planes(texture, planes)
+            }
+            By::Apart(shaders) => Target::Apart(shaders.planes_apart(&self.device)?),
+            By::Processor(processor, _) => {
+                let texture = texture()?;
+                let view = processor.output_view(&texture)?;
+                Target::Processor(texture, view)
+            }
         };
-        Ok(self.outputs[slot].get_or_init(|| (texture, target)))
+        Ok(self.outputs[slot].get_or_init(|| target))
     }
 
-    /// Converts the canvas into output texture `slot`.
+    /// Converts the canvas into `slot`.
     pub fn convert(&self, slot: usize) -> Result<()> {
-        match (&self.by, &self.slot(slot)?.1) {
-            (By::Shaders(shaders), Target::Planes(planes)) => {
-                shaders.convert(planes);
-                Ok(())
-            }
-            (By::Processor(processor, input), Target::Processor(view)) => processor.blit(input, view),
+        match (&self.by, self.slot(slot)?) {
+            (By::Shaders(shaders), Target::Planes(_, planes)) => shaders.convert(planes),
+            (By::Apart(shaders), Target::Apart(apart)) => shaders.convert_apart(apart),
+            (By::Processor(processor, input), Target::Processor(_, view)) => processor.blit(input, view)?,
             _ => unreachable!("each slot's target is made for the converter's way"),
         }
+        Ok(())
     }
 
-    /// Output texture `slot`, once something was converted into it.
-    pub fn texture(&self, slot: usize) -> &ID3D11Texture2D {
-        &self.outputs[slot].get().expect("a slot is converted into before its texture is used").0
+    /// Whether the frames are read back into memory, which only the software encoder is given.
+    pub fn in_memory(&self) -> bool {
+        matches!(self.by, By::Apart(_))
+    }
+
+    /// The frame in `slot` for the encoder, once something was converted into it.
+    pub fn frame(&self, slot: usize) -> Result<IMFMediaBuffer> {
+        match (&self.by, self.outputs[slot].get().expect("a slot is converted into before its frame is used")) {
+            (_, Target::Planes(texture, _) | Target::Processor(texture, _)) => unsafe {
+                let buffer = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, texture, 0, false)?;
+                buffer.SetCurrentLength(buffer.cast::<IMF2DBuffer>()?.GetContiguousLength()?)?;
+                Ok(buffer)
+            },
+            (By::Apart(shaders), Target::Apart(apart)) => unsafe {
+                let len = self.output.0 * self.output.1 * 3 / 2;
+                let buffer = MFCreateMemoryBuffer(len)?;
+                let mut data = std::ptr::null_mut();
+                buffer.Lock(&mut data, None, None)?;
+                let read = shaders.read_apart(apart, data);
+                buffer.Unlock()?;
+                read?;
+                buffer.SetCurrentLength(len)?;
+                Ok(buffer)
+            },
+            _ => unreachable!("each slot's target is made for the converter's way"),
+        }
     }
 }
 
@@ -560,12 +603,10 @@ impl H264 {
     }
 
     /// Hands an NV12 frame to the encoder (only after a `NeedInput` event).
-    pub fn push(&self, texture: &ID3D11Texture2D, time: i64, duration: i64) -> Result<()> {
+    pub fn push(&self, frame: &IMFMediaBuffer, time: i64, duration: i64) -> Result<()> {
         unsafe {
-            let buffer = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, texture, 0, false)?;
-            buffer.SetCurrentLength(buffer.cast::<IMF2DBuffer>()?.GetContiguousLength()?)?;
             let sample = MFCreateSample()?;
-            sample.AddBuffer(&buffer)?;
+            sample.AddBuffer(frame)?;
             sample.SetSampleTime(time)?;
             sample.SetSampleDuration(duration)?;
             self.mft.ProcessInput(0, &sample, 0)?;
@@ -1233,7 +1274,7 @@ pub mod tests {
             match h264.next_event().unwrap() {
                 VideoEvent::NeedInput if sent < frames => {
                     converter.convert(0).unwrap();
-                    h264.push(converter.texture(0), sent * TICKS_PER_SECOND / fps, TICKS_PER_SECOND / fps).unwrap();
+                    h264.push(&converter.frame(0).unwrap(), sent * TICKS_PER_SECOND / fps, TICKS_PER_SECOND / fps).unwrap();
                     sent += 1;
                 }
                 VideoEvent::NeedInput => h264.drain().unwrap(),
@@ -1290,6 +1331,33 @@ pub mod tests {
         }
     }
 
+    /// A card that knows no NV12 and has no video processor, at its own size and a smaller one: its
+    /// frames reach Windows' software encoder through memory. On the software device kept to
+    /// Direct3D 10, as such a card is.
+    #[test]
+    fn a_card_without_nv12_records_through_memory() {
+        use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_10_0};
+        const CANVAS: (u32, u32) = (640, 360);
+        unsafe {
+            CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap();
+            let media = Media::start().unwrap();
+            let mut device = None;
+            let (flags, level) = (D3D11_CREATE_DEVICE_BGRA_SUPPORT, [D3D_FEATURE_LEVEL_10_0]);
+            D3D11CreateDevice(None, D3D_DRIVER_TYPE_WARP, Default::default(), flags, Some(&level), D3D11_SDK_VERSION, Some(&mut device), None, None).unwrap();
+            let device = device.unwrap();
+            let picture = super::super::nv12::noise(CANVAS);
+            let canvas = super::super::nv12::texture(&device, CANVAS, DXGI_FORMAT_B8G8R8A8_UNORM, Some(&picture)).unwrap();
+            for size in [CANVAS, (320, 180)] {
+                let converter = Converter::apart(&device, &canvas, CANVAS, size, 1).unwrap();
+                assert!(converter.in_memory());
+                let activate = software_encoders().unwrap().into_iter().next().expect("no software H.264 encoder");
+                let h264 = H264::open(&device, &activate, false, size, 30, 1_000_000).unwrap();
+                assert_eq!(encode(&h264, &converter, 10, 30).len(), 10);
+            }
+            drop(media);
+        }
+    }
+
     /// The smallest region that can be drawn is recorded also without a hardware encoder.
     #[test]
     fn the_software_encoder_takes_the_smallest_region() {
@@ -1329,7 +1397,8 @@ pub mod tests {
             let theirs = Converter::with(&device, &canvas, SIZE, SIZE, 1, None).unwrap();
             let [a, b] = [&ours, &theirs].map(|converter| {
                 converter.convert(0).unwrap();
-                read(&device, converter.texture(0), SIZE).unwrap()
+                let (Target::Planes(texture, _) | Target::Processor(texture, _)) = converter.slot(0).unwrap() else { unreachable!() };
+                read(&device, texture, SIZE).unwrap()
             });
             let most = |range: std::ops::Range<usize>| range.map(|i| a[i].abs_diff(b[i])).max().unwrap();
             assert!(most(0..width * height) <= 1, "luma differs");
