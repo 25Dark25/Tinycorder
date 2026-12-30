@@ -553,6 +553,12 @@ fn produce_frames(inner: &Inner) {
             inner.lagged.fetch_add(current - n, Ordering::Relaxed);
             n = current;
         }
+        // A failed encoder may have left the queue full, so look even when dropping frames.
+        if let Some(e) = posted_error(&inner.video) {
+            inner.video_failed.store(true, Ordering::Release);
+            inner.output.lock().unwrap().record_error(e);
+            break;
+        }
         // The encoder is falling behind: drop this slot rather than queue without bound.
         if inner.video_src.property::<u64>("current-level-buffers") > QUEUED_FRAMES {
             inner.lagged.fetch_add(1, Ordering::Relaxed);
@@ -583,11 +589,6 @@ fn produce_frames(inner: &Inner) {
         }
         if let Err(e) = inner.video_src.push_buffer(buffer) {
             inner.output.lock().unwrap().record_error(e.to_string());
-            break;
-        }
-        if let Some(e) = posted_error(&inner.video) {
-            inner.video_failed.store(true, Ordering::Release);
-            inner.output.lock().unwrap().record_error(e);
             break;
         }
         inner.encoded.fetch_add(1, Ordering::Relaxed);
@@ -1950,6 +1951,56 @@ mod tests {
         assert!(wait_while_writing(&bus, &file, idle).is_none());
         assert!(stuck.elapsed() >= idle);
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_full_queue_does_not_hide_an_encoder_error() {
+        gst::init().unwrap();
+        let video = launch("appsrc name=src is-live=true ! identity name=enc error-after=1 ! fakesink").unwrap();
+        let src = by_name::<gst_app::AppSrc>(&video, "src").unwrap();
+        // One frame fails, leaving enough queued that the producer will drop every new one.
+        video.set_state(gst::State::Paused).unwrap();
+        for _ in 0..QUEUED_FRAMES + 2 {
+            src.push_buffer(gst::Buffer::from_slice([0u8; 4])).unwrap();
+        }
+        play(&video).unwrap();
+        let inner = Arc::new(Inner {
+            pictures: Mutex::default(),
+            latest: Mutex::new(Some(Picture::Memory(Arc::new(vec![0; 4])))),
+            source: Mutex::default(),
+            overlay: Mutex::default(),
+            red_first: false,
+            ready: AtomicBool::new(true),
+            clock: Arc::new(Clock::new()),
+            encoded: AtomicU64::new(0),
+            lagged: AtomicU64::new(0),
+            stop: AtomicBool::new(false),
+            fps: 60,
+            origin: (0, 0),
+            area: (1, 1),
+            input: (1, 1),
+            output_size: (1, 1),
+            stretch_map: None,
+            video_src: src,
+            h264: video.by_name("enc").unwrap(),
+            video,
+            video_failed: AtomicBool::new(false),
+            output: Arc::default(),
+        });
+        let producer = thread::spawn({
+            let inner = inner.clone();
+            move || produce_frames(&inner)
+        });
+        let start = Instant::now();
+        while !producer.is_finished() && start.elapsed() < Duration::from_secs(5) {
+            thread::sleep(Duration::from_millis(5));
+        }
+        inner.stop.store(true, Ordering::Release);
+        producer.join().unwrap();
+        let queued = inner.video_src.property::<u64>("current-level-buffers");
+        let _ = inner.video.set_state(gst::State::Null);
+        assert!(queued > QUEUED_FRAMES);
+        assert!(inner.output.lock().unwrap().encoder_error().is_some(), "the encoder failed with {queued} frames queued");
     }
 
     #[test]
