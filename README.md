@@ -341,8 +341,10 @@ of the interface.
 
 - With no network access, the Flatpak has no update notice of its own: `flatpak update`, or a
   software centre that updates Flatpaks, does it. It also turns Obs Lite 1.2.0, this application's
-  former name, into Tinycorder. An older Obs Lite is not updated: uninstall it and install
-  Tinycorder. To keep its settings, run this before you open Tinycorder:
+  former name, into Tinycorder, with Flatpak 1.16 or later. An older Flatpak, such as the one in Ubuntu
+  24.04 and Linux Mint 22, removes Obs Lite and does not install Tinycorder: install it yourself. An
+  older Obs Lite is not updated: uninstall it and install Tinycorder. In both cases, to keep the
+  settings, run this before you open Tinycorder:
   `cp -r ~/.var/app/io.github._25Dark25.ObsLite ~/.var/app/io.github._25Dark25.Tinycorder`
 - A folder outside *Videos* can only be chosen with *Browse*, which grants access to it.
 - Cinnamon, MATE and Xfce (Linux Mint and others) have no portals for screen sharing or global
