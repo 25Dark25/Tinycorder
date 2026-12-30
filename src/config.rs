@@ -147,6 +147,11 @@ impl Resolution {
         if h <= target {
             return (w & !1, h & !1);
         }
+        // A 16:9 canvas is already rounded to an even width. Rounding it down
+        // again would turn 1280x960 stretched to 720p into 1278x720.
+        if w == sixteen_nine_width_uncapped(h) {
+            return (sixteen_nine_width(target), target);
+        }
         let scaled_w = (w as u64 * target as u64 / h as u64) as u32 & !1;
         // A narrow region would be left too narrow to encode: it keeps its size.
         if scaled_w < MIN_SIDE { (w & !1, h & !1) } else { (scaled_w, target) }
@@ -963,6 +968,15 @@ mod tests {
         // A narrow region is not made narrower than H.264 encoders take.
         assert_eq!(Resolution::P720.apply((68, 1440)), (34, 720));
         assert_eq!(Resolution::P720.apply((40, 1440)), (40, 1440));
+    }
+
+    #[test]
+    fn a_stretched_recording_keeps_16_by_9_when_scaled_down() {
+        let frame = canvas_size(true, (1280, 960));
+        assert_eq!(Resolution::P720.apply(frame), (1280, 720));
+        let frame = canvas_size(true, (2560, 1600));
+        assert_eq!(Resolution::P1080.apply(frame), (1920, 1080));
+        assert_eq!(Resolution::P1440.apply(frame), (2560, 1440));
     }
 
     #[test]
