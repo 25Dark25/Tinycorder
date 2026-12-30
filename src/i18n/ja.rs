@@ -16,6 +16,7 @@ pub const TEXT: &[(&str, &str)] = &[
     ("Tray icon unavailable: {}", "トレイアイコンを使用できません: {}"),
     ("Global hotkeys unavailable: {}", "グローバルホットキーを使用できません: {}"),
     ("Recovered the interrupted recording: {}", "中断された録画を復元しました: {}"),
+    ("Could not repair the interrupted recording '{}': {}", "中断された録画「{}」を修復できませんでした: {}"),
     ("The camera stopped: {}", "カメラが停止しました: {}"),
     ("No sound from {}: {}", "{} の音声がありません: {}"),
     ("Sound from {} is back.", "{} の音声が戻りました。"),

@@ -16,6 +16,7 @@ pub const TEXT: &[(&str, &str)] = &[
     ("Tray icon unavailable: {}", "托盘图标不可用：{}"),
     ("Global hotkeys unavailable: {}", "全局快捷键不可用：{}"),
     ("Recovered the interrupted recording: {}", "已恢复中断的录制：{}"),
+    ("Could not repair the interrupted recording '{}': {}", "无法修复中断的录制“{}”：{}"),
     ("The camera stopped: {}", "摄像头已停止：{}"),
     ("No sound from {}: {}", "{} 没有声音：{}"),
     ("Sound from {} is back.", "{} 的声音已恢复。"),
