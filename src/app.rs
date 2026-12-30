@@ -2789,8 +2789,12 @@ impl App {
         }
         let mut moved_to = None;
         if let Some(drag) = &mut self.camera_drag {
-            drag.moved += body.drag_delta() + corner.drag_delta();
-            if let Some(camera) = &mut self.config.camera {
+            let delta = body.drag_delta() + corner.drag_delta();
+            drag.moved += delta;
+            // Not for a click: what a small region shows would be kept as the size or place chosen.
+            if (drag.moved != egui::Vec2::ZERO || delta != egui::Vec2::ZERO)
+                && let Some(camera) = &mut self.config.camera
+            {
                 camera.place = drag.place(camera.place, area, drag.moved * scale);
                 moved_to = Some(camera.place);
             }
@@ -6422,13 +6426,20 @@ mod tests {
         let area = (1920, 200);
         let camera = (640, 480);
         let from = camera::overlay_rect(area, camera, Place::default());
-        // The region limits the height. Drag the picture left by its body, not the resize handle.
-        app.camera_drag = Some(CameraDrag { from, resize: false, moved: vec2(-300.0, 0.0) });
         let rect = Rect::from_min_size(pos2(from.0 as f32, from.1 as f32), vec2(from.2 as f32, from.3 as f32));
-        ctx.run_ui(egui::RawInput::default(), |ui| {
-            app.move_camera(ui, ui.painter(), rect, from, area, 1.0);
-        }).textures_delta.clear();
-        let place = app.config.camera.unwrap().place;
+        let mut drag = |resize, moved| {
+            app.camera_drag = Some(CameraDrag { from, resize, moved });
+            ctx.run_ui(egui::RawInput::default(), |ui| {
+                app.move_camera(ui, ui.painter(), rect, from, area, 1.0);
+            }).textures_delta.clear();
+            app.config.camera.as_ref().unwrap().place
+        };
+        // A click, on its corner too, leaves it alone.
+        for resize in [false, true] {
+            assert_eq!(drag(resize, egui::Vec2::ZERO), Place::default());
+        }
+        // The region limits the height. Drag the picture left by its body, not the resize handle.
+        let place = drag(false, vec2(-300.0, 0.0));
         assert_eq!(camera::overlay_rect(area, camera, place).0, from.0 - 300);
         // It was at the bottom, and had no room to leave it.
         let (_, y, w, h) = camera::overlay_rect((1920, 1080), camera, place);
