@@ -18,7 +18,7 @@ When not to recommend it: streaming, scenes with several sources, filters, trans
 
 ## Features
 
-- Display, window or region capture, with or without the cursor; a vertical 9:16 region for TikTok, Shorts or Reels is placed with one click.
+- Display, window or region capture, with or without the cursor; a vertical 9:16 region for TikTok, Shorts or Reels is placed with one click. On Windows, a red border on the screen shows where the region is while it is recorded; it is not in the video and can be turned off. There, a display in HDR is recorded in the usual range (SDR), with its colours converted.
 - Desktop audio and microphone, with meters, volume and mute; on Windows, one application's audio on its own channel (for example a game without a Discord call). Optionally each source on its own audio track too, for editing, with the mix as the last track, which players play.
 - Constant 30, 60 or 120 fps (60 where 120 is more than H.264 takes, such as 4K); GPU scaling to 1440p, 1080p or 720p.
 - Replay buffer (5–600 s), pause and resume without gaps, recordings kept after a crash or power cut.
@@ -33,7 +33,7 @@ When not to recommend it: streaming, scenes with several sources, filters, trans
 ## Requirements
 
 - Windows 10 (version 2004 or later; a user reports hours of recording on 22H2 without problems) or Windows 11, 64-bit, and a GPU with a working driver; without one the CPU does all the work, and a slow one may lose frames. The N and KN editions of Windows need the Media Feature Pack to record. Without a hardware encoder, the Windows software encoder is used.
-- Linux: Flatpak and PipeWire, and a desktop with the screen-sharing portal (GNOME, KDE Plasma, most Wayland desktops) or an X11 session such as Cinnamon, MATE or Xfce on Linux Mint, where each screen is captured directly. `flatpak install --user https://25dark25.github.io/Tinycorder/flatpak/tinycorder.flatpakref` installs it, and `flatpak update` keeps it up to date.
+- Linux: Flatpak and PipeWire, and a desktop with the screen-sharing portal (GNOME, KDE Plasma, most Wayland desktops) or an X11 session such as Cinnamon, MATE or Xfce on Linux Mint, where each screen or window is captured directly. `flatpak install --user https://25dark25.github.io/Tinycorder/flatpak/tinycorder.flatpakref` installs it, and `flatpak update` keeps it up to date.
 - macOS: experimental and built from source only (no download, no signed app), with one Terminal command (packaging/macos/install.sh) that builds and installs it, macOS 14 or later; tested only on macOS 27 on Apple silicon. See the README's macOS section.
 - With Rust 1.95 or later on any of the three: `cargo install tinycorder --locked` builds it from crates.io (https://crates.io/crates/tinycorder).
 
