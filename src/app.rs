@@ -695,8 +695,8 @@ impl App {
         if let Some(e) = hotkey_error {
             app.set_status(tr!("Atajos globales no disponibles: {}", "Global hotkeys unavailable: {}", e), None, true);
         }
-        if let Some(e) = app.config.unreadable().map(str::to_owned) {
-            app.set_status(tr!("No se pudieron leer los ajustes: {}. Se usan los predeterminados hasta reiniciar Tinycorder.", "Could not read the settings: {}. The defaults are used until Tinycorder restarts.", e), None, true);
+        if let Some(problem) = settings_problem(&app.config) {
+            app.set_status(problem, None, true);
         }
         // Another Tinycorder may still be writing that recording.
         if crate::config::first_instance() {
@@ -2092,7 +2092,7 @@ impl App {
         if let Some(e) = self.hotkeys.as_ref().and_then(GlobalHotkeys::take_error) {
             // The desktop took none of them: push-to-talk would keep the microphone silent for good.
             self.set_push_to_talk(false);
-            self.set_status(tr!("Atajos globales no disponibles: {}", "Global hotkeys unavailable: {}", e), None, true);
+            self.hotkeys_unavailable(&e);
         }
         let unassigned = self.hotkeys.as_ref().map(GlobalHotkeys::take_unassigned).unwrap_or_default();
         let talks = &self.talk_bindings;
@@ -2541,6 +2541,18 @@ impl App {
                 self.status = None;
             }
         }
+    }
+
+    /// On Linux the desktop says so a moment after the start: what was said then of damaged settings
+    /// stays in sight, and this is in the diagnostics. Not once the user has chosen hotkeys.
+    fn hotkeys_unavailable(&mut self, e: &str) {
+        let text = tr!("Atajos globales no disponibles: {}", "Global hotkeys unavailable: {}", e);
+        if self.config.hotkeys == Hotkeys::default()
+            && settings_problem(&self.config).is_some_and(|problem| self.status.as_ref().is_some_and(|s| s.text == problem))
+        {
+            return self.keep_error(&text);
+        }
+        self.set_status(text, None, true);
     }
 
     /// Registers the configured hotkeys, reporting the ones another application already uses.
@@ -5731,6 +5743,14 @@ fn take_from_others(slots: &mut [&mut Option<String>], row: usize) {
     }
 }
 
+/// Why the defaults are in use instead of the user's settings, if the file with them was no good.
+fn settings_problem(config: &Config) -> Option<String> {
+    if config.kept_aside() {
+        return Some(tr!("El archivo de ajustes estaba dañado: se guardó como settings.json.bad y se usan los ajustes predeterminados.", "The settings file was damaged: it is kept as settings.json.bad, and the default settings are used.").into());
+    }
+    config.unreadable().map(|e| tr!("No se pudieron leer los ajustes: {}. Se usan los predeterminados hasta reiniciar Tinycorder.", "Could not read the settings: {}. The defaults are used until Tinycorder restarts.", e))
+}
+
 /// Whether a failed start-up repair is not tried again: the file is gone from a folder that is
 /// there, it is no recording the repair can read, or its index does not fit in it: it reached the
 /// 4 GB a file can have on a FAT32 drive, which Windows calls a full disk.
@@ -8069,6 +8089,35 @@ mod tests {
         assert!(app.status.is_none() && app.config.unfinished.iter().all(|u| u.path == elsewhere));
         std::fs::remove_dir_all(&dir).unwrap();
         let _ = std::fs::remove_dir_all(std::env::temp_dir().join(format!("tinycorder-test-{}", std::process::id())));
+    }
+
+    #[test]
+    fn settings_that_are_damaged_are_not_replaced_by_the_defaults_without_a_word() {
+        let _settings = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
+        let path = crate::config::path().unwrap();
+        Config::default().save().unwrap();
+        assert_eq!(settings_problem(&Config::load()), None);
+        // A hand edit that left a missing quote, or a file saved in another encoding: every setting
+        // went back to its default and nothing said so.
+        std::fs::write(path, br#"{"fps": 30, "output_dir": "D:\Videos}"#).unwrap();
+        let mut app = test_app();
+        app.config = Config::load();
+        let problem = settings_problem(&app.config);
+        let kept = path.with_extension("json.bad");
+        assert!(kept.is_file());
+        std::fs::remove_file(kept).unwrap();
+        assert!(problem.as_ref().is_some_and(|p| p.contains("settings.json.bad")), "not said");
+        // Nor under what the desktop says a moment later.
+        app.set_status(problem.clone().unwrap(), None, true);
+        app.hotkeys_unavailable("no portal");
+        assert_eq!(app.status.as_ref().map(|s| &s.text), problem.as_ref());
+        // Hotkeys chosen since then are told: without push-to-talk the microphone is always heard.
+        app.config.hotkeys.push_to_talk = Some("Ctrl+Alt+T".into());
+        app.hotkeys_unavailable("no portal");
+        assert!(app.status.as_ref().is_some_and(|s| s.text.ends_with("no portal")));
+        // Once: the next start has new settings.
+        app.config.save().unwrap();
+        assert_eq!(settings_problem(&Config::load()), None);
     }
 
     #[test]
