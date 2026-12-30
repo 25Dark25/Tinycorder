@@ -1265,13 +1265,14 @@ impl Muxer for Mp4 {
         // The parsers adapt the encoders' caps to what mp4mux accepts. The file is written in
         // half-second fragments, so it plays up to the last one if the process dies; `finish`
         // makes it a regular MP4. (With mp4mux's own `first-moov-then-finalise` mode, a recording
-        // cut short did not open.)
+        // cut short did not open.) Unbuffered: filesink held up to 64 KB in memory, many seconds of
+        // a still screen, which were lost with the process.
         let tracks = audio.map_or(0, |a| a.tracks);
         let audio_branch: String = (0..tracks).map(|i| format!(" appsrc name=a{i} format=time ! aacparse ! queue ! mux.")).collect();
         let pipeline = launch(&format!(
             "appsrc name=v format=time ! h264parse ! queue \
              ! mp4mux name=mux fragment-duration=500 \
-             ! filesink name=file {audio_branch}"
+             ! filesink name=file buffer-mode=unbuffered {audio_branch}"
         ))?;
         let video_src = by_name::<gst_app::AppSrc>(&pipeline, "v")?;
         video_src.set_caps(Some(video));
@@ -1822,7 +1823,7 @@ mod tests {
         }
         let _ = source.set_state(gst::State::Null);
         // Create the recording normally, then redirect filesink to /dev/full. Every write to it
-        // fails as a full disk does (once filesink's 64 KB buffer fills).
+        // fails as a full disk does.
         let dir = std::env::temp_dir().join(format!("tinycorder-muxer-full-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("rec.mp4");
@@ -1839,6 +1840,57 @@ mod tests {
         assert!(mp4.finish().is_err());
         assert!(finishing.elapsed() < Duration::from_secs(5), "a failed muxer does not wait for its end of stream");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_still_screen_is_on_the_disk_while_it_is_recorded() {
+        gst::init().unwrap();
+        // Real H.264 from an installed encoder; where there is none (CI), there is nothing to test.
+        let Ok((_, format, fragment)) = h264_encoder(h264_candidates(8_000_000, 30), |format, fragment| encodes(format, fragment, (640, 360)))
+        else {
+            return;
+        };
+        if ["mp4mux", "h264parse"].iter().any(|f| gst::ElementFactory::find(f).is_none()) {
+            return;
+        }
+        // Six seconds of a picture that does not change: a few KB.
+        let source = launch(&format!(
+            "videotestsrc pattern=blue num-buffers=180 ! video/x-raw,width=640,height=360,framerate=30/1 ! videoconvert \
+             ! {caps} ! {fragment} ! h264parse \
+             ! video/x-h264,stream-format=avc,alignment=au ! appsink name=sink sync=false",
+            caps = raw_caps(format, (640, 360)),
+        ))
+        .unwrap();
+        let sink = by_name::<gst_app::AppSink>(&source, "sink").unwrap();
+        play(&source).unwrap();
+        let (mut packets, mut caps) = (Vec::new(), None);
+        while let Ok(sample) = sink.pull_sample() {
+            caps = sample.caps().map(|c| c.to_owned());
+            packets.extend(to_packet(&sample));
+        }
+        let _ = source.set_state(gst::State::Null);
+        let dir = std::env::temp_dir().join(format!("tinycorder-muxer-still-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (path, killed) = (dir.join("rec.mp4"), dir.join("killed.mp4"));
+        let mp4 = Mp4::create(&path, &caps.unwrap(), None, packets[0].time).unwrap();
+        for packet in &packets {
+            mp4.write(true, packet).unwrap();
+        }
+        // What is in the file is all there would be if Tinycorder were killed now. It was held in
+        // memory until there were 64 KB of it.
+        let fragments = || {
+            std::fs::copy(&path, &killed).unwrap();
+            std::fs::read(&killed).unwrap().windows(4).filter(|w| w == b"moof").count()
+        };
+        let started = Instant::now();
+        while fragments() < 10 && started.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let written = fragments();
+        let finished = mp4.finish();
+        std::fs::remove_dir_all(dir).unwrap();
+        finished.unwrap();
+        assert!(written >= 10, "{written} half-second fragments of 6 s in the file");
     }
 
     #[test]
