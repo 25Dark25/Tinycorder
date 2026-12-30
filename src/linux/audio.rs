@@ -14,8 +14,9 @@ use gstreamer_app as gst_app;
 use crate::audio::{CHANNELS, Device, InputKind, InputShared, SAMPLE_RATE};
 use crate::i18n::tr;
 
-/// How often the default output is looked for.
-const LOOK: Duration = Duration::from_secs(1);
+/// How often the default output is looked for, as long as desktop audio is captured, also with nothing
+/// recorded. Each time starts a `DeviceMonitor`: some 35 ms of CPU on a slow PC.
+const LOOK: Duration = Duration::from_secs(3);
 
 /// Desktop audio comes from the monitor of an output; anything else is an input.
 fn is_monitor(device: &gst::Device) -> bool {
@@ -329,9 +330,9 @@ mod tests {
         // The loudest that is heard once a change has been noticed, and before.
         let heard = || {
             let (start, mut before, mut after) = (Instant::now(), 0f32, 0f32);
-            while start.elapsed() < Duration::from_secs(5) {
+            while start.elapsed() < Duration::from_secs(7) {
                 thread::sleep(Duration::from_millis(10));
-                let loudest = if start.elapsed() < Duration::from_secs(4) { &mut before } else { &mut after };
+                let loudest = if start.elapsed() < Duration::from_secs(6) { &mut before } else { &mut after };
                 *loudest = loudest.max(shared.stereo_peaks().0);
             }
             [before, after].map(|peak| (peak * 10.0).round() / 10.0)
