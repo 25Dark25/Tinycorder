@@ -17,6 +17,7 @@ pub const TEXT: &[(&str, &str)] = &[
     ("Tray icon unavailable: {}", "Ikona w zasobniku systemowym niedostępna: {}"),
     ("Global hotkeys unavailable: {}", "Globalne skróty klawiszowe niedostępne: {}"),
     ("Recovered the interrupted recording: {}", "Odzyskano przerwane nagranie: {}"),
+    ("Could not repair the interrupted recording '{}': {}", "Nie udało się naprawić przerwanego nagrania „{}”: {}"),
     ("The camera stopped: {}", "Kamera przestała działać: {}"),
     ("No sound from {}: {}", "Brak dźwięku z {}: {}"),
     ("Sound from {} is back.", "Dźwięk z {} wrócił."),

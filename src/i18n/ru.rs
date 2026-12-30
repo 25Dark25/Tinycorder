@@ -17,6 +17,7 @@ pub const TEXT: &[(&str, &str)] = &[
     ("Tray icon unavailable: {}", "Значок в системном трее недоступен: {}"),
     ("Global hotkeys unavailable: {}", "Глобальные горячие клавиши недоступны: {}"),
     ("Recovered the interrupted recording: {}", "Прерванная запись восстановлена: {}"),
+    ("Could not repair the interrupted recording '{}': {}", "Не удалось исправить прерванную запись «{}»: {}"),
     ("The camera stopped: {}", "Камера остановилась: {}"),
     ("No sound from {}: {}", "Нет звука от {}: {}"),
     ("Sound from {} is back.", "Звук от {} снова есть."),

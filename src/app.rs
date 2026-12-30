@@ -754,6 +754,17 @@ impl App {
             Err(e) if !repair_given_up(&e, &path) => self.config.recording_started(path),
             result => {
                 self.config.recording_finished(&path);
+                // One that is gone was moved or deleted by the user, who knows.
+                if let Err(e) = &result
+                    && e.kind() != std::io::ErrorKind::NotFound
+                {
+                    let shown = crate::platform::sys::display_path(&path);
+                    let text = tr!("No se pudo reparar la grabación interrumpida '{}': {}", "Could not repair the interrupted recording '{}': {}", shown.display(), e);
+                    // Its folder stays out of the diagnostics, also if recordings go to another now.
+                    self.named.lock().unwrap().insert(path.clone());
+                    // The window may be in the tray.
+                    self.announce(Status { text, file: None, error: true });
+                }
                 // An error shown meanwhile stays.
                 if matches!(result, Ok(true)) && self.status.as_ref().is_none_or(|s| !s.error) {
                     self.set_status(tr!("Se recuperó la grabación interrumpida: {}", "Recovered the interrupted recording: {}", file_name(&path)), Some(path), false);
@@ -8207,6 +8218,15 @@ mod tests {
         // The repair did not end last time: once more, and no more if it does not end now either.
         let (app, on_disk) = start(std::slice::from_ref(&elsewhere), true);
         assert_eq!((on_disk, app.config.unfinished.len()), (Vec::new(), 1));
+        // Damaged before its end: left as it is and not tried again, which is said.
+        let damaged = dir.join("damaged.mp4");
+        let (mut file, _, _) = crate::mp4::tests::fragmented();
+        let at = file.windows(4).position(|w| w == b"mdat").unwrap();
+        file[at - 4..at].copy_from_slice(&3u32.to_be_bytes());
+        std::fs::write(&damaged, &file).unwrap();
+        let (app, _) = start(std::slice::from_ref(&damaged), false);
+        assert!(app.config.unfinished.iter().all(|u| u.path == elsewhere) && std::fs::read(&damaged).unwrap() == file);
+        assert!(app.status.as_ref().is_some_and(|s| s.error && s.text.contains("damaged.mp4")), "forgotten without a word");
         // A recording that finished (so is regular), or that is gone: nothing to say.
         let (app, _) = start(&[path.clone(), gone], false);
         assert!(app.status.is_none() && app.config.unfinished.iter().all(|u| u.path == elsewhere));

@@ -17,6 +17,7 @@ pub const TEXT: &[(&str, &str)] = &[
     ("Tray icon unavailable: {}", "系統匣圖示無法使用：{}"),
     ("Global hotkeys unavailable: {}", "全域快速鍵無法使用：{}"),
     ("Recovered the interrupted recording: {}", "已復原中斷的錄影：{}"),
+    ("Could not repair the interrupted recording '{}': {}", "無法修復中斷的錄影「{}」：{}"),
     ("The camera stopped: {}", "攝影機已停止：{}"),
     ("No sound from {}: {}", "{} 沒有聲音：{}"),
     ("Sound from {} is back.", "{} 的聲音已恢復。"),
