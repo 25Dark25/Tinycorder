@@ -184,11 +184,12 @@ impl Region {
     /// The region clipped to a source of `(w, h)`, with the even dimensions H.264 needs;
     /// `None` if little or nothing of it is left.
     pub fn fit(self, (w, h): (u32, u32)) -> Option<Self> {
-        let side = |at: u32, length: u32, whole: u32| {
-            let length = length.min(whole.checked_sub(at)?) & !1;
+        let side = |at: u32, requested: u32, whole: u32| {
+            let length = requested.min(whole.checked_sub(at)?) & !1;
             match length {
                 0..Self::MIN => None,
-                Self::MIN..MIN_SIDE if whole < MIN_SIDE => None,
+                // Enlarge a small selection, but never move a larger one when the window shrinks.
+                Self::MIN..MIN_SIDE if whole < MIN_SIDE || requested >= MIN_SIDE => None,
                 Self::MIN..MIN_SIDE => Some((at.min(whole - MIN_SIDE), MIN_SIDE)),
                 _ => Some((at, length)),
             }
@@ -992,6 +993,16 @@ mod tests {
         // Off, the frame is the source, never widened or stretched.
         assert_eq!(canvas_size(false, (1350, 1080)), (1350, 1080));
         assert_eq!(canvas_size(false, (1001, 777)), (1000, 776));
+    }
+
+    #[test]
+    fn a_window_that_shrinks_never_moves_the_region_over_pixels_left_out() {
+        let region = Region { x: 160, y: 360, width: 480, height: 120 }.fit((640, 480)).unwrap();
+        // Twenty rows remain. Making them 34 would include 14 rows above the selection.
+        assert_eq!(region.fit((640, 380)), None);
+        assert_eq!(region.fit((180, 480)), None);
+        assert_eq!(region.fit((640, 394)), Some(Region { height: 34, ..region }));
+        assert_eq!(region.fit((194, 480)), Some(Region { width: 34, ..region }));
     }
 
     #[test]
