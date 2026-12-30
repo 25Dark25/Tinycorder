@@ -413,6 +413,9 @@ pub struct Config {
     /// program, access denied): these are the defaults, and saving them would replace it.
     #[serde(skip)]
     unreadable: Option<String>,
+    /// The settings file was no settings file at start, and was kept aside (see `load_from`).
+    #[serde(skip)]
+    kept_aside: bool,
 }
 
 impl Default for Config {
@@ -461,6 +464,7 @@ impl Default for Config {
             last_recording: None,
             unfinished_on_disk: Vec::new(),
             unreadable: None,
+            kept_aside: false,
         }
     }
 }
@@ -561,6 +565,11 @@ impl Config {
         self.unreadable.as_deref()
     }
 
+    /// Whether the settings file was damaged at start and kept aside: these are the defaults.
+    pub fn kept_aside(&self) -> bool {
+        self.kept_aside
+    }
+
     /// Writes the settings in use to `target`, for a backup or another copy of Tinycorder (as the
     /// `settings.json` next to a portable `tinycorder.exe`). A recording to repair stays with this
     /// copy, unless `target` is its own settings file.
@@ -587,7 +596,7 @@ impl Config {
             // Not a settings file any more (a hand edit gone wrong, another encoding): kept aside
             // rather than replaced by the defaults at the next save.
             Ok(None) => match fs::rename(path, path.with_extension("json.bad")) {
-                Ok(()) => Self::default(),
+                Ok(()) => Self { kept_aside: true, ..Self::default() },
                 // Without the backup, saving defaults would destroy the only copy.
                 Err(e) => Self { unreadable: Some(e.to_string()), ..Self::default() },
             },

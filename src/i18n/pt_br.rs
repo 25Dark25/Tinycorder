@@ -5,6 +5,7 @@ pub const TEXT: &[(&str, &str)] = &[
     ("Audio", "Áudio"),
     ("Could not save the settings: {}", "Não foi possível salvar as configurações: {}"),
     ("Could not read the settings: {}. The defaults are used until Tinycorder restarts.", "Não foi possível ler as configurações: {}. As padrão são usadas até reiniciar o Tinycorder."),
+    ("The settings file was damaged: it is kept as settings.json.bad, and the default settings are used.", "O arquivo de configurações estava danificado: ele foi mantido como settings.json.bad e as configurações padrão são usadas."),
     ("Check for updates…", "Verificar atualizações…"),
     ("Checking for updates…", "Verificando atualizações…"),
     ("Tinycorder is up to date.", "O Tinycorder está atualizado."),

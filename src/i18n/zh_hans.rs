@@ -5,6 +5,7 @@ pub const TEXT: &[(&str, &str)] = &[
     ("Audio", "音频"),
     ("Could not save the settings: {}", "无法保存设置：{}"),
     ("Could not read the settings: {}. The defaults are used until Tinycorder restarts.", "无法读取设置：{}。在重新启动 Tinycorder 之前使用默认设置。"),
+    ("The settings file was damaged: it is kept as settings.json.bad, and the default settings are used.", "设置文件已损坏：已保留为 settings.json.bad，现使用默认设置。"),
     ("Check for updates…", "检查更新…"),
     ("Checking for updates…", "正在检查更新…"),
     ("Tinycorder is up to date.", "Tinycorder 已是最新版本。"),
