@@ -48,6 +48,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   @LoganHCDE.
 - Linux: with no microphone left, the desktop's sound is no longer recorded in its place, and a message
   says that there is none (#574). Thanks to @LoganHCDE.
+- Linux with PulseAudio itself, as in Ubuntu 22.04 and Linux Mint 21: desktop audio goes on with the new
+  default output after up to about 4 seconds, instead of going silent, and no longer records the
+  microphone when the output is unplugged (#576). With PipeWire both were right already. Thanks to @LoganHCDE.
 - Linux: a video encoder that falls behind and then fails ends the recording with a message, instead of
   leaving it to go on without video (#562). Thanks to @LoganHCDE.
 - Linux: the preview no longer shows an old picture for up to a second when the screen goes still, except
