@@ -17,6 +17,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Flatpak: with Flatpak 1.14, as in Ubuntu 24.04, Linux Mint 22 and Debian 12, `flatpak update` removed
+  Obs Lite 1.2.0, this application's former name, and did not install Tinycorder. Now it leaves Obs Lite
+  there and says where to get Tinycorder. It no longer replaces it by itself with newer versions of
+  Flatpak either.
 - Push-to-talk and muting no longer let in a moment of the sound from before the key was pressed, nor cut
   off the last moment from before it was released (#542). Thanks to @LoganHCDE.
 - With *Separate audio tracks*, resuming after a pause no longer loses a moment of sound on some tracks
