@@ -149,7 +149,7 @@ impl InputShared {
     }
 
     /// The capture's stream failed, and is tried again.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     pub(crate) fn failed(&self, why: String) {
         *self.failure.lock().unwrap() = Failure { why: Some(why), opened: None, retried: true };
     }
