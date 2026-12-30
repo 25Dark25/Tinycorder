@@ -2087,6 +2087,11 @@ impl App {
                 && let Some((text, on)) = notice
             {
                 crate::platform::sys::flash(&text, on);
+                // Only Windows has that notice: elsewhere why it did not work is a notification,
+                // as from the tray.
+                if !cfg!(windows) && self.status.as_ref().is_some_and(|s| s.error && s.text == text) {
+                    crate::platform::sys::notify(&text);
+                }
             }
         }
         if let Some(e) = self.hotkeys.as_ref().and_then(GlobalHotkeys::take_error) {
