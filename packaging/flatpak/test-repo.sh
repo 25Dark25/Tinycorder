@@ -80,8 +80,7 @@ check "refused one signed by somebody else" "$(installed)" "$before"
 remove
 
 # A copy with the former name, installed from its bundle as people have it; only the address and the
-# key it updates with are the test's. Updating replaces it with the application under its new name,
-# which finds the settings.
+# key it updates with are the test's. Updating leaves it there, with its settings, and tells the new name.
 flatpak install --user --noninteractive "$former_bundle"
 gpg --export "$ours" > "$work/ours.gpg"
 flatpak remote-modify --user --url="$url" --gpg-import="$work/ours.gpg" "$(flatpak info --user --show-origin "$former")"
@@ -91,7 +90,7 @@ echo '{"kept": true}' > "$data/settings.json"
 sleep 1
 publish 5 "$ours"
 flatpak update --user --noninteractive
-check "the former name is replaced by the new one" "$(installed)" "$published"
-check "nothing with the former name is left" "$(flatpak list --user --app --columns=application | grep -c "$former" || true)" 0
-check "its settings are there" "$(flatpak run --user --command=cat "$app" "$HOME/.var/app/$app/config/obs-lite/settings.json")" '{"kept": true}'
-remove
+check "the former name is still installed" "$(flatpak list --user --app --columns=application | grep -c "$former" || true)" 1
+check "it tells the new name" "$(flatpak info --user "$former" | grep -c "now called Tinycorder" || true)" 1
+check "its settings are there" "$(flatpak run --user --command=cat "$former" "$data/settings.json")" '{"kept": true}'
+flatpak uninstall --user --noninteractive "$former"
