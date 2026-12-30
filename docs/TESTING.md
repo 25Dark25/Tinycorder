@@ -15,7 +15,7 @@ that there is no desktop shortcut by default, the *Installed apps* entry and its
 uninstall, an install with the desktop shortcut and *Start with Windows* and an upgrade that keeps
 both, then an update of Obs
 Lite 1.2.0, the application's former name, and what is left of it. The `flatpak` job does the same with
-`flatpak update` (`packaging/flatpak/test-repo.sh`):
+`flatpak update` (`packaging/flatpak/test-repo.sh`), which leaves Obs Lite there and tells its new name:
 
 ```powershell
 cargo test --locked
@@ -34,6 +34,8 @@ These are skipped by default, as they need a graphics card, the network or the k
 | `win::hotkeys::another_key_held_down_is_seen` | Another key held down with push-to-talk's is seen. It presses Left Shift and F24. | `cargo test another_key_held_down -- --ignored` |
 | `app::the_replay_buffer_keeps_what_the_closed_application_did` | An application closed and opened again: the replay buffer keeps its last seconds, and starts again with its sound once they are out of it. It opens a window. | `cargo test keeps_what_the_closed_application_did -- --ignored` |
 | `linux::x11::a_window_is_read_behind_others_resized_minimized_and_until_closed` | A window on X11: behind another, resized, with a shadow of its own, minimized and closed. It needs an X server without a window manager. | `xvfb-run cargo test until_closed -- --ignored` |
+| `linux::audio::desktop_audio_follows_the_default_output_and_is_never_the_microphone` | Another default output, and one that is unplugged: desktop audio goes on with the new one. It needs a sound server and `pactl`, and changes the default devices. | `cargo test follows_the_default_output -- --ignored` |
+| `linux::audio::without_a_microphone_desktop_audio_does_not_take_its_place` | The only microphone unplugged and plugged in again: silence and an error meanwhile. It needs the same. | `cargo test does_not_take_its_place -- --ignored` |
 | `update::the_latest_installer_is_downloaded_and_checked` | The latest release's installer is downloaded and matches its SHA-256; with a wrong one it is refused. | `cargo test the_latest_installer -- --ignored` |
 | `camera::resize_speed`, `capture::preview_downscale_speed` | How long scaling the webcam and the preview takes. | `cargo test --release _speed -- --ignored --nocapture` |
 
@@ -41,6 +43,22 @@ These are skipped by default, as they need a graphics card, the network or the k
 
 Capture and encoding need a GPU and a desktop session, which CI runners do not have, so they were
 checked on real machines. What was checked, and what was not:
+
+2026-12-30, desktop audio with PulseAudio 16.1 instead of PipeWire, Linux Mint 22.3 in a virtual
+machine, with outputs that go nowhere, a tone as the music and another as the microphone, which was not
+recorded. The Flatpak of 1.5.0 and one of the fix, in recordings of 18 s:
+
+| What was done | 1.5.0 | With the fix |
+|---|---|---|
+| Another output becomes the default | Silence from then on | The music is back after about 2 s |
+| The output being recorded is unplugged | Silence, and the microphone in one moment | The music is back after 1 to 2 s, no microphone |
+| CPU of the look for the default output, of one core | None | 1.5 to 2.3 % with a look every 3 s; 3.3 to 3.7 % with one every second, as it was at first |
+
+With PipeWire there is no such look, and no cost. Not verified: real sound cards, Bluetooth.
+
+The same day, `flatpak update` of Obs Lite 1.2.0 from a repository with the notice of its new name,
+Flatpak 1.14.6 in the same machine and 1.16 in CI: it stays installed, with its settings, and the
+notice is shown. Not verified: how GNOME Software and Discover show it.
 
 2026-12-29, release builds of version 1.5.0, Windows 11, Intel UHD with Quick Sync, 1920x1080 at
 144 Hz. Its installer run, with its windows, over the published 1.4.0; the 38 settings were the same
