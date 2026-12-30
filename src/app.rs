@@ -1023,9 +1023,8 @@ impl App {
             .or_else(|| capture::audio_app(exe))
     }
 
-    /// Captures the configured application's audio, if that application is running now.
-    fn start_app_audio(&mut self) {
-        let running = self.running_app();
+    /// Captures the configured application's audio, if it is `running` now.
+    fn start_app_audio(&mut self, running: Option<u32>) {
         self.app_audio = None; // release the capture before starting it again
         let Some(kind) = running.map(InputKind::Application) else { return };
         let (_, _, gain) = self.channel(kind);
@@ -1033,10 +1032,14 @@ impl App {
         self.app_audio = Some(Input::start(kind, None, gain, Some(self.ctx.clone())));
     }
 
+    fn restart_app_audio(&mut self) {
+        self.capture_app_audio(self.running_app());
+    }
+
     /// Restarts the application's capture and, when that changes what desktop audio has to
     /// leave out, desktop audio too.
-    fn restart_app_audio(&mut self) {
-        self.start_app_audio();
+    fn capture_app_audio(&mut self, running: Option<u32>) {
+        self.start_app_audio(running);
         let wanted = system_kind(self.app_audio.as_ref().map(|a| a.kind), self.system_device());
         if self.system.as_ref().is_some_and(|s| s.kind != wanted) {
             self.restart_input(InputKind::System);
@@ -2977,8 +2980,10 @@ impl App {
         match choice {
             AddChoice::Source(id) => self.select_source(ctx, id),
             AddChoice::AppAudio(exe) => {
+                // The copy the menu shows, not another one captured until now.
+                let chosen = self.audio_apps.iter().find(|a| a.exe == exe && capture::app_running(a.pid, &exe)).map(|a| a.pid);
                 self.config.app_audio = Some(exe);
-                self.restart_app_audio();
+                self.capture_app_audio(chosen.or_else(|| self.running_app()));
             }
             AddChoice::Camera(device) => {
                 // Another camera goes where the last one was.
@@ -6742,6 +6747,28 @@ mod tests {
             assert_eq!(text.matches("the screen was rotated\n").count(), 1, "{text}");
             assert!(!text.contains("rec.mp4"), "{text}");
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn choosing_another_copy_of_the_same_application_changes_the_audio() {
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+        // Two running copies, only the second one listed in the menu.
+        let open = || Command::new("cmd.exe").args(["/D", "/Q"]).creation_flags(0x0800_0000)
+            .stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
+        let (mut first, mut second) = (open(), open());
+        let mut app = test_app();
+        let exe = "cmd.exe".to_owned();
+        app.config.system_audio = false;
+        app.config.app_audio = Some(exe.clone());
+        app.app_audio = Some(Input::idle(InputKind::Application(first.id())));
+        app.audio_apps.push(capture::AudioApp { pid: second.id(), exe: exe.clone(), title: "Second".into() });
+        app.add_source(&test_context(), AddChoice::AppAudio(exe));
+        let captured = app.captured_app();
+        first.wait().unwrap();
+        second.wait().unwrap();
+        assert_eq!(captured, Some(second.id()));
     }
 
     #[cfg(windows)]
