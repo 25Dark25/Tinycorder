@@ -553,6 +553,12 @@ fn produce_frames(inner: &Inner) {
             inner.lagged.fetch_add(current - n, Ordering::Relaxed);
             n = current;
         }
+        // A failed encoder may have left the queue full, so look even when dropping frames.
+        if let Some(e) = posted_error(&inner.video) {
+            inner.video_failed.store(true, Ordering::Release);
+            inner.output.lock().unwrap().record_error(e);
+            break;
+        }
         // The encoder is falling behind: drop this slot rather than queue without bound.
         if inner.video_src.property::<u64>("current-level-buffers") > QUEUED_FRAMES {
             inner.lagged.fetch_add(1, Ordering::Relaxed);
@@ -583,11 +589,6 @@ fn produce_frames(inner: &Inner) {
         }
         if let Err(e) = inner.video_src.push_buffer(buffer) {
             inner.output.lock().unwrap().record_error(e.to_string());
-            break;
-        }
-        if let Some(e) = posted_error(&inner.video) {
-            inner.video_failed.store(true, Ordering::Release);
-            inner.output.lock().unwrap().record_error(e);
             break;
         }
         inner.encoded.fetch_add(1, Ordering::Relaxed);
@@ -1246,15 +1247,14 @@ fn wait_for_eos(pipeline: &gst::Pipeline) -> Option<String> {
 /// The GStreamer MP4 muxer, fed already encoded packets.
 pub struct Mp4 {
     pipeline: gst::Pipeline,
-    path: std::path::PathBuf,
     video: gst_app::AppSrc,
     /// One per audio track, in the file's order.
     audio: Vec<gst_app::AppSrc>,
     start: i64,
     /// Why the pipeline failed, once it has: it will not reach end-of-stream.
     failed: Mutex<Option<String>>,
-    /// Locked while the file is written (see `mp4::repair`).
-    _lock: std::fs::File,
+    /// The recording, locked while it is written (see `mp4::repair`).
+    file: std::fs::File,
 }
 
 impl Muxer for Mp4 {
@@ -1265,13 +1265,14 @@ impl Muxer for Mp4 {
         // The parsers adapt the encoders' caps to what mp4mux accepts. The file is written in
         // half-second fragments, so it plays up to the last one if the process dies; `finish`
         // makes it a regular MP4. (With mp4mux's own `first-moov-then-finalise` mode, a recording
-        // cut short did not open.)
+        // cut short did not open.) Unbuffered: filesink held up to 64 KB in memory, many seconds of
+        // a still screen, which were lost with the process.
         let tracks = audio.map_or(0, |a| a.tracks);
         let audio_branch: String = (0..tracks).map(|i| format!(" appsrc name=a{i} format=time ! aacparse ! queue ! mux.")).collect();
         let pipeline = launch(&format!(
             "appsrc name=v format=time ! h264parse ! queue \
              ! mp4mux name=mux fragment-duration=500 \
-             ! filesink name=file {audio_branch}"
+             ! filesink name=file buffer-mode=unbuffered {audio_branch}"
         ))?;
         let video_src = by_name::<gst_app::AppSrc>(&pipeline, "v")?;
         video_src.set_caps(Some(video));
@@ -1289,8 +1290,8 @@ impl Muxer for Mp4 {
         // filesink takes text: a path that is not valid UTF-8 would be written somewhere else.
         let location = path.to_str().ok_or_else(|| tr!("la ruta de grabación no es UTF-8 válido", "the recording path is not valid UTF-8").to_owned())?;
         by_name::<gst::Element>(&pipeline, "file")?.set_property("location", location);
-        let lock = start_writing(&pipeline, path)?;
-        Ok(Self { pipeline, path: path.to_owned(), video: video_src, audio: audio_src, start, failed: Mutex::new(None), _lock: lock })
+        let file = start_writing(&pipeline, path)?;
+        Ok(Self { pipeline, video: video_src, audio: audio_src, start, failed: Mutex::new(None), file })
     }
 
     fn write(&self, video: bool, packet: &Packet) -> Result<(), String> {
@@ -1319,7 +1320,7 @@ impl Muxer for Mp4 {
         src.push_buffer(buffer).map(|_| ()).map_err(|e| e.to_string())
     }
 
-    fn finish(self) -> Result<(), String> {
+    fn finish(mut self) -> Result<(), String> {
         let written = match self.failed.into_inner().unwrap() {
             Some(e) => Err(e),
             None => {
@@ -1328,7 +1329,7 @@ impl Muxer for Mp4 {
                     let _ = audio.end_of_stream();
                 }
                 let bus = self.pipeline.bus().ok_or("no bus")?;
-                match wait_while_writing(&bus, &self.path, Duration::from_secs(60)).as_ref().map(|m| m.view()) {
+                match wait_while_writing(&bus, &self.file, Duration::from_secs(60)).as_ref().map(|m| m.view()) {
                     Some(gst::MessageView::Eos(_)) => Ok(()),
                     Some(gst::MessageView::Error(e)) => Err(e.error().to_string()),
                     _ => Err(tr!("el archivo MP4 no terminó de escribirse", "the MP4 file did not finish writing").to_owned()),
@@ -1336,26 +1337,29 @@ impl Muxer for Mp4 {
             }
         };
         let _ = self.pipeline.set_state(gst::State::Null);
+        // Through the open file: Linux lets it be renamed meanwhile, and another take its name.
         match written {
+            Ok(()) if self.file.metadata().is_ok_and(|m| std::os::unix::fs::MetadataExt::nlink(&m) == 0) => {
+                Err(std::io::Error::from_raw_os_error(2).to_string()) // ENOENT: it was deleted
+            }
             // If this fails the file stays fragmented, which still plays, and the error keeps it
             // to be repaired at the next start.
-            Ok(()) => crate::mp4::defragment(&self.path).map_err(|e| e.to_string()),
+            Ok(()) => crate::mp4::convert(&mut self.file, false).map(|_| ()).map_err(|e| e.to_string()),
             // Writing failed partway (a full disk): what was written whole is made a regular MP4
-            // now if it can be, as the start-up repair would. Unlocked first, as it locks the file.
+            // now if it can be, as the start-up repair would.
             Err(e) => {
-                drop(self._lock);
-                let _ = crate::mp4::repair(&self.path);
+                let _ = crate::mp4::convert(&mut self.file, true);
                 Err(e)
             }
         }
     }
 }
 
-/// Waits for the end-of-stream (or the error) of the pipeline writing `path`, for as long as the
-/// file grows: a saved replay is handed over whole, and a slow drive can take minutes to write
+/// Waits for the end-of-stream (or the error) of the pipeline writing `file`, for as long as it
+/// grows: a saved replay is handed over whole, and a slow drive can take minutes to write
 /// it. `None` after `idle` with nothing more written.
-fn wait_while_writing(bus: &gst::Bus, path: &Path, idle: Duration) -> Option<gst::Message> {
-    let size = || std::fs::metadata(path).map_or(0, |m| m.len());
+fn wait_while_writing(bus: &gst::Bus, file: &std::fs::File, idle: Duration) -> Option<gst::Message> {
+    let size = || file.metadata().map_or(0, |m| m.len());
     let step = gst::ClockTime::from_mseconds(idle.as_millis() as u64 / 10);
     let (mut written, mut grew) = (size(), Instant::now());
     loop {
@@ -1795,16 +1799,13 @@ mod tests {
         assert_eq!(scale_rect((10, 10, 20, 20), (100, 100), (100, 100)), (10, 10, 20, 20));
     }
 
-    #[test]
-    fn a_muxer_that_cannot_write_says_so_while_recording() {
+    /// Real H.264 from an installed encoder; where there is none (CI), there is nothing to test.
+    fn packets() -> Option<(Vec<Packet>, gst::Caps)> {
         gst::init().unwrap();
-        // Real H.264 from an installed encoder; where there is none (CI), there is nothing to test.
-        let Ok((_, format, fragment)) = h264_encoder(h264_candidates(8_000_000, 30), |format, fragment| encodes(format, fragment, (640, 360)))
-        else {
-            return;
-        };
+        let (_, format, fragment) =
+            h264_encoder(h264_candidates(8_000_000, 30), |format, fragment| encodes(format, fragment, (640, 360))).ok()?;
         if ["mp4mux", "h264parse"].iter().any(|f| gst::ElementFactory::find(f).is_none()) {
-            return;
+            return None;
         }
         let source = launch(&format!(
             "videotestsrc num-buffers=60 ! video/x-raw,width=640,height=360,framerate=30/1 ! videoconvert \
@@ -1821,12 +1822,44 @@ mod tests {
             packets.extend(to_packet(&sample));
         }
         let _ = source.set_state(gst::State::Null);
+        Some((packets, caps.unwrap()))
+    }
+
+    #[test]
+    fn a_recording_renamed_while_it_is_written_is_still_finished() {
+        let Some((packets, caps)) = packets() else { return };
+        let dir = std::env::temp_dir().join(format!("tinycorder-renamed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (path, renamed) = (dir.join("rec.mp4"), dir.join("My game.mp4"));
+        let record = || {
+            let mp4 = Mp4::create(&path, &caps, None, packets[0].time).unwrap();
+            packets.iter().for_each(|packet| mp4.write(true, packet).unwrap());
+            mp4
+        };
+        let mp4 = record();
+        std::fs::rename(&path, &renamed).unwrap();
+        // Another file with the old name is not touched.
+        std::fs::write(&path, "another").unwrap();
+        mp4.finish().unwrap();
+        assert!(!crate::mp4::repair(&renamed).unwrap(), "still fragmented");
+        assert_eq!(std::fs::read(&path).unwrap(), b"another");
+        std::fs::remove_file(&path).unwrap();
+        // Deleted: not said to be saved.
+        let mp4 = record();
+        std::fs::remove_file(&path).unwrap();
+        assert!(mp4.finish().is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_muxer_that_cannot_write_says_so_while_recording() {
+        let Some((packets, caps)) = packets() else { return };
         // Create the recording normally, then redirect filesink to /dev/full. Every write to it
-        // fails as a full disk does (once filesink's 64 KB buffer fills).
+        // fails as a full disk does.
         let dir = std::env::temp_dir().join(format!("tinycorder-muxer-full-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("rec.mp4");
-        let mp4 = Mp4::create(&path, &caps.unwrap(), None, packets[0].time).unwrap();
+        let mp4 = Mp4::create(&path, &caps, None, packets[0].time).unwrap();
         mp4.pipeline.set_state(gst::State::Null).unwrap();
         by_name::<gst::Element>(&mp4.pipeline, "file").unwrap().set_property("location", "/dev/full");
         play(&mp4.pipeline).unwrap();
@@ -1839,6 +1872,57 @@ mod tests {
         assert!(mp4.finish().is_err());
         assert!(finishing.elapsed() < Duration::from_secs(5), "a failed muxer does not wait for its end of stream");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_still_screen_is_on_the_disk_while_it_is_recorded() {
+        gst::init().unwrap();
+        // Real H.264 from an installed encoder; where there is none (CI), there is nothing to test.
+        let Ok((_, format, fragment)) = h264_encoder(h264_candidates(8_000_000, 30), |format, fragment| encodes(format, fragment, (640, 360)))
+        else {
+            return;
+        };
+        if ["mp4mux", "h264parse"].iter().any(|f| gst::ElementFactory::find(f).is_none()) {
+            return;
+        }
+        // Six seconds of a picture that does not change: a few KB.
+        let source = launch(&format!(
+            "videotestsrc pattern=blue num-buffers=180 ! video/x-raw,width=640,height=360,framerate=30/1 ! videoconvert \
+             ! {caps} ! {fragment} ! h264parse \
+             ! video/x-h264,stream-format=avc,alignment=au ! appsink name=sink sync=false",
+            caps = raw_caps(format, (640, 360)),
+        ))
+        .unwrap();
+        let sink = by_name::<gst_app::AppSink>(&source, "sink").unwrap();
+        play(&source).unwrap();
+        let (mut packets, mut caps) = (Vec::new(), None);
+        while let Ok(sample) = sink.pull_sample() {
+            caps = sample.caps().map(|c| c.to_owned());
+            packets.extend(to_packet(&sample));
+        }
+        let _ = source.set_state(gst::State::Null);
+        let dir = std::env::temp_dir().join(format!("tinycorder-muxer-still-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (path, killed) = (dir.join("rec.mp4"), dir.join("killed.mp4"));
+        let mp4 = Mp4::create(&path, &caps.unwrap(), None, packets[0].time).unwrap();
+        for packet in &packets {
+            mp4.write(true, packet).unwrap();
+        }
+        // What is in the file is all there would be if Tinycorder were killed now. It was held in
+        // memory until there were 64 KB of it.
+        let fragments = || {
+            std::fs::copy(&path, &killed).unwrap();
+            std::fs::read(&killed).unwrap().windows(4).filter(|w| w == b"moof").count()
+        };
+        let started = Instant::now();
+        while fragments() < 10 && started.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let written = fragments();
+        let finished = mp4.finish();
+        std::fs::remove_dir_all(dir).unwrap();
+        finished.unwrap();
+        assert!(written >= 10, "{written} half-second fragments of 6 s in the file");
     }
 
     #[test]
@@ -1858,14 +1942,65 @@ mod tests {
                 bus.post(gst::message::Eos::new()).unwrap();
             }
         });
-        let ended = wait_while_writing(&bus, &path, idle);
+        let file = std::fs::File::open(&path).unwrap();
+        let ended = wait_while_writing(&bus, &file, idle);
         writer.join().unwrap();
         assert!(ended.is_some(), "given up while the file was growing");
         // Nothing more written and no end: given up, not waited for for good.
         let stuck = Instant::now();
-        assert!(wait_while_writing(&bus, &path, idle).is_none());
+        assert!(wait_while_writing(&bus, &file, idle).is_none());
         assert!(stuck.elapsed() >= idle);
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_full_queue_does_not_hide_an_encoder_error() {
+        gst::init().unwrap();
+        let video = launch("appsrc name=src is-live=true ! identity name=enc error-after=1 ! fakesink").unwrap();
+        let src = by_name::<gst_app::AppSrc>(&video, "src").unwrap();
+        // One frame fails, leaving enough queued that the producer will drop every new one.
+        video.set_state(gst::State::Paused).unwrap();
+        for _ in 0..QUEUED_FRAMES + 2 {
+            src.push_buffer(gst::Buffer::from_slice([0u8; 4])).unwrap();
+        }
+        play(&video).unwrap();
+        let inner = Arc::new(Inner {
+            pictures: Mutex::default(),
+            latest: Mutex::new(Some(Picture::Memory(Arc::new(vec![0; 4])))),
+            source: Mutex::default(),
+            overlay: Mutex::default(),
+            red_first: false,
+            ready: AtomicBool::new(true),
+            clock: Arc::new(Clock::new()),
+            encoded: AtomicU64::new(0),
+            lagged: AtomicU64::new(0),
+            stop: AtomicBool::new(false),
+            fps: 60,
+            origin: (0, 0),
+            area: (1, 1),
+            input: (1, 1),
+            output_size: (1, 1),
+            stretch_map: None,
+            video_src: src,
+            h264: video.by_name("enc").unwrap(),
+            video,
+            video_failed: AtomicBool::new(false),
+            output: Arc::default(),
+        });
+        let producer = thread::spawn({
+            let inner = inner.clone();
+            move || produce_frames(&inner)
+        });
+        let start = Instant::now();
+        while !producer.is_finished() && start.elapsed() < Duration::from_secs(5) {
+            thread::sleep(Duration::from_millis(5));
+        }
+        inner.stop.store(true, Ordering::Release);
+        producer.join().unwrap();
+        let queued = inner.video_src.property::<u64>("current-level-buffers");
+        let _ = inner.video.set_state(gst::State::Null);
+        assert!(queued > QUEUED_FRAMES);
+        assert!(inner.output.lock().unwrap().encoder_error().is_some(), "the encoder failed with {queued} frames queued");
     }
 
     #[test]

@@ -10,6 +10,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 /// Converts the finished fragmented MP4 at `path`; a file that is not fragmented is left as it is.
+#[cfg(any(windows, target_os = "macos"))]
 pub fn defragment(path: &Path) -> io::Result<()> {
     let mut file = OpenOptions::new().read(true).write(true).open(path)?;
     convert(&mut file, false).map(|_| ())
@@ -631,7 +632,7 @@ fn cover(file: &mut impl Storage, from: u64, index: u64) -> io::Result<()> {
 /// data is not all there, are dropped. Damage before that is refused, leaving the file as it was:
 /// what comes after it is still there for a recovery tool. Nothing is written before the file
 /// has been read through.
-fn convert(file: &mut impl Storage, cut_short: bool) -> io::Result<bool> {
+pub(crate) fn convert(file: &mut impl Storage, cut_short: bool) -> io::Result<bool> {
     let len = file.seek(SeekFrom::End(0))?;
     let mut top: Vec<Header> = Vec::new();
     let mut end = 0;

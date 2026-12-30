@@ -55,6 +55,18 @@ impl Place {
         let (room_x, room_y) = (picture.0 as f32 - width - 2.0 * margin, picture.1 as f32 - height - 2.0 * margin);
         Self { x: share(left, room_x), y: share(top, room_y), width: width / picture.0.max(1) as f32 }.within()
     }
+
+    /// This place once its overlay, drawn at `size`, is moved to `left`, `top`. On a picture too short
+    /// or narrow for it, it is drawn smaller and has no room to move that way: what was chosen stays.
+    pub fn moved(self, picture: (u32, u32), (left, top): (f32, f32), size: (f32, f32)) -> Self {
+        let there = Self::at(picture, (left, top), size);
+        let fills = |side: u32, drawn: f32| side as f32 - drawn - 2.0 * (margin(picture) as f32) < 2.0;
+        Self {
+            x: if fills(picture.0, size.0) { self.x } else { there.x },
+            y: if fills(picture.1, size.1) { self.y } else { there.y },
+            width: self.width,
+        }
+    }
 }
 
 /// The webcam source: which device, and where its overlay goes.

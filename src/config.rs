@@ -147,6 +147,11 @@ impl Resolution {
         if h <= target {
             return (w & !1, h & !1);
         }
+        // A 16:9 canvas is already rounded to an even width. Rounding it down
+        // again would turn 1280x960 stretched to 720p into 1278x720.
+        if w == sixteen_nine_width_uncapped(h) {
+            return (sixteen_nine_width(target), target);
+        }
         let scaled_w = (w as u64 * target as u64 / h as u64) as u32 & !1;
         // A narrow region would be left too narrow to encode: it keeps its size.
         if scaled_w < MIN_SIDE { (w & !1, h & !1) } else { (scaled_w, target) }
@@ -184,11 +189,12 @@ impl Region {
     /// The region clipped to a source of `(w, h)`, with the even dimensions H.264 needs;
     /// `None` if little or nothing of it is left.
     pub fn fit(self, (w, h): (u32, u32)) -> Option<Self> {
-        let side = |at: u32, length: u32, whole: u32| {
-            let length = length.min(whole.checked_sub(at)?) & !1;
+        let side = |at: u32, requested: u32, whole: u32| {
+            let length = requested.min(whole.checked_sub(at)?) & !1;
             match length {
                 0..Self::MIN => None,
-                Self::MIN..MIN_SIDE if whole < MIN_SIDE => None,
+                // Enlarge a small selection, but never move a larger one when the window shrinks.
+                Self::MIN..MIN_SIDE if whole < MIN_SIDE || requested >= MIN_SIDE => None,
                 Self::MIN..MIN_SIDE => Some((at.min(whole - MIN_SIDE), MIN_SIDE)),
                 _ => Some((at, length)),
             }
@@ -413,6 +419,9 @@ pub struct Config {
     /// program, access denied): these are the defaults, and saving them would replace it.
     #[serde(skip)]
     unreadable: Option<String>,
+    /// The settings file was no settings file at start, and was kept aside (see `load_from`).
+    #[serde(skip)]
+    kept_aside: bool,
 }
 
 impl Default for Config {
@@ -461,6 +470,7 @@ impl Default for Config {
             last_recording: None,
             unfinished_on_disk: Vec::new(),
             unreadable: None,
+            kept_aside: false,
         }
     }
 }
@@ -561,6 +571,11 @@ impl Config {
         self.unreadable.as_deref()
     }
 
+    /// Whether the settings file was damaged at start and kept aside: these are the defaults.
+    pub fn kept_aside(&self) -> bool {
+        self.kept_aside
+    }
+
     /// Writes the settings in use to `target`, for a backup or another copy of Tinycorder (as the
     /// `settings.json` next to a portable `tinycorder.exe`). A recording to repair stays with this
     /// copy, unless `target` is its own settings file.
@@ -587,7 +602,7 @@ impl Config {
             // Not a settings file any more (a hand edit gone wrong, another encoding): kept aside
             // rather than replaced by the defaults at the next save.
             Ok(None) => match fs::rename(path, path.with_extension("json.bad")) {
-                Ok(()) => Self::default(),
+                Ok(()) => Self { kept_aside: true, ..Self::default() },
                 // Without the backup, saving defaults would destroy the only copy.
                 Err(e) => Self { unreadable: Some(e.to_string()), ..Self::default() },
             },
@@ -956,6 +971,15 @@ mod tests {
     }
 
     #[test]
+    fn a_stretched_recording_keeps_16_by_9_when_scaled_down() {
+        let frame = canvas_size(true, (1280, 960));
+        assert_eq!(Resolution::P720.apply(frame), (1280, 720));
+        let frame = canvas_size(true, (2560, 1600));
+        assert_eq!(Resolution::P1080.apply(frame), (1920, 1080));
+        assert_eq!(Resolution::P1440.apply(frame), (2560, 1440));
+    }
+
+    #[test]
     fn stretch_to_16_by_9_widens_only_narrower_sources() {
         let stretch = |s| canvas_size(true, s);
         // Any source narrower than 16:9 fills the 16:9 frame at its height.
@@ -983,6 +1007,16 @@ mod tests {
         // Off, the frame is the source, never widened or stretched.
         assert_eq!(canvas_size(false, (1350, 1080)), (1350, 1080));
         assert_eq!(canvas_size(false, (1001, 777)), (1000, 776));
+    }
+
+    #[test]
+    fn a_window_that_shrinks_never_moves_the_region_over_pixels_left_out() {
+        let region = Region { x: 160, y: 360, width: 480, height: 120 }.fit((640, 480)).unwrap();
+        // Twenty rows remain. Making them 34 would include 14 rows above the selection.
+        assert_eq!(region.fit((640, 380)), None);
+        assert_eq!(region.fit((180, 480)), None);
+        assert_eq!(region.fit((640, 394)), Some(Region { height: 34, ..region }));
+        assert_eq!(region.fit((194, 480)), Some(Region { width: 34, ..region }));
     }
 
     #[test]

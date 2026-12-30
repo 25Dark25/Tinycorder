@@ -230,8 +230,9 @@ struct CameraDrag {
 }
 
 impl CameraDrag {
-    /// Where the overlay goes for the pointer `moved` that far (pixels) on an `area`-sized picture.
-    fn place(&self, area: (u32, u32), moved: egui::Vec2) -> Place {
+    /// Where the overlay, now at `place`, goes for the pointer `moved` that far (pixels) on an
+    /// `area`-sized picture.
+    fn place(&self, place: Place, area: (u32, u32), moved: egui::Vec2) -> Place {
         let (x, y, w, h) = (self.from.0 as f32, self.from.1 as f32, self.from.2 as f32, self.from.3 as f32);
         if self.resize {
             // The corner follows the pointer, the camera keeping its aspect and its top left.
@@ -239,7 +240,7 @@ impl CameraDrag {
             let width = (w + (moved.x + moved.y * w / h) / 2.0).min(camera::widest(area, w / h)).max(1.0);
             Place::at(area, (x, y), (width, width * h / w))
         } else {
-            Place::at(area, (x + moved.x, y + moved.y), (w, h))
+            place.moved(area, (x + moved.x, y + moved.y), (w, h))
         }
     }
 }
@@ -695,8 +696,8 @@ impl App {
         if let Some(e) = hotkey_error {
             app.set_status(tr!("Atajos globales no disponibles: {}", "Global hotkeys unavailable: {}", e), None, true);
         }
-        if let Some(e) = app.config.unreadable().map(str::to_owned) {
-            app.set_status(tr!("No se pudieron leer los ajustes: {}. Se usan los predeterminados hasta reiniciar Tinycorder.", "Could not read the settings: {}. The defaults are used until Tinycorder restarts.", e), None, true);
+        if let Some(problem) = settings_problem(&app.config) {
+            app.set_status(problem, None, true);
         }
         // Another Tinycorder may still be writing that recording.
         if crate::config::first_instance() {
@@ -709,7 +710,7 @@ impl App {
         if by_itself && app.awaits_source {
             app.replay_waits = true;
             app.announce(Status {
-                text: tr!("El búfer de repetición empezará cuando esté disponible la fuente elegida.", "The replay buffer will start when the chosen source is available.").into(),
+                text: replay_will_start().into(),
                 file: None,
                 error: false,
             });
@@ -753,6 +754,17 @@ impl App {
             Err(e) if !repair_given_up(&e, &path) => self.config.recording_started(path),
             result => {
                 self.config.recording_finished(&path);
+                // One that is gone was moved or deleted by the user, who knows.
+                if let Err(e) = &result
+                    && e.kind() != std::io::ErrorKind::NotFound
+                {
+                    let shown = crate::platform::sys::display_path(&path);
+                    let text = tr!("No se pudo reparar la grabación interrumpida '{}': {}", "Could not repair the interrupted recording '{}': {}", shown.display(), e);
+                    // Its folder stays out of the diagnostics, also if recordings go to another now.
+                    self.named.lock().unwrap().insert(path.clone());
+                    // The window may be in the tray.
+                    self.announce(Status { text, file: None, error: true });
+                }
                 // An error shown meanwhile stays.
                 if matches!(result, Ok(true)) && self.status.as_ref().is_none_or(|s| !s.error) {
                     self.set_status(tr!("Se recuperó la grabación interrumpida: {}", "Recovered the interrupted recording: {}", file_name(&path)), Some(path), false);
@@ -876,8 +888,10 @@ impl App {
             return;
         }
         self.looked = Instant::now();
-        if matches!(self.rec, RecState::Idle) && self.awaits_source {
-            if self.find_saved_source(ctx) && std::mem::take(&mut self.replay_waits) {
+        if matches!(self.rec, RecState::Idle) && (self.awaits_source || self.replay_waits) {
+            let found = self.awaits_source && self.find_saved_source(ctx);
+            // If only the camera is recorded by now, there is no window or screen to wait for.
+            if (found || self.config.camera_only()) && std::mem::take(&mut self.replay_waits) {
                 self.handle_tray(ctx, Action::ToggleReplay);
             }
         } else if self.config.app_audio.is_some() && self.is_replaying() && !self.is_recording() {
@@ -1023,9 +1037,8 @@ impl App {
             .or_else(|| capture::audio_app(exe))
     }
 
-    /// Captures the configured application's audio, if that application is running now.
-    fn start_app_audio(&mut self) {
-        let running = self.running_app();
+    /// Captures the configured application's audio, if it is `running` now.
+    fn start_app_audio(&mut self, running: Option<u32>) {
         self.app_audio = None; // release the capture before starting it again
         let Some(kind) = running.map(InputKind::Application) else { return };
         let (_, _, gain) = self.channel(kind);
@@ -1033,10 +1046,14 @@ impl App {
         self.app_audio = Some(Input::start(kind, None, gain, Some(self.ctx.clone())));
     }
 
+    fn restart_app_audio(&mut self) {
+        self.capture_app_audio(self.running_app());
+    }
+
     /// Restarts the application's capture and, when that changes what desktop audio has to
     /// leave out, desktop audio too.
-    fn restart_app_audio(&mut self) {
-        self.start_app_audio();
+    fn capture_app_audio(&mut self, running: Option<u32>) {
+        self.start_app_audio(running);
         let wanted = system_kind(self.app_audio.as_ref().map(|a| a.kind), self.system_device());
         if self.system.as_ref().is_some_and(|s| s.kind != wanted) {
             self.restart_input(InputKind::System);
@@ -1572,6 +1589,11 @@ impl App {
         // Saved now, so the next start can repair the file if Tinycorder stops while writing it.
         self.config.recording_started(path);
         let _ = self.config.save();
+        // The source the replay buffer waited for was found just now, or the camera is recorded in its
+        // place, and `catch_up` has not seen it yet.
+        if self.replay_waits && (!self.awaits_source || self.config.camera_only()) {
+            self.start_replay(ctx);
+        }
     }
 
     fn start_replay(&mut self, ctx: &egui::Context) {
@@ -2087,12 +2109,17 @@ impl App {
                 && let Some((text, on)) = notice
             {
                 crate::platform::sys::flash(&text, on);
+                // Only Windows has that notice: elsewhere why it did not work is a notification,
+                // as from the tray.
+                if !cfg!(windows) && self.status.as_ref().is_some_and(|s| s.error && s.text == text) {
+                    crate::platform::sys::notify(&text);
+                }
             }
         }
         if let Some(e) = self.hotkeys.as_ref().and_then(GlobalHotkeys::take_error) {
             // The desktop took none of them: push-to-talk would keep the microphone silent for good.
             self.set_push_to_talk(false);
-            self.set_status(tr!("Atajos globales no disponibles: {}", "Global hotkeys unavailable: {}", e), None, true);
+            self.hotkeys_unavailable(&e);
         }
         let unassigned = self.hotkeys.as_ref().map(GlobalHotkeys::take_unassigned).unwrap_or_default();
         let talks = &self.talk_bindings;
@@ -2451,6 +2478,10 @@ impl App {
     }
 
     fn apply_settings(&mut self, new: Config) {
+        // The replay buffer was only waiting because of this setting. Before the language changes its text.
+        if !new.replay_at_start && std::mem::take(&mut self.replay_waits) {
+            self.status.take_if(|s| s.text == replay_will_start());
+        }
         let old = self.config.clone();
         // Only Settings' fields come from its draft. Hotkeys and completed jobs can change
         // the live mute and recording state while the dialog is open.
@@ -2541,6 +2572,18 @@ impl App {
                 self.status = None;
             }
         }
+    }
+
+    /// On Linux the desktop says so a moment after the start: what was said then of damaged settings
+    /// stays in sight, and this is in the diagnostics. Not once the user has chosen hotkeys.
+    fn hotkeys_unavailable(&mut self, e: &str) {
+        let text = tr!("Atajos globales no disponibles: {}", "Global hotkeys unavailable: {}", e);
+        if self.config.hotkeys == Hotkeys::default()
+            && settings_problem(&self.config).is_some_and(|problem| self.status.as_ref().is_some_and(|s| s.text == problem))
+        {
+            return self.keep_error(&text);
+        }
+        self.set_status(text, None, true);
     }
 
     /// Registers the configured hotkeys, reporting the ones another application already uses.
@@ -2788,11 +2831,14 @@ impl App {
         }
         let mut moved_to = None;
         if let Some(drag) = &mut self.camera_drag {
-            drag.moved += body.drag_delta() + corner.drag_delta();
-            let place = drag.place(area, drag.moved * scale);
-            if let Some(camera) = &mut self.config.camera {
-                camera.place = place;
-                moved_to = Some(place);
+            let delta = body.drag_delta() + corner.drag_delta();
+            drag.moved += delta;
+            // Not for a click: what a small region shows would be kept as the size or place chosen.
+            if (drag.moved != egui::Vec2::ZERO || delta != egui::Vec2::ZERO)
+                && let Some(camera) = &mut self.config.camera
+            {
+                camera.place = drag.place(camera.place, area, drag.moved * scale);
+                moved_to = Some(camera.place);
             }
             if body.drag_stopped() || corner.drag_stopped() || !(body.dragged() || corner.dragged()) {
                 self.camera_drag = None;
@@ -2977,8 +3023,10 @@ impl App {
         match choice {
             AddChoice::Source(id) => self.select_source(ctx, id),
             AddChoice::AppAudio(exe) => {
+                // The copy the menu shows, not another one captured until now.
+                let chosen = self.audio_apps.iter().find(|a| a.exe == exe && capture::app_running(a.pid, &exe)).map(|a| a.pid);
                 self.config.app_audio = Some(exe);
-                self.restart_app_audio();
+                self.capture_app_audio(chosen.or_else(|| self.running_app()));
             }
             AddChoice::Camera(device) => {
                 // Another camera goes where the last one was.
@@ -4373,7 +4421,8 @@ fn unused_name(dir: &Path, stem: &str, ext: &str, named: &Mutex<HashSet<PathBuf>
 fn typed_output_dir(typed: PathBuf, previous: &Path) -> PathBuf {
     // Windows makes "D:\Videos " as "D:\Videos", and then finds nothing to save in under that name.
     let typed = match typed.to_str() {
-        Some(text) if cfg!(windows) => PathBuf::from(text.trim()),
+        // Explorer's "Copy as path" puts it in quotes, which no path holds.
+        Some(text) if cfg!(windows) => PathBuf::from(text.trim().trim_matches('"').trim()),
         _ => typed,
     };
     if typed.is_absolute() { typed } else { previous.to_owned() }
@@ -5731,6 +5780,14 @@ fn take_from_others(slots: &mut [&mut Option<String>], row: usize) {
     }
 }
 
+/// Why the defaults are in use instead of the user's settings, if the file with them was no good.
+fn settings_problem(config: &Config) -> Option<String> {
+    if config.kept_aside() {
+        return Some(tr!("El archivo de ajustes estaba dañado: se guardó como settings.json.bad y se usan los ajustes predeterminados.", "The settings file was damaged: it is kept as settings.json.bad, and the default settings are used.").into());
+    }
+    config.unreadable().map(|e| tr!("No se pudieron leer los ajustes: {}. Se usan los predeterminados hasta reiniciar Tinycorder.", "Could not read the settings: {}. The defaults are used until Tinycorder restarts.", e))
+}
+
 /// Whether a failed start-up repair is not tried again: the file is gone from a folder that is
 /// there, it is no recording the repair can read, or its index does not fit in it: it reached the
 /// 4 GB a file can have on a FAT32 drive, which Windows calls a full disk.
@@ -5758,6 +5815,11 @@ fn new_window(sources: &[Source], known: &[SourceId], label: Option<&str>, owner
 /// What the status bar says while push-to-talk is off for want of a key (see `App::talk_keyless`).
 fn talk_without_a_key() -> &'static str {
     tr!("Pulsar para hablar no tiene tecla en el escritorio: el micrófono se oye siempre", "Push-to-Talk has no key on the desktop: the microphone is always heard")
+}
+
+/// What the status bar says while the replay buffer waits for the saved source.
+fn replay_will_start() -> &'static str {
+    tr!("El búfer de repetición empezará cuando esté disponible la fuente elegida.", "The replay buffer will start when the chosen source is available.")
 }
 
 fn source_gone() -> &'static str {
@@ -6415,21 +6477,49 @@ mod tests {
     }
 
     #[test]
+    fn moving_the_webcam_on_a_short_region_keeps_its_size_and_height_on_the_full_screen() {
+        let ctx = test_context();
+        let mut app = test_app();
+        app.config.camera = Some(CameraConfig { device: "cam".into(), name: "Cam".into(), place: Place::default(), only: false });
+        let area = (1920, 200);
+        let camera = (640, 480);
+        let from = camera::overlay_rect(area, camera, Place::default());
+        let rect = Rect::from_min_size(pos2(from.0 as f32, from.1 as f32), vec2(from.2 as f32, from.3 as f32));
+        let mut drag = |resize, moved| {
+            app.camera_drag = Some(CameraDrag { from, resize, moved });
+            ctx.run_ui(egui::RawInput::default(), |ui| {
+                app.move_camera(ui, ui.painter(), rect, from, area, 1.0);
+            }).textures_delta.clear();
+            app.config.camera.as_ref().unwrap().place
+        };
+        // A click, on its corner too, leaves it alone.
+        for resize in [false, true] {
+            assert_eq!(drag(resize, egui::Vec2::ZERO), Place::default());
+        }
+        // The region limits the height. Drag the picture left by its body, not the resize handle.
+        let place = drag(false, vec2(-300.0, 0.0));
+        assert_eq!(camera::overlay_rect(area, camera, place).0, from.0 - 300);
+        // It was at the bottom, and had no room to leave it.
+        let (_, y, w, h) = camera::overlay_rect((1920, 1080), camera, place);
+        assert_eq!((y, w, h), (627, 576, 432));
+    }
+
+    #[test]
     fn dragging_the_webcam_moves_or_resizes_it() {
         let area = (1920, 1080);
         let from = camera::overlay_rect(area, (640, 480), Place::default());
         // Moved 600 pixels left and 300 up, the size kept.
         let drag = CameraDrag { from, resize: false, moved: egui::Vec2::ZERO };
-        let moved = camera::overlay_rect(area, (640, 480), drag.place(area, egui::vec2(-600.0, -300.0)));
+        let moved = camera::overlay_rect(area, (640, 480), drag.place(Place::default(), area, egui::vec2(-600.0, -300.0)));
         assert_eq!((moved.0, moved.1, moved.2, moved.3), (from.0 - 600, from.1 - 300, from.2, from.3));
         // By its corner, 192 pixels wider: the top left stays, the aspect too.
         let drag = CameraDrag { from: (100, 100, 576, 432), resize: true, moved: egui::Vec2::ZERO };
-        let resized = camera::overlay_rect(area, (640, 480), drag.place(area, egui::vec2(192.0, 144.0)));
+        let resized = camera::overlay_rect(area, (640, 480), drag.place(Place::default(), area, egui::vec2(192.0, 144.0)));
         assert_eq!(resized, (100, 100, 768, 576));
         // Past the size that fits, it stays that size at the same place: it slid right, then jumped left.
-        let fits = camera::overlay_rect(area, (640, 480), drag.place(area, egui::vec2(900.0, 675.0)));
+        let fits = camera::overlay_rect(area, (640, 480), drag.place(Place::default(), area, egui::vec2(900.0, 675.0)));
         for more in [1000.0, 1500.0, 4000.0] {
-            let resized = camera::overlay_rect(area, (640, 480), drag.place(area, egui::vec2(more, more * 0.75)));
+            let resized = camera::overlay_rect(area, (640, 480), drag.place(Place::default(), area, egui::vec2(more, more * 0.75)));
             assert_eq!(resized, fits, "dragged {more} pixels");
         }
         assert!(fits.0.abs_diff(100) <= 2 && fits.3 >= 1030, "{fits:?}");
@@ -6746,6 +6836,28 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn choosing_another_copy_of_the_same_application_changes_the_audio() {
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+        // Two running copies, only the second one listed in the menu.
+        let open = || Command::new("cmd.exe").args(["/D", "/Q"]).creation_flags(0x0800_0000)
+            .stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
+        let (mut first, mut second) = (open(), open());
+        let mut app = test_app();
+        let exe = "cmd.exe".to_owned();
+        app.config.system_audio = false;
+        app.config.app_audio = Some(exe.clone());
+        app.app_audio = Some(Input::idle(InputKind::Application(first.id())));
+        app.audio_apps.push(capture::AudioApp { pid: second.id(), exe: exe.clone(), title: "Second".into() });
+        app.add_source(&test_context(), AddChoice::AppAudio(exe));
+        let captured = app.captured_app();
+        first.wait().unwrap();
+        second.wait().unwrap();
+        assert_eq!(captured, Some(second.id()));
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn an_application_without_a_window_keeps_its_audio() {
         // This process has no window to list, as an application closed to the notification area.
         let ctx = test_context();
@@ -6968,6 +7080,81 @@ mod tests {
         assert_eq!((app.selected.is_some(), app.awaits_source, app.replay_waits), (true, false, false));
         let Some(status) = &app.status else { return assert!(app.is_replaying(), "not started") };
         eprintln!("skipped, the screen cannot be recorded: {}", status.text);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_recording_that_finds_the_waited_for_source_starts_the_replay_buffer_too() {
+        let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
+        let ctx = test_context();
+        let mut app = test_app();
+        app.config.system_audio = false;
+        app.config.source_label = Some("Closed — closed.exe".into());
+        app.pick_saved_source();
+        (app.awaits_source, app.replay_waits) = (true, true);
+        let Some(source) = app.sources.first().cloned() else { return eprintln!("skipped, nothing to capture") };
+        // It is there now, and Start Recording finds it before the next look does.
+        app.config.source_label = Some(source.label);
+        app.selected = None;
+        let dir = std::env::temp_dir().join(format!("tinycorder-replay-waits-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        app.record_into(&ctx, Ok(dir.join("recording.mp4")));
+        if !app.is_recording() {
+            return eprintln!("skipped, the screen cannot be recorded");
+        }
+        let replaying = app.is_replaying();
+        app.stop_replay(&ctx);
+        app.stop_recording(&ctx);
+        while matches!(app.rec, RecState::Saving(_)) {
+            thread::sleep(Duration::from_millis(5));
+            app.poll(&ctx);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(replaying, "the replay buffer that waited for the source is not on");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn turning_off_start_with_tinycorder_calls_off_the_waiting_replay_buffer() {
+        let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut app = test_app();
+        app.config.system_audio = false;
+        app.config.replay_at_start = true;
+        app.config.source_label = Some("Closed — closed.exe".into());
+        app.pick_saved_source();
+        (app.awaits_source, app.replay_waits) = (true, true);
+        app.set_status(replay_will_start(), None, false);
+        app.open_settings();
+        let mut draft = app.settings.take().unwrap().draft;
+        draft.replay_at_start = false;
+        app.apply_settings(draft);
+        assert!(app.status.as_ref().is_none_or(|s| s.text != replay_will_start()), "still says it will start");
+        let Some(source) = app.sources.first().cloned() else { return eprintln!("skipped, nothing to capture") };
+        app.config.source_label = Some(source.label);
+        app.selected = None;
+        look_now(&mut app);
+        assert!(app.selected.is_some(), "the source is still picked once it is there");
+        assert!(!app.is_replaying(), "started although Start when Tinycorder opens was turned off");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_waiting_replay_buffer_waits_for_no_window_once_the_camera_is_recorded_alone() {
+        let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
+        let ctx = test_context();
+        let mut app = test_app();
+        app.config.system_audio = false;
+        app.config.source_label = Some("Closed — closed.exe".into());
+        app.pick_saved_source();
+        (app.awaits_source, app.replay_waits) = (true, true);
+        app.set_camera(&ctx, Some(CameraConfig { device: "none".into(), name: "None".into(), place: Place::default(), only: true }));
+        look_now(&mut app);
+        if !app.is_replaying() && app.status.as_ref().is_some_and(|s| s.error) {
+            return eprintln!("skipped, the camera cannot be recorded: {:?}", app.status.as_ref().map(|s| &s.text));
+        }
+        let replaying = app.is_replaying();
+        app.stop_replay(&ctx);
+        assert!(replaying, "the camera is there, and the replay buffer still waits for the closed window");
     }
 
     #[cfg(windows)]
@@ -8064,11 +8251,49 @@ mod tests {
         // The repair did not end last time: once more, and no more if it does not end now either.
         let (app, on_disk) = start(std::slice::from_ref(&elsewhere), true);
         assert_eq!((on_disk, app.config.unfinished.len()), (Vec::new(), 1));
+        // Damaged before its end: left as it is and not tried again, which is said.
+        let damaged = dir.join("damaged.mp4");
+        let (mut file, _, _) = crate::mp4::tests::fragmented();
+        let at = file.windows(4).position(|w| w == b"mdat").unwrap();
+        file[at - 4..at].copy_from_slice(&3u32.to_be_bytes());
+        std::fs::write(&damaged, &file).unwrap();
+        let (app, _) = start(std::slice::from_ref(&damaged), false);
+        assert!(app.config.unfinished.iter().all(|u| u.path == elsewhere) && std::fs::read(&damaged).unwrap() == file);
+        assert!(app.status.as_ref().is_some_and(|s| s.error && s.text.contains("damaged.mp4")), "forgotten without a word");
         // A recording that finished (so is regular), or that is gone: nothing to say.
         let (app, _) = start(&[path.clone(), gone], false);
         assert!(app.status.is_none() && app.config.unfinished.iter().all(|u| u.path == elsewhere));
         std::fs::remove_dir_all(&dir).unwrap();
         let _ = std::fs::remove_dir_all(std::env::temp_dir().join(format!("tinycorder-test-{}", std::process::id())));
+    }
+
+    #[test]
+    fn settings_that_are_damaged_are_not_replaced_by_the_defaults_without_a_word() {
+        let _settings = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
+        let path = crate::config::path().unwrap();
+        Config::default().save().unwrap();
+        assert_eq!(settings_problem(&Config::load()), None);
+        // A hand edit that left a missing quote, or a file saved in another encoding: every setting
+        // went back to its default and nothing said so.
+        std::fs::write(path, br#"{"fps": 30, "output_dir": "D:\Videos}"#).unwrap();
+        let mut app = test_app();
+        app.config = Config::load();
+        let problem = settings_problem(&app.config);
+        let kept = path.with_extension("json.bad");
+        assert!(kept.is_file());
+        std::fs::remove_file(kept).unwrap();
+        assert!(problem.as_ref().is_some_and(|p| p.contains("settings.json.bad")), "not said");
+        // Nor under what the desktop says a moment later.
+        app.set_status(problem.clone().unwrap(), None, true);
+        app.hotkeys_unavailable("no portal");
+        assert_eq!(app.status.as_ref().map(|s| &s.text), problem.as_ref());
+        // Hotkeys chosen since then are told: without push-to-talk the microphone is always heard.
+        app.config.hotkeys.push_to_talk = Some("Ctrl+Alt+T".into());
+        app.hotkeys_unavailable("no portal");
+        assert!(app.status.as_ref().is_some_and(|s| s.text.ends_with("no portal")));
+        // Once: the next start has new settings.
+        app.config.save().unwrap();
+        assert_eq!(settings_problem(&Config::load()), None);
     }
 
     #[test]
@@ -8623,6 +8848,17 @@ mod tests {
         std::fs::write(name("Replay 1 (2).mp4"), b"").unwrap();
         assert_eq!(unused_name(&dir, "Replay 1", "mp4", &Mutex::default()), name("Replay 1 (3).mp4"));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_recording_path_pasted_in_quotes_is_the_folder_in_them() {
+        let previous = PathBuf::from(r"C:\Users\a\Videos");
+        // As Explorer's "Copy as path" gives it.
+        for typed in [r#""D:\My videos""#, r#" "D:\My videos" "#] {
+            assert_eq!(typed_output_dir(typed.into(), &previous), PathBuf::from(r"D:\My videos"), "{typed}");
+        }
+        assert_eq!(typed_output_dir(r#""""#.into(), &previous), previous);
     }
 
     #[test]

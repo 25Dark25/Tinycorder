@@ -146,10 +146,10 @@ pub struct Outputs<M: Muxer> {
     resumed_at: i64,
     file_start: i64,
     file_end: i64,
-    /// File time of the last audio written, and what it was when the file last went on: audio is
-    /// written as it comes, so it may be ahead of the video the pause was counted from.
-    audio_end: i64,
-    audio_from: i64,
+    /// File time of the last audio written on each track, and what it was when the file last
+    /// went on: a pause can fall when one track has more written than the others.
+    audio_end: Vec<i64>,
+    audio_from: Vec<i64>,
     /// What has been written to the file so far: the encoded data, without the MP4 boxes.
     file_bytes: u64,
 }
@@ -174,8 +174,8 @@ impl<M: Muxer> Default for Outputs<M> {
             resumed_at: 0,
             file_start: 0,
             file_end: 0,
-            audio_end: i64::MIN,
-            audio_from: i64::MIN,
+            audio_end: Vec::new(),
+            audio_from: Vec::new(),
             file_bytes: 0,
         }
     }
@@ -188,7 +188,9 @@ impl<M: Muxer> Outputs<M> {
         // A failed encoder makes no frame for it.
         self.error = self.encoder_error.clone();
         (self.paused, self.resuming, self.skipped, self.paused_from, self.resumed_at) = (false, false, 0, 0, 0);
-        (self.audio_end, self.audio_from, self.file_bytes) = (i64::MIN, i64::MIN, 0);
+        self.audio_end.clear();
+        self.audio_from.clear();
+        self.file_bytes = 0;
     }
 
     /// Pauses or resumes the recording (not the replay buffer), `now` on the recording clock, which
@@ -305,7 +307,8 @@ impl<M: Muxer> Outputs<M> {
         if self.resuming && packet.key && !early && self.file.is_some() {
             // The pause is taken out: the file goes on from where it stopped.
             self.skipped += packet.time - self.file_end;
-            (self.resuming, self.resumed_at, self.audio_from) = (false, packet.time, self.audio_end);
+            (self.resuming, self.resumed_at) = (false, packet.time);
+            self.audio_from.clone_from(&self.audio_end);
             for audio in std::mem::take(&mut self.pending_audio) {
                 self.write_file(false, &audio);
             }
@@ -361,7 +364,7 @@ impl<M: Muxer> Outputs<M> {
 
     /// Writes `packet` to the file, if there is one, with the time pauses took out removed.
     /// Audio from the last pause (coming late) is dropped: it would overlap what came after it. So
-    /// is audio after the pause that the file already has sound for: the muxer would place it, and
+    /// is audio after the pause that its track already has sound for: the muxer would place it, and
     /// every later one, after that sound, late for the video.
     fn write_file(&mut self, video: bool, packet: &Packet) {
         let Some(file) = &self.file else { return };
@@ -370,10 +373,14 @@ impl<M: Muxer> Outputs<M> {
         }
         let time = packet.time - self.skipped;
         if !video {
-            if time <= self.audio_from {
+            let track = usize::from(packet.track);
+            if self.audio_from.get(track).is_some_and(|&from| time <= from) {
                 return;
             }
-            self.audio_end = self.audio_end.max(time);
+            if track >= self.audio_end.len() {
+                self.audio_end.resize(track + 1, i64::MIN);
+            }
+            self.audio_end[track] = self.audio_end[track].max(time);
         }
         let result = if self.skipped == 0 { file.write(video, packet) } else { file.write(video, &Packet { time, ..packet.clone() }) };
         match result {
@@ -973,6 +980,27 @@ mod tests {
         // Each once and in order: a muxer places a sound that overlaps the one before after it,
         // and every later one with it.
         assert_eq!(times, (0..52).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_pause_only_skips_sound_already_written_on_that_track() {
+        let step = TICKS_PER_SECOND / 30;
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let mut outputs = Outputs::<FakeMuxer>::default();
+        outputs.set_audio_format(Some(Audio { format: written.clone(), tracks: 3 }));
+        outputs.start_file(PathBuf::from("rec.mp4"));
+        let audio = |track, n| Packet { track, duration: step, ..packet(n * step, true) };
+        outputs.video(Packet { duration: step, ..packet(0, true) }, || Ok(written.clone()));
+        outputs.audio(vec![audio(0, 0), audio(1, 0), audio(2, 0)]);
+        // Only the first track got ahead of the video before the pause.
+        outputs.audio(vec![audio(0, 1)]);
+        outputs.set_file_paused(true, at(2));
+        outputs.audio(vec![audio(1, 1), audio(2, 1)]);
+        outputs.set_file_paused(false, at(10));
+        outputs.video(Packet { duration: step, ..packet(10 * step, true) }, || unreachable!());
+        outputs.audio(vec![audio(0, 10), audio(1, 10), audio(2, 10)]);
+        let times: Vec<i64> = written.lock().unwrap().iter().filter(|(v, _)| !*v).map(|(_, t)| *t / step).collect();
+        assert_eq!(times, [0, 0, 0, 1, 1, 1]);
     }
 
     #[test]

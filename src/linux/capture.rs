@@ -142,6 +142,8 @@ struct Handler {
     fps: u32,
     preview_interval: Option<Duration>,
     next_preview: Option<Instant>,
+    /// The newest frame came before a preview picture was due, so it was not shown.
+    preview_pending: bool,
     /// Handling a frame failed (the encoder could not be made, say), which ended the stream.
     failed: bool,
     /// The GPU could not encode the frames it was sent, so they are taken in memory.
@@ -158,6 +160,7 @@ impl Handler {
             fps,
             preview_interval: (preview_fps > 0).then(|| Duration::from_secs_f64(1.0 / preview_fps as f64)),
             next_preview: None,
+            preview_pending: false,
             failed: false,
             gpu_failed: false,
             scaler: None,
@@ -208,16 +211,36 @@ impl Handler {
             }
         }
 
-        if let Some((pw, ph)) = self.preview_due(size) {
-            let (w, h) = (size.0 as usize, size.1 as usize);
-            let mut rgba = downscale(frame.data, (w, h), frame.stride, (pw as usize, ph as usize));
-            // `downscale` takes blue first; swapping the small result is cheaper than the frame.
-            if red_first(sample) {
-                swap_red_blue(&mut rgba);
-            }
-            show_preview(&shared, (pw, ph), rgba);
+        if let Some(to) = self.preview_due(size) {
+            self.preview_memory(sample, &frame, to);
         }
         Ok(())
+    }
+
+    fn preview_memory(&self, sample: &gst::Sample, frame: &FrameRef, (pw, ph): Size) {
+        let (w, h) = (frame.size.0 as usize, frame.size.1 as usize);
+        let mut rgba = downscale(frame.data, (w, h), frame.stride, (pw as usize, ph as usize));
+        // `downscale` takes blue first; swapping the small result is cheaper than the frame.
+        if red_first(sample) {
+            swap_red_blue(&mut rgba);
+        }
+        show_preview(&self.shared, (pw, ph), rgba);
+    }
+
+    /// The screen went still before its last change was due in the preview. Not for frames on the
+    /// GPU: what is kept of them there may be an older one.
+    fn preview_last(&mut self) {
+        if !self.preview_pending {
+            return;
+        }
+        let Some(sample) = self.shared.last_frame.lock().unwrap().clone().filter(|s| !gpu::on_gpu(s)) else { return };
+        if let Some(size) = frame_size(&sample)
+            && let Some((offset, stride)) = visible_rows(&sample)
+            && let Some(map) = sample.buffer().and_then(|b| b.map_readable().ok())
+            && let Some(to) = self.preview_due(size)
+        {
+            self.preview_memory(&sample, &FrameRef { data: &map.as_slice()[offset..], size, stride }, to);
+        }
     }
 
     /// Makes the encoder, if there is none yet, for frames like `sample` (`size`). Not under
@@ -270,10 +293,12 @@ impl Handler {
     /// The size to make a preview picture of a `size` frame at, if one is due.
     fn preview_due(&mut self, size: Size) -> Option<Size> {
         let interval = self.preview_interval?;
+        self.preview_pending = true;
         if self.shared.preview_hidden.load(Ordering::Relaxed) {
             return None;
         }
         self.next_preview = Some(crate::capture::next_preview_deadline(Instant::now(), self.next_preview, interval, self.fps)?);
+        self.preview_pending = false;
         let (w, h) = (size.0 as usize, size.1 as usize);
         let pw = self.shared.preview_width.load(Ordering::Relaxed).clamp(64.min(w), w);
         Some((pw as u32, (h * pw / w).max(1) as u32))
@@ -668,7 +693,10 @@ fn take_frames(pipeline: &gst::Pipeline, handler: &mut Handler, stop: &AtomicBoo
         // a still picture: no more than the session uses are copied. The newest waits in the sink
         // meanwhile, so the last change before the picture goes still is never the one left out.
         thread::sleep(due.saturating_duration_since(Instant::now()));
-        let Some(sample) = sink.try_pull_sample(gst::ClockTime::from_mseconds(100)) else { continue };
+        let Some(sample) = sink.try_pull_sample(gst::ClockTime::from_mseconds(100)) else {
+            handler.preview_last();
+            continue;
+        };
         due = next_frame_due(due, Instant::now(), interval);
         // They are turned in memory only.
         if on_gpu && shared.encoder.lock().unwrap().is_none() && rotated(&sink) {
@@ -842,6 +870,41 @@ mod tests {
         let (frames, last) = taken(20, &[5; 100]);
         assert!((5..=40).contains(&frames), "{frames} frames taken at 20 a second");
         assert_eq!(last, 99);
+    }
+
+    #[test]
+    fn the_last_change_reaches_the_preview_when_the_screen_goes_still() {
+        gst::init().unwrap();
+        let shared = Arc::new(Shared::new(None));
+        let mut handler = Handler::new(shared.clone(), None, 60, 5);
+        let caps = gst::Caps::builder("video/x-raw").field("format", "BGRx").field("width", 64i32).field("height", 64i32).build();
+        let picture = |grey| {
+            let buffer = gst::Buffer::from_mut_slice(vec![grey; 64 * 64 * 4]);
+            gst::Sample::builder().buffer(&buffer).caps(&caps).build()
+        };
+        handler.on_frame(&picture(0u8)).unwrap();
+        // Another frame before the next preview picture is due, then no more.
+        handler.next_preview = Some(Instant::now() + Duration::from_secs(60));
+        handler.on_frame(&picture(255)).unwrap();
+        let shown = || shared.preview.lock().unwrap().as_ref().unwrap().rgba[0];
+        assert_eq!(shown(), 0);
+        handler.next_preview = Some(Instant::now());
+        let pipeline = gst::parse::launch("appsrc is-live=true ! appsink name=sink")
+            .unwrap().downcast::<gst::Pipeline>().unwrap();
+        let stop = AtomicBool::new(false);
+        thread::scope(|s| {
+            s.spawn(|| {
+                let start = Instant::now();
+                while shown() == 0 && start.elapsed() < Duration::from_secs(5) {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                stop.store(true, Ordering::Release);
+            });
+            take_frames(&pipeline, &mut handler, &stop, false).unwrap();
+        });
+        let _ = pipeline.set_state(gst::State::Null);
+        assert_eq!(shown(), 255);
+        assert_eq!(shared.frames.load(Ordering::Relaxed), 2);
     }
 
     #[test]

@@ -166,6 +166,7 @@ impl InputShared {
 
     /// Captured interleaved stereo samples, for the meter and the mixer (denoised if asked).
     pub(crate) fn deliver(&self, mut samples: Vec<f32>) {
+        let gain = self.gain();
         // A NaN or infinite sample would silence the whole mix in the limiter. Written without a
         // branch, so the compiler can check several samples at once.
         for s in &mut samples {
@@ -181,7 +182,8 @@ impl InputShared {
         let (peak_l, peak_r) = samples.as_chunks::<2>().0.iter().fold((0f32, 0f32), |(pl, pr), &[l, r]| (pl.max(l.abs()), pr.max(r.abs())));
         let peak = peak_l.max(peak_r);
         let mut buf = self.buffer.lock().unwrap();
-        buf.extend(samples);
+        // A push-to-talk press or release must not change the sound already waiting to be mixed.
+        buf.extend(samples.into_iter().map(|s| s * gain));
         let excess = buf.len().saturating_sub(MAX_BUFFERED);
         buf.drain(..excess);
         drop(buf);
@@ -190,7 +192,7 @@ impl InputShared {
         let before = f32::from_bits(self.peak.swap(peak.to_bits(), Ordering::Relaxed));
         // Not `request_repaint`: egui answers an immediate request with two passes.
         if self.shown.load(Ordering::Relaxed)
-            && wakes(before, peak, self.gain())
+            && wakes(before, peak, gain)
             && let Some(ctx) = &self.repaint
         {
             ctx.request_repaint_after(Duration::from_millis(1));
@@ -523,7 +525,6 @@ fn mix_block(inputs: &[Arc<InputShared>], samples: usize, out: &mut Vec<f32>, so
     out.clear();
     out.resize(samples, 0.0);
     for (i, (input, backlog)) in inputs.iter().zip(backlogs).enumerate() {
-        let gain = input.gain();
         let mut buf = input.buffer.lock().unwrap();
         // Bound latency at once if a device delivers far faster than the clock.
         let excess = buf.len().saturating_sub(samples + MAX_LATENCY);
@@ -550,9 +551,9 @@ fn mix_block(inputs: &[Arc<InputShared>], samples: usize, out: &mut Vec<f32>, so
         // answer): what is left is the newest sound, which goes at the block's end, in its time.
         let at = if samples > MAX_BUFFERED { samples - take } else { 0 };
         for (j, s) in (at..).zip(buf.drain(..take)) {
-            out[j] += s * gain;
+            out[j] += s;
             if let Some(source) = &mut source {
-                source[j] = s * gain;
+                source[j] = s;
             }
         }
         // Once a second, give back the delay that was never needed, keeping a cushion. Only a real
@@ -600,7 +601,7 @@ mod tests {
 
     fn input_with(samples: &[f32], gain: f32) -> Arc<InputShared> {
         let input = InputShared::new(gain, None);
-        input.buffer.lock().unwrap().extend(samples);
+        input.deliver(samples.to_vec());
         Arc::new(input)
     }
 
@@ -749,6 +750,24 @@ mod tests {
         drop(mixer);
         let largest = blocks.lock().unwrap().iter().copied().max().unwrap();
         assert!(largest <= SAMPLE_RATE as usize * CHANNELS * 2, "a block of {largest} bytes");
+    }
+
+    #[test]
+    fn push_to_talk_keeps_only_the_sound_captured_while_held() {
+        let mic = Arc::new(InputShared::new(0.0, None));
+        mic.deliver(vec![0.5, -0.5]);
+        mic.set_gain(0.5);
+        mic.deliver(vec![0.25, -0.25]);
+        let (mut mix, mut sources) = (Vec::new(), [Vec::new()]);
+        let mut backlog = [Backlog::default()];
+        let inputs = [mic.clone()];
+        mix_block(&inputs, 2, &mut mix, &mut sources, &mut backlog);
+        assert_eq!(mix, [0.0, 0.0]);
+        assert_eq!(sources[0], mix);
+        mic.set_gain(0.0);
+        mix_block(&inputs, 2, &mut mix, &mut sources, &mut backlog);
+        assert_eq!(mix, [0.125, -0.125]);
+        assert_eq!(sources[0], mix);
     }
 
     #[test]
