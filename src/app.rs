@@ -709,7 +709,7 @@ impl App {
         if by_itself && app.awaits_source {
             app.replay_waits = true;
             app.announce(Status {
-                text: tr!("El búfer de repetición empezará cuando esté disponible la fuente elegida.", "The replay buffer will start when the chosen source is available.").into(),
+                text: replay_will_start().into(),
                 file: None,
                 error: false,
             });
@@ -2455,6 +2455,10 @@ impl App {
     }
 
     fn apply_settings(&mut self, new: Config) {
+        // The replay buffer was only waiting because of this setting. Before the language changes its text.
+        if !new.replay_at_start && std::mem::take(&mut self.replay_waits) {
+            self.status.take_if(|s| s.text == replay_will_start());
+        }
         let old = self.config.clone();
         // Only Settings' fields come from its draft. Hotkeys and completed jobs can change
         // the live mute and recording state while the dialog is open.
@@ -5764,6 +5768,11 @@ fn talk_without_a_key() -> &'static str {
     tr!("Pulsar para hablar no tiene tecla en el escritorio: el micrófono se oye siempre", "Push-to-Talk has no key on the desktop: the microphone is always heard")
 }
 
+/// What the status bar says while the replay buffer waits for the saved source.
+fn replay_will_start() -> &'static str {
+    tr!("El búfer de repetición empezará cuando esté disponible la fuente elegida.", "The replay buffer will start when the chosen source is available.")
+}
+
 fn source_gone() -> &'static str {
     tr!("La fuente ya no está disponible. Añade otra con el botón +.", "The source is no longer available. Add another one with the + button.")
 }
@@ -7003,6 +7012,30 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
         assert!(replaying, "the replay buffer that waited for the source is not on");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn turning_off_start_with_tinycorder_calls_off_the_waiting_replay_buffer() {
+        let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut app = test_app();
+        app.config.system_audio = false;
+        app.config.replay_at_start = true;
+        app.config.source_label = Some("Closed — closed.exe".into());
+        app.pick_saved_source();
+        (app.awaits_source, app.replay_waits) = (true, true);
+        app.set_status(replay_will_start(), None, false);
+        app.open_settings();
+        let mut draft = app.settings.take().unwrap().draft;
+        draft.replay_at_start = false;
+        app.apply_settings(draft);
+        assert!(app.status.as_ref().is_none_or(|s| s.text != replay_will_start()), "still says it will start");
+        let Some(source) = app.sources.first().cloned() else { return eprintln!("skipped, nothing to capture") };
+        app.config.source_label = Some(source.label);
+        app.selected = None;
+        look_now(&mut app);
+        assert!(app.selected.is_some(), "the source is still picked once it is there");
+        assert!(!app.is_replaying(), "started although Start when Tinycorder opens was turned off");
     }
 
     #[cfg(windows)]
