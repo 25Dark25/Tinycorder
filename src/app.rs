@@ -709,7 +709,7 @@ impl App {
         if by_itself && app.awaits_source {
             app.replay_waits = true;
             app.announce(Status {
-                text: tr!("El búfer de repetición empezará cuando esté disponible la fuente elegida.", "The replay buffer will start when the chosen source is available.").into(),
+                text: replay_will_start().into(),
                 file: None,
                 error: false,
             });
@@ -876,8 +876,10 @@ impl App {
             return;
         }
         self.looked = Instant::now();
-        if matches!(self.rec, RecState::Idle) && self.awaits_source {
-            if self.find_saved_source(ctx) && std::mem::take(&mut self.replay_waits) {
+        if matches!(self.rec, RecState::Idle) && (self.awaits_source || self.replay_waits) {
+            let found = self.awaits_source && self.find_saved_source(ctx);
+            // If only the camera is recorded by now, there is no window or screen to wait for.
+            if (found || self.config.camera_only()) && std::mem::take(&mut self.replay_waits) {
                 self.handle_tray(ctx, Action::ToggleReplay);
             }
         } else if self.config.app_audio.is_some() && self.is_replaying() && !self.is_recording() {
@@ -1572,6 +1574,11 @@ impl App {
         // Saved now, so the next start can repair the file if Tinycorder stops while writing it.
         self.config.recording_started(path);
         let _ = self.config.save();
+        // The source the replay buffer waited for was found just now, or the camera is recorded in its
+        // place, and `catch_up` has not seen it yet.
+        if self.replay_waits && (!self.awaits_source || self.config.camera_only()) {
+            self.start_replay(ctx);
+        }
     }
 
     fn start_replay(&mut self, ctx: &egui::Context) {
@@ -2451,6 +2458,10 @@ impl App {
     }
 
     fn apply_settings(&mut self, new: Config) {
+        // The replay buffer was only waiting because of this setting. Before the language changes its text.
+        if !new.replay_at_start && std::mem::take(&mut self.replay_waits) {
+            self.status.take_if(|s| s.text == replay_will_start());
+        }
         let old = self.config.clone();
         // Only Settings' fields come from its draft. Hotkeys and completed jobs can change
         // the live mute and recording state while the dialog is open.
@@ -5760,6 +5771,11 @@ fn talk_without_a_key() -> &'static str {
     tr!("Pulsar para hablar no tiene tecla en el escritorio: el micrófono se oye siempre", "Push-to-Talk has no key on the desktop: the microphone is always heard")
 }
 
+/// What the status bar says while the replay buffer waits for the saved source.
+fn replay_will_start() -> &'static str {
+    tr!("El búfer de repetición empezará cuando esté disponible la fuente elegida.", "The replay buffer will start when the chosen source is available.")
+}
+
 fn source_gone() -> &'static str {
     tr!("La fuente ya no está disponible. Añade otra con el botón +.", "The source is no longer available. Add another one with the + button.")
 }
@@ -6968,6 +6984,81 @@ mod tests {
         assert_eq!((app.selected.is_some(), app.awaits_source, app.replay_waits), (true, false, false));
         let Some(status) = &app.status else { return assert!(app.is_replaying(), "not started") };
         eprintln!("skipped, the screen cannot be recorded: {}", status.text);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_recording_that_finds_the_waited_for_source_starts_the_replay_buffer_too() {
+        let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
+        let ctx = test_context();
+        let mut app = test_app();
+        app.config.system_audio = false;
+        app.config.source_label = Some("Closed — closed.exe".into());
+        app.pick_saved_source();
+        (app.awaits_source, app.replay_waits) = (true, true);
+        let Some(source) = app.sources.first().cloned() else { return eprintln!("skipped, nothing to capture") };
+        // It is there now, and Start Recording finds it before the next look does.
+        app.config.source_label = Some(source.label);
+        app.selected = None;
+        let dir = std::env::temp_dir().join(format!("tinycorder-replay-waits-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        app.record_into(&ctx, Ok(dir.join("recording.mp4")));
+        if !app.is_recording() {
+            return eprintln!("skipped, the screen cannot be recorded");
+        }
+        let replaying = app.is_replaying();
+        app.stop_replay(&ctx);
+        app.stop_recording(&ctx);
+        while matches!(app.rec, RecState::Saving(_)) {
+            thread::sleep(Duration::from_millis(5));
+            app.poll(&ctx);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(replaying, "the replay buffer that waited for the source is not on");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn turning_off_start_with_tinycorder_calls_off_the_waiting_replay_buffer() {
+        let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut app = test_app();
+        app.config.system_audio = false;
+        app.config.replay_at_start = true;
+        app.config.source_label = Some("Closed — closed.exe".into());
+        app.pick_saved_source();
+        (app.awaits_source, app.replay_waits) = (true, true);
+        app.set_status(replay_will_start(), None, false);
+        app.open_settings();
+        let mut draft = app.settings.take().unwrap().draft;
+        draft.replay_at_start = false;
+        app.apply_settings(draft);
+        assert!(app.status.as_ref().is_none_or(|s| s.text != replay_will_start()), "still says it will start");
+        let Some(source) = app.sources.first().cloned() else { return eprintln!("skipped, nothing to capture") };
+        app.config.source_label = Some(source.label);
+        app.selected = None;
+        look_now(&mut app);
+        assert!(app.selected.is_some(), "the source is still picked once it is there");
+        assert!(!app.is_replaying(), "started although Start when Tinycorder opens was turned off");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_waiting_replay_buffer_waits_for_no_window_once_the_camera_is_recorded_alone() {
+        let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
+        let ctx = test_context();
+        let mut app = test_app();
+        app.config.system_audio = false;
+        app.config.source_label = Some("Closed — closed.exe".into());
+        app.pick_saved_source();
+        (app.awaits_source, app.replay_waits) = (true, true);
+        app.set_camera(&ctx, Some(CameraConfig { device: "none".into(), name: "None".into(), place: Place::default(), only: true }));
+        look_now(&mut app);
+        if !app.is_replaying() && app.status.as_ref().is_some_and(|s| s.error) {
+            return eprintln!("skipped, the camera cannot be recorded: {:?}", app.status.as_ref().map(|s| &s.text));
+        }
+        let replaying = app.is_replaying();
+        app.stop_replay(&ctx);
+        assert!(replaying, "the camera is there, and the replay buffer still waits for the closed window");
     }
 
     #[cfg(windows)]
