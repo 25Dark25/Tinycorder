@@ -7,6 +7,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- If the settings file is damaged, a message says so: it is kept as `settings.json.bad`, and the default
+  settings are used (#550). Another one says which interrupted recording could not be repaired, and why
+  (#554). Thanks to @LoganHCDE.
+- Linux and macOS: with *Show notifications* on, a hotkey that cannot do its job says why in a
+  notification (#556). Thanks to @LoganHCDE.
+
+### Fixed
+
+- Push-to-talk and muting no longer let in a moment of the sound from before the key was pressed, nor cut
+  off the last moment from before it was released (#542). Thanks to @LoganHCDE.
+- With *Separate audio tracks*, resuming after a pause no longer loses a moment of sound on some tracks
+  (#546). Thanks to @LoganHCDE.
+- Moving the webcam on a small region no longer changes its size and place on the whole screen (#552).
+  Thanks to @LoganHCDE.
+- When a window has become too small for the region chosen on it, Tinycorder asks for another one instead
+  of recording up to 18 pixels that were left out of it (#568). Thanks to @LoganHCDE.
+- *Stretch to 16:9* at a lower resolution gives exactly 1920×1080 or 1280×720, and not two pixels less in
+  width (#578). Thanks to @LoganHCDE.
+- Windows: recordings made with an AMD encoder have the right colours also in programs that go by the
+  video stream itself, such as ffmpeg (#566). Thanks to @LoganHCDE.
+- Windows: *Update now* no longer waits for ever when the download stops partway: after a minute it says
+  so (#570). Thanks to @LoganHCDE.
+- Windows: with two copies of a program open, *Application Audio Capture* records the one that was chosen
+  (#572). Not tried on macOS, which has the same code. Thanks to @LoganHCDE.
+- Windows: the replay buffer that waits for its window also starts when a recording finds it first, or
+  when only the camera is recorded, and no longer starts after its setting is turned off (#548). Thanks to
+  @LoganHCDE.
+- Windows: a recording path pasted with the quotes of *Copy as path* is taken (#560). Thanks to
+  @LoganHCDE.
+- Linux: a recording cut short by a crash no longer loses its last seconds, or all of a short one, when
+  little moves on the screen (#544). Thanks to @LoganHCDE.
+- Linux: a recording can be renamed or moved within its drive while it is made (#558). Thanks to
+  @LoganHCDE.
+- Linux: with no microphone left, the desktop's sound is no longer recorded in its place, and a message
+  says that there is none (#574). Thanks to @LoganHCDE.
+- Linux: a video encoder that falls behind and then fails ends the recording with a message, instead of
+  leaving it to go on without video (#562). Thanks to @LoganHCDE.
+- Linux: the preview no longer shows an old picture for up to a second when the screen goes still, except
+  with frames on the GPU (#564). Thanks to @LoganHCDE.
+
 ## [1.5.0] - 2026-12-30
 
 ### Added
