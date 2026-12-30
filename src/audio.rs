@@ -269,6 +269,18 @@ impl Input {
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+impl InputShared {
+    /// One for a capture run without an `Input`, until `end_for_test`.
+    pub(crate) fn for_test() -> Self {
+        Self::new(1.0, None)
+    }
+
+    pub(crate) fn end_for_test(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
 #[cfg(test)]
 impl Input {
     /// An input with no device behind it, for tests elsewhere. It runs until stopped, as a
