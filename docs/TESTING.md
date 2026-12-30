@@ -73,7 +73,15 @@ sight, behind another, resized, minimized and until closed; the whole screen; an
 recording of 32 s with one set to come after 20 s.
 
 Not verified: a real screen in HDR, a graphics card without NV12, unplugging a microphone,
-xdg-desktop-portal 1.22.1 or later, Wayland desktops, *Update now* to this version.
+xdg-desktop-portal 1.22.1 or later, Wayland desktops.
+
+Once 1.5.0 was published, 2026-12-30:
+
+| Update to 1.5.0 | Result |
+|---|---|
+| *Update now* in an installed 1.4.0, Windows 11 | The published `tinycorder.exe` is installed and open 2.4 s after the click, settings kept |
+| `flatpak update` from 1.3.0 and from 1.4.0, Ubuntu 24.04 with Flatpak 1.14.6 (GitHub runner) | Updated |
+| `flatpak update` from 1.2.0, the same place | Fails: Obs Lite is removed and Tinycorder is not installed. Flatpak 1.14 removes the former name first, and with it the address of the new one. With Flatpak 1.16.6, in CI, it is updated |
 
 2026-12-29, recording one window on X11 and cancelling the choice of a source, Linux Mint 22.3 with
 Cinnamon (X11) in a virtual machine, a debug build:
