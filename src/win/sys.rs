@@ -8,10 +8,12 @@ use std::process::Command;
 
 use std::os::windows::io::AsRawHandle;
 use std::sync::Arc;
+use std::time::Duration;
 
 use eframe::egui::epaint::text::Blob;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
 use windows::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_READ, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, PAGE_READONLY, UnmapViewOfFile};
+use windows_future::{AsyncOperationWithProgressCompletedHandler, IAsyncOperationWithProgress};
 
 use crate::config::Region;
 use crate::i18n::Language;
@@ -608,19 +610,56 @@ pub fn explain(e: &windows::core::Error, known: &[(windows::core::HRESULT, &str)
     }
 }
 
+/// How long an answer, or the next piece of a download, is waited for.
+const STALLED: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 60 });
+
+/// What `request` gives, given up after `STALLED`: Windows waits for ever for a server, or a
+/// network, that stops partway.
+fn answer<T, P>(request: IAsyncOperationWithProgress<T, P>) -> windows::core::Result<T>
+where
+    T: windows::core::RuntimeType + 'static,
+    P: windows::core::RuntimeType + 'static,
+{
+    let (tx, rx) = std::sync::mpsc::channel();
+    request.SetCompleted(&AsyncOperationWithProgressCompletedHandler::new(move |_, _| {
+        let _ = tx.send(());
+        Ok(())
+    }))?;
+    if rx.recv_timeout(STALLED).is_err() {
+        let _ = request.Cancel();
+        // Windows words it in the user's language.
+        return Err(windows::Win32::Foundation::ERROR_TIMEOUT.to_hresult().into());
+    }
+    request.GetResults()
+}
+
 /// GET `url` and return the body as text.
 pub fn http_get(url: &str) -> Result<String, String> {
-    let get = || -> windows::core::Result<String> { Ok(http_client()?.GetStringAsync(&uri(url)?)?.join()?.to_string()) };
+    let get = || -> windows::core::Result<String> {
+        let client = http_client()?;
+        Ok(answer(client.GetStringAsync(&uri(url)?)?)?.to_string())
+    };
     get().map_err(|e| e.to_string())
 }
 
 /// GET `url`, following redirects, and return the body.
 pub fn http_get_bytes(url: &str) -> Result<Vec<u8>, String> {
+    use windows::Storage::Streams::{Buffer, DataReader, InputStreamOptions};
     let get = || -> windows::core::Result<Vec<u8>> {
-        let buffer = http_client()?.GetBufferAsync(&uri(url)?)?.join()?;
-        let mut bytes = vec![0; buffer.Length()? as usize];
-        windows::Storage::Streams::DataReader::FromBuffer(&buffer)?.ReadBytes(&mut bytes)?;
-        Ok(bytes)
+        // Read a piece at a time, as much as has arrived: a slow download takes as long as it takes.
+        let client = http_client()?;
+        let stream = answer(client.GetInputStreamAsync(&uri(url)?)?)?;
+        let chunk = Buffer::Create(1 << 16)?;
+        let mut bytes = Vec::new();
+        loop {
+            let read = answer(stream.ReadAsync(&chunk, chunk.Capacity()?, InputStreamOptions::Partial)?)?;
+            let (at, len) = (bytes.len(), read.Length()? as usize);
+            if len == 0 {
+                return Ok(bytes);
+            }
+            bytes.resize(at + len, 0);
+            DataReader::FromBuffer(&read)?.ReadBytes(&mut bytes[at..])?;
+        }
     };
     get().map_err(|e| e.to_string())
 }
@@ -1320,5 +1359,40 @@ mod tests {
         assert!(install_and_restart(Path::new(r#"C:\Temp\a"b.msi"#), exe).is_err());
         let system = system_dir().unwrap();
         assert!(system.join("msiexec.exe").exists() && system.join("cmd.exe").exists(), "{system:?}");
+    }
+
+    /// Serves one request on this machine: a body of `parts` thousand bytes, `claim` thousand
+    /// promised, a part a second; then the line is held open.
+    fn served(claim: usize, parts: usize) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/tinycorder.msi", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0; 4096]);
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", claim * 1000);
+            for _ in 0..parts {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                let _ = stream.write_all(&[7; 1000]);
+            }
+            std::thread::sleep(std::time::Duration::from_secs(60));
+        });
+        url
+    }
+
+    #[test]
+    fn a_download_that_stops_arriving_is_given_up() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let url = served(100, 1);
+        std::thread::spawn(move || tx.send(http_get_bytes(&url)));
+        let answer = rx.recv_timeout(std::time::Duration::from_secs(20)).expect("still waiting for the download");
+        let timeout = windows::core::Error::from(windows::Win32::Foundation::ERROR_TIMEOUT.to_hresult());
+        assert_eq!(answer.map(|bytes| bytes.len()), Err(timeout.to_string()));
+    }
+
+    #[test]
+    fn a_slow_download_that_keeps_arriving_is_not() {
+        // Longer in all than a silent one is waited for.
+        assert_eq!(http_get_bytes(&served(7, 7)).map(|bytes| bytes.len()), Ok(7000));
     }
 }
