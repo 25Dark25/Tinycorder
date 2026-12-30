@@ -4416,7 +4416,8 @@ fn unused_name(dir: &Path, stem: &str, ext: &str, named: &Mutex<HashSet<PathBuf>
 fn typed_output_dir(typed: PathBuf, previous: &Path) -> PathBuf {
     // Windows makes "D:\Videos " as "D:\Videos", and then finds nothing to save in under that name.
     let typed = match typed.to_str() {
-        Some(text) if cfg!(windows) => PathBuf::from(text.trim()),
+        // Explorer's "Copy as path" puts it in quotes, which no path holds.
+        Some(text) if cfg!(windows) => PathBuf::from(text.trim().trim_matches('"').trim()),
         _ => typed,
     };
     if typed.is_absolute() { typed } else { previous.to_owned() }
@@ -8820,6 +8821,17 @@ mod tests {
         std::fs::write(name("Replay 1 (2).mp4"), b"").unwrap();
         assert_eq!(unused_name(&dir, "Replay 1", "mp4", &Mutex::default()), name("Replay 1 (3).mp4"));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_recording_path_pasted_in_quotes_is_the_folder_in_them() {
+        let previous = PathBuf::from(r"C:\Users\a\Videos");
+        // As Explorer's "Copy as path" gives it.
+        for typed in [r#""D:\My videos""#, r#" "D:\My videos" "#] {
+            assert_eq!(typed_output_dir(typed.into(), &previous), PathBuf::from(r"D:\My videos"), "{typed}");
+        }
+        assert_eq!(typed_output_dir(r#""""#.into(), &previous), previous);
     }
 
     #[test]
