@@ -1572,6 +1572,10 @@ impl App {
         // Saved now, so the next start can repair the file if Tinycorder stops while writing it.
         self.config.recording_started(path);
         let _ = self.config.save();
+        // The source the replay buffer waited for was found just now, before `catch_up` saw it.
+        if self.replay_waits && !self.awaits_source {
+            self.start_replay(ctx);
+        }
     }
 
     fn start_replay(&mut self, ctx: &egui::Context) {
@@ -6968,6 +6972,37 @@ mod tests {
         assert_eq!((app.selected.is_some(), app.awaits_source, app.replay_waits), (true, false, false));
         let Some(status) = &app.status else { return assert!(app.is_replaying(), "not started") };
         eprintln!("skipped, the screen cannot be recorded: {}", status.text);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_recording_that_finds_the_waited_for_source_starts_the_replay_buffer_too() {
+        let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
+        let ctx = test_context();
+        let mut app = test_app();
+        app.config.system_audio = false;
+        app.config.source_label = Some("Closed — closed.exe".into());
+        app.pick_saved_source();
+        (app.awaits_source, app.replay_waits) = (true, true);
+        let Some(source) = app.sources.first().cloned() else { return eprintln!("skipped, nothing to capture") };
+        // It is there now, and Start Recording finds it before the next look does.
+        app.config.source_label = Some(source.label);
+        app.selected = None;
+        let dir = std::env::temp_dir().join(format!("tinycorder-replay-waits-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        app.record_into(&ctx, Ok(dir.join("recording.mp4")));
+        if !app.is_recording() {
+            return eprintln!("skipped, the screen cannot be recorded");
+        }
+        let replaying = app.is_replaying();
+        app.stop_replay(&ctx);
+        app.stop_recording(&ctx);
+        while matches!(app.rec, RecState::Saving(_)) {
+            thread::sleep(Duration::from_millis(5));
+            app.poll(&ctx);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(replaying, "the replay buffer that waited for the source is not on");
     }
 
     #[cfg(windows)]
