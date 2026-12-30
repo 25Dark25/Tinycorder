@@ -846,7 +846,7 @@ fn bt709_sps(sps: &[u8]) -> Option<Vec<u8>> {
     // video_format 5 (unspecified), limited range, then the colour description: BT.709's
     // primaries, transfer and matrix (1 each).
     const SIGNAL: [(u32, u32); 4] = [(5, 3), (0, 1), (1, 1), (0x01_01_01, 24)];
-    // The bit at `skip` is replaced by `insert`.
+    // The bits from `skip` up to `r.at` are replaced by `insert`.
     let (at, mut insert) = (r.at, Vec::new());
     let skip = if r.bit()? == 0 {
         // No VUI: one with only the signal type, all else absent.
@@ -869,7 +869,8 @@ fn bt709_sps(sps: &[u8]) -> Option<Vec<u8>> {
         } else {
             r.bits(4)?; // video_format and full range, kept
             let described = r.at;
-            if r.bit()? == 1 {
+            // Some encoders give a colour description but leave the matrix unspecified.
+            if r.bit()? == 1 && r.bits(24)? == SIGNAL[3].0 {
                 return None;
             }
             insert.extend([(1, 1), SIGNAL[3]]);
@@ -879,14 +880,14 @@ fn bt709_sps(sps: &[u8]) -> Option<Vec<u8>> {
     // The rest is copied up to the stop bit, which is written again after it.
     let last = rbsp.iter().rposition(|&b| b != 0)?;
     let stop = last * 8 + 7 - rbsp[last].trailing_zeros() as usize;
-    if stop <= skip {
+    if stop < r.at {
         return None;
     }
     let mut out = Writer::default();
     let copy = |out: &mut Writer, from: usize, to: usize| (from..to).for_each(|i| out.put(u32::from(rbsp[i / 8] >> (7 - i % 8) & 1), 1));
     copy(&mut out, 0, skip);
     insert.iter().for_each(|&(value, n)| out.put(value, n));
-    copy(&mut out, skip + 1, stop);
+    copy(&mut out, r.at, stop);
     out.put(1, 1);
     while !out.bits.is_multiple_of(8) {
         out.put(0, 1);
@@ -1561,6 +1562,21 @@ pub mod tests {
         // A frame without them gives none.
         assert!(avc_config(&[slice]).is_none());
         assert!(avc_config(&[sps]).is_none());
+    }
+
+    #[test]
+    fn an_unspecified_colour_matrix_is_replaced_with_bt709() {
+        // AMDh264Encoder at 320x180 says it describes the colours, but gives 0, 0, 2.
+        let sps = [
+            0x67, 0x64, 0x04, 0x14, 0xAC, 0xB2, 0x82, 0x83, 0x3F, 0x3F, 0xFE, 0x00, 0x02, 0x00, 0x02, 0x84,
+            0x00, 0x00, 0x09, 0x00, 0x00, 0x03, 0x00, 0x01, 0x00, 0x00, 0x03, 0x00, 0x3C, 0x8F, 0x08, 0x84, 0x65, 0x80,
+        ];
+        // The same SPS with primaries, transfer and matrix set to 1, leaving the timing alone.
+        let mut tagged = sps;
+        tagged[16..19].copy_from_slice(&[0x04, 0x04, 0x05]);
+        assert_eq!(bt709_sps(&sps).as_deref(), Some(tagged.as_slice()));
+        assert_eq!(bt709_sps(&tagged), None);
+        assert_eq!(bt709_sps(&sps[..18]), None);
     }
 
     #[test]
