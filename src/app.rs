@@ -230,8 +230,9 @@ struct CameraDrag {
 }
 
 impl CameraDrag {
-    /// Where the overlay goes for the pointer `moved` that far (pixels) on an `area`-sized picture.
-    fn place(&self, area: (u32, u32), moved: egui::Vec2) -> Place {
+    /// Where the overlay, now at `place`, goes for the pointer `moved` that far (pixels) on an
+    /// `area`-sized picture.
+    fn place(&self, place: Place, area: (u32, u32), moved: egui::Vec2) -> Place {
         let (x, y, w, h) = (self.from.0 as f32, self.from.1 as f32, self.from.2 as f32, self.from.3 as f32);
         if self.resize {
             // The corner follows the pointer, the camera keeping its aspect and its top left.
@@ -239,7 +240,7 @@ impl CameraDrag {
             let width = (w + (moved.x + moved.y * w / h) / 2.0).min(camera::widest(area, w / h)).max(1.0);
             Place::at(area, (x, y), (width, width * h / w))
         } else {
-            Place::at(area, (x + moved.x, y + moved.y), (w, h))
+            place.moved(area, (x + moved.x, y + moved.y), (w, h))
         }
     }
 }
@@ -2789,10 +2790,9 @@ impl App {
         let mut moved_to = None;
         if let Some(drag) = &mut self.camera_drag {
             drag.moved += body.drag_delta() + corner.drag_delta();
-            let place = drag.place(area, drag.moved * scale);
             if let Some(camera) = &mut self.config.camera {
-                camera.place = place;
-                moved_to = Some(place);
+                camera.place = drag.place(camera.place, area, drag.moved * scale);
+                moved_to = Some(camera.place);
             }
             if body.drag_stopped() || corner.drag_stopped() || !(body.dragged() || corner.dragged()) {
                 self.camera_drag = None;
@@ -6415,21 +6415,42 @@ mod tests {
     }
 
     #[test]
+    fn moving_the_webcam_on_a_short_region_keeps_its_size_and_height_on_the_full_screen() {
+        let ctx = test_context();
+        let mut app = test_app();
+        app.config.camera = Some(CameraConfig { device: "cam".into(), name: "Cam".into(), place: Place::default(), only: false });
+        let area = (1920, 200);
+        let camera = (640, 480);
+        let from = camera::overlay_rect(area, camera, Place::default());
+        // The region limits the height. Drag the picture left by its body, not the resize handle.
+        app.camera_drag = Some(CameraDrag { from, resize: false, moved: vec2(-300.0, 0.0) });
+        let rect = Rect::from_min_size(pos2(from.0 as f32, from.1 as f32), vec2(from.2 as f32, from.3 as f32));
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            app.move_camera(ui, ui.painter(), rect, from, area, 1.0);
+        }).textures_delta.clear();
+        let place = app.config.camera.unwrap().place;
+        assert_eq!(camera::overlay_rect(area, camera, place).0, from.0 - 300);
+        // It was at the bottom, and had no room to leave it.
+        let (_, y, w, h) = camera::overlay_rect((1920, 1080), camera, place);
+        assert_eq!((y, w, h), (627, 576, 432));
+    }
+
+    #[test]
     fn dragging_the_webcam_moves_or_resizes_it() {
         let area = (1920, 1080);
         let from = camera::overlay_rect(area, (640, 480), Place::default());
         // Moved 600 pixels left and 300 up, the size kept.
         let drag = CameraDrag { from, resize: false, moved: egui::Vec2::ZERO };
-        let moved = camera::overlay_rect(area, (640, 480), drag.place(area, egui::vec2(-600.0, -300.0)));
+        let moved = camera::overlay_rect(area, (640, 480), drag.place(Place::default(), area, egui::vec2(-600.0, -300.0)));
         assert_eq!((moved.0, moved.1, moved.2, moved.3), (from.0 - 600, from.1 - 300, from.2, from.3));
         // By its corner, 192 pixels wider: the top left stays, the aspect too.
         let drag = CameraDrag { from: (100, 100, 576, 432), resize: true, moved: egui::Vec2::ZERO };
-        let resized = camera::overlay_rect(area, (640, 480), drag.place(area, egui::vec2(192.0, 144.0)));
+        let resized = camera::overlay_rect(area, (640, 480), drag.place(Place::default(), area, egui::vec2(192.0, 144.0)));
         assert_eq!(resized, (100, 100, 768, 576));
         // Past the size that fits, it stays that size at the same place: it slid right, then jumped left.
-        let fits = camera::overlay_rect(area, (640, 480), drag.place(area, egui::vec2(900.0, 675.0)));
+        let fits = camera::overlay_rect(area, (640, 480), drag.place(Place::default(), area, egui::vec2(900.0, 675.0)));
         for more in [1000.0, 1500.0, 4000.0] {
-            let resized = camera::overlay_rect(area, (640, 480), drag.place(area, egui::vec2(more, more * 0.75)));
+            let resized = camera::overlay_rect(area, (640, 480), drag.place(Place::default(), area, egui::vec2(more, more * 0.75)));
             assert_eq!(resized, fits, "dragged {more} pixels");
         }
         assert!(fits.0.abs_diff(100) <= 2 && fits.3 >= 1030, "{fits:?}");
