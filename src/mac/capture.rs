@@ -117,6 +117,11 @@ pub fn listed_sources() -> Vec<Source> {
     with_catalog(|c| c.sources.clone())
 }
 
+/// The windows shown when a listing was last asked for, those it leaves out too.
+pub fn shown_when_listed() -> Vec<isize> {
+    with_catalog(|c| c.shown.clone())
+}
+
 /// The applications of the last listing, without asking for a new one.
 pub fn listed_audio_apps() -> Vec<AudioApp> {
     with_catalog(|c| c.apps.clone())

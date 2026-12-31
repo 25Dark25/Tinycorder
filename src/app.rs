@@ -304,7 +304,7 @@ struct WindowGone {
     until: Instant,
     /// When it is looked for next.
     next: Instant,
-    /// The sources listed when it was first missed: a new window is one not among them.
+    /// The sources listed and windows shown when it was first missed: a new window is one not among them.
     known: Vec<SourceId>,
     /// The error shown then, if any.
     error: Option<String>,
@@ -1323,11 +1323,15 @@ impl App {
         // background (macOS) may already hold the new window.
         let now = Instant::now();
         let (sources, selected) = (&self.sources, self.selected);
+        #[cfg(target_os = "macos")]
+        let shown = capture::shown_when_listed();
+        #[cfg(not(target_os = "macos"))]
+        let shown = Vec::new();
         let gone = self.window_gone.get_or_insert_with(|| WindowGone {
             until: now + Duration::from_secs(2),
             next: now,
             // On X11 the new one may have the closed one's id.
-            known: sources.iter().map(|s| s.id).filter(|&id| cfg!(not(target_os = "linux")) || Some(id) != selected).collect(),
+            known: known_windows(sources, shown).into_iter().filter(|&id| cfg!(not(target_os = "linux")) || Some(id) != selected).collect(),
             error: self.status.as_ref().filter(|s| s.error).map(|s| s.text.clone()),
         });
         let known = std::mem::take(&mut gone.known);
@@ -5922,6 +5926,13 @@ fn repair_given_up(e: &std::io::Error, path: &Path) -> bool {
     }
 }
 
+/// What was there before a window closed: `sources`, and the windows `shown` but not listed. On macOS
+/// a program's windows without a title are listed only as the largest of them, under the program's
+/// name: when that one closes, the next takes its place in the list and is no new window.
+fn known_windows(sources: &[Source], shown: Vec<isize>) -> Vec<SourceId> {
+    sources.iter().map(|s| s.id).chain(shown.into_iter().map(SourceId::Window)).collect()
+}
+
 /// The window that takes the place of one that closed: with the same name, not there before
 /// (`known`) and, when it is known, of the same process: another program's may have that name too.
 fn new_window(sources: &[Source], known: &[SourceId], label: Option<&str>, owner: Option<u32>, owner_of: impl Fn(isize) -> Option<u32>) -> Option<SourceId> {
@@ -7250,6 +7261,16 @@ mod tests {
         assert_eq!(found(&[1], Some(10)), Some(SourceId::Window(3)), "not the other process's");
         assert_eq!(found(&[1, 3], Some(10)), None);
         assert_eq!(found(&[1], None), Some(SourceId::Window(2)), "its process could not be read");
+    }
+
+    #[test]
+    fn a_closed_window_is_not_followed_to_one_that_was_shown_but_not_listed() {
+        let untitled = |id| Source { id: SourceId::Window(id), label: "Notes — Notes".into() };
+        // The larger one was listed, both were shown.
+        let known = known_windows(&[untitled(1)], vec![1, 2]);
+        let found = |id| new_window(&[untitled(id)], &known, Some("Notes — Notes"), Some(10), |_| Some(10));
+        assert_eq!(found(2), None, "it takes the closed one's place in the list");
+        assert_eq!(found(3), Some(SourceId::Window(3)), "opened since");
     }
 
     #[cfg(windows)]
