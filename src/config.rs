@@ -500,9 +500,13 @@ fn usual_path() -> Option<PathBuf> {
 /// What the application was called up to 1.2.0: its settings folder had this name.
 const FORMER_NAME: &str = "obs-lite";
 
-/// Copies the settings at `former` to `path` the first time, when there are none there yet.
+/// Held next to the settings while Tinycorder runs (see `first_instance`), and left there.
+const LOCK_NAME: &str = "instance.lock";
+
+/// Copies the settings at `former` to `path` the first time, when there are none there yet. Not
+/// when they were deleted since, to go back to the defaults: the lock file says it has run here.
 fn bring_settings(former: &Path, path: &Path) {
-    if path.exists() {
+    if path.exists() || path.with_file_name(LOCK_NAME).exists() {
         return;
     }
     // Held for a moment by another program (see `Config::load`), they would never be brought: the
@@ -733,7 +737,7 @@ fn new_file(path: &Path) -> PathBuf {
 /// writing.
 pub fn first_instance() -> bool {
     static LOCK: OnceLock<Option<File>> = OnceLock::new();
-    let lock = LOCK.get_or_init(|| path().and_then(|p| try_lock(&p.with_file_name("instance.lock"))));
+    let lock = LOCK.get_or_init(|| path().and_then(|p| try_lock(&p.with_file_name(LOCK_NAME))));
     lock.is_some()
 }
 
@@ -780,6 +784,12 @@ mod tests {
         fs::write(&path, r#"{"fps": 120}"#).unwrap();
         bring_settings(&former, &path);
         assert_eq!(Config::load_from(&path).fps, 120, "settings in use are not replaced");
+
+        // Deleted to go back to the defaults, after Tinycorder ran with them.
+        drop(try_lock(&path.with_file_name(LOCK_NAME)).unwrap());
+        fs::remove_file(&path).unwrap();
+        bring_settings(&former, &path);
+        assert!(!path.exists(), "the former ones are not brought again");
         fs::remove_dir_all(&dir).unwrap();
     }
 
