@@ -737,7 +737,7 @@ impl App {
             Some(unfinished) if !unfinished.tried => unfinished.tried = true,
             _ => self.config.recording_finished(&path),
         }
-        let _ = self.config.save();
+        let _ = self.save_settings();
         let ctx = self.ctx.clone();
         self.repairing = Some(thread::spawn(move || {
             let result = crate::mp4::repair(&path);
@@ -772,7 +772,7 @@ impl App {
             }
         }
         // Saved now too: Windows shutting down ends Tinycorder without its exit.
-        let _ = self.config.save();
+        let _ = self.save_settings();
     }
 
     fn is_recording(&self) -> bool {
@@ -1593,7 +1593,7 @@ impl App {
         self.status = None;
         // Saved now, so the next start can repair the file if Tinycorder stops while writing it.
         self.config.recording_started(path);
-        let _ = self.config.save();
+        let _ = self.save_settings();
         // The source the replay buffer waited for was found just now, or the camera is recorded in its
         // place, and `catch_up` has not seen it yet.
         if self.replay_waits && (!self.awaits_source || self.config.camera_only()) {
@@ -2548,7 +2548,7 @@ impl App {
             let ctx = self.ctx.clone();
             self.restart_preview(&ctx);
         }
-        if let Err(e) = self.config.save() {
+        if let Err(e) = self.save_settings() {
             let text = tr!("No se pudieron guardar los ajustes: {}", "Could not save the settings: {}", e);
             self.settings_error = Some(text.clone());
             self.set_status(text, None, true);
@@ -2561,6 +2561,19 @@ impl App {
         }
     }
 
+    fn save_settings(&mut self) -> std::io::Result<()> {
+        self.config.save()?;
+        // A save may have picked up unfinished recordings from another copy of Tinycorder.
+        self.saved_settings = serde_json::to_string(&self.config).unwrap_or_default();
+        // The error is no longer true; another message shown since stays.
+        if let Some(text) = self.settings_error.take()
+            && self.status.as_ref().is_some_and(|status| status.text == text)
+        {
+            self.status = None;
+        }
+        Ok(())
+    }
+
     /// Saves the settings once a second when they changed (a volume, a mute, the region…):
     /// signing out or shutting down Windows ends Tinycorder without its exit, which saved them.
     fn save_changed_settings(&mut self) {
@@ -2569,14 +2582,8 @@ impl App {
         }
         self.settings_checked = Instant::now();
         let Ok(now) = serde_json::to_string(&self.config) else { return };
-        if now != self.saved_settings && self.config.save().is_ok() {
-            self.saved_settings = serde_json::to_string(&self.config).unwrap_or(now);
-            // The error is no longer true; another message shown since stays.
-            if let Some(text) = self.settings_error.take()
-                && self.status.as_ref().is_some_and(|status| status.text == text)
-            {
-                self.status = None;
-            }
+        if now != self.saved_settings {
+            let _ = self.save_settings();
         }
     }
 
@@ -3883,7 +3890,7 @@ impl App {
             });
         if skip {
             self.config.skipped_version = Some(release.version.clone());
-            let _ = self.config.save();
+            let _ = self.save_settings();
         }
         #[cfg(windows)]
         if let Some(installer) = start {
@@ -4228,10 +4235,10 @@ impl eframe::App for App {
             self.config.window = self.window_place;
         }
         // Saved first, in case finishing the recording hangs.
-        let _ = self.config.save();
+        let _ = self.save_settings();
         if let Some(path) = finish_on_exit(std::mem::replace(&mut self.rec, RecState::Idle)) {
             self.config.recording_finished(&path);
-            let _ = self.config.save();
+            let _ = self.save_settings();
         }
         for job in self.jobs.drain(..) {
             let _ = job.join();
@@ -6405,6 +6412,50 @@ mod tests {
         let saved = Config::load();
         let _ = std::fs::remove_dir_all(std::env::temp_dir().join(format!("tinycorder-test-{}", std::process::id())));
         assert!(saved.mic_muted && saved.system_volume == 0.25, "not saved");
+    }
+
+    #[test]
+    fn muting_again_after_settings_is_saved() {
+        let _settings = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut app = test_app();
+        app.config.mic_muted = true;
+        app.saved_settings = serde_json::to_string(&app.config).unwrap();
+        app.open_settings();
+        app.handle(&test_context(), Action::ToggleMicMute);
+        let draft = app.settings.take().unwrap().draft;
+        app.apply_settings(draft);
+        let unmuted = !Config::load().mic_muted;
+        app.handle(&test_context(), Action::ToggleMicMute);
+        app.settings_checked -= Duration::from_secs(2);
+        app.save_changed_settings();
+        let muted = Config::load().mic_muted;
+        let _ = std::fs::remove_dir_all(std::env::temp_dir().join(format!("tinycorder-test-{}", std::process::id())));
+        assert!(unmuted && muted, "the last mute was not saved");
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn a_recording_finished_before_the_next_check_leaves_the_repair_list() {
+        let _settings = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
+        let ctx = test_context();
+        let mut app = test_app();
+        app.saved_settings = serde_json::to_string(&app.config).unwrap();
+        let opts = SessionOptions { source: SourceId::Window(0), fps: 30, cursor: false, preview_fps: 5, record: None };
+        app.rec = RecState::Active { session: Session::start(opts, None).unwrap(), mixer: None, recording: None, replay: false };
+        let path = PathBuf::from("rec.mp4");
+        app.record_into(&ctx, Ok(path.clone()));
+        // Other tests may have left a recording of theirs in the list.
+        let listed = || Config::load().unfinished.iter().any(|u| u.path == Path::new("rec.mp4"));
+        let started = listed();
+        let (tx, rx) = mpsc::channel();
+        tx.send(Ok(path)).unwrap();
+        app.rec = RecState::Saving(rx);
+        app.poll(&ctx);
+        app.settings_checked -= Duration::from_secs(2);
+        app.save_changed_settings();
+        let still = listed();
+        let _ = std::fs::remove_dir_all(std::env::temp_dir().join(format!("tinycorder-test-{}", std::process::id())));
+        assert!(started && !still, "still there after the next check");
     }
 
     #[test]
