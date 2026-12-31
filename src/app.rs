@@ -1857,9 +1857,9 @@ impl App {
         }
         *recording = None;
         // The replay buffer keeps the session going: only the file ends.
-        let file = session.shared.outputs.lock().unwrap().take_file();
+        let file = session.shared.outputs.lock().unwrap().stop_file(session.shared.clock.elapsed());
         self.set_status(tr!("Guardando grabación…", "Saving recording…"), None, false);
-        self.spawn_job(ctx, move || match file.map(PendingFile::finish) {
+        self.spawn_job(ctx, move || match file.finish() {
             Some(Ok(path)) => saved(tr!("Grabación guardada: {}", "Recording saved: {}", file_name(&path)), path),
             Some(Err(e)) => failed(tr!("Error al guardar la grabación: {}", "Error saving the recording: {}", e)),
             None => failed(tr!("no se capturó ningún fotograma", "no frames were captured").into()),
