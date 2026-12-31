@@ -237,7 +237,24 @@ impl Input {
         capture: impl Fn(&InputShared) -> Result<(), String> + Send + 'static,
     ) -> Self {
         let shared = Arc::new(InputShared::new(gain, repaint));
-        let thread = thread::Builder::new()
+        let thread = Some(Self::run(kind, &shared, capture));
+        Self { kind, device: device_id, shared, thread }
+    }
+
+    /// Captures `kind` from now on, for the mixer that reads this input too.
+    pub fn switch(&mut self, kind: InputKind) {
+        self.end();
+        self.shared.stop.store(false, Ordering::Relaxed);
+        *self.shared.failure.lock().unwrap() = Failure::default();
+        self.kind = kind;
+        let device = self.device.clone();
+        self.thread = Some(Self::run(kind, &self.shared, move |shared| {
+            crate::platform::audio::capture(kind, device.as_deref(), shared).map_err(|e| e.to_string())
+        }));
+    }
+
+    fn run(kind: InputKind, shared: &Arc<InputShared>, capture: impl Fn(&InputShared) -> Result<(), String> + Send + 'static) -> JoinHandle<()> {
+        thread::Builder::new()
             .name(format!("audio-{kind:?}"))
             .spawn({
                 let shared = shared.clone();
@@ -264,8 +281,15 @@ impl Input {
                     }
                 }
             })
-            .expect("spawn audio thread");
-        Self { kind, device: device_id, shared, thread: Some(thread) }
+            .expect("spawn audio thread")
+    }
+
+    fn end(&mut self) {
+        self.shared.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            t.thread().unpark();
+            let _ = t.join();
+        }
     }
 }
 
@@ -304,11 +328,7 @@ impl Input {
 
 impl Drop for Input {
     fn drop(&mut self) {
-        self.shared.stop.store(true, Ordering::Relaxed);
-        if let Some(t) = self.thread.take() {
-            t.thread().unpark();
-            let _ = t.join();
-        }
+        self.end();
     }
 }
 
