@@ -87,7 +87,15 @@ a window recorded. A recording renamed while it was made ended with an error in 
 and 6.0 to 7.1 s with 1.5.1.
 
 Not verified: GNOME, KDE Plasma, Sway or any other Wayland desktop, an AMD encoder, a real graphics
-card of Direct3D 10, a real microphone with noise suppression, *Update now* to this version.
+card of Direct3D 10, a real microphone with noise suppression.
+
+Once 1.5.1 was published, the same day:
+
+| Update to 1.5.1 | Result |
+|---|---|
+| *Update now* in an installed 1.5.0, Windows 11 | The published `tinycorder.exe` is installed and open, settings kept |
+| `flatpak update` from 1.3.0, 1.4.0 and 1.5.0, Ubuntu 24.04 with Flatpak 1.14.6 (GitHub runner) | Updated |
+| `flatpak update` from 1.2.0, the same place | Obs Lite stays installed and tells its new name and where to get it |
 
 2026-12-31, the picture made half as big for the encoder on Windows 11, at 60 fps: with Tinycorder's own
 shader, as it is done now, and with the driver's video processor, as before. Only that step, without a
