@@ -16,6 +16,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - macOS: a hotkey with Option is the key that was pressed also on keyboards where Option types other
   signs, such as the German one (#650). One that did not work has to be set again. Thanks to @LoganHCDE.
 - macOS: sizes and free space are those the Finder shows (#642). Thanks to @LoganHCDE.
+- macOS: when an update cannot be finished, for example with a full disk, the installer leaves the
+  version that was there (#649). It also works when Cargo is set to build in another folder (#643).
+  Thanks to @LoganHCDE.
 
 ## [1.5.1] - 2026-12-31
 
