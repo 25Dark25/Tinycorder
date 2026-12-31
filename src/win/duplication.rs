@@ -19,7 +19,7 @@ use windows::Win32::Devices::Display::{
     QueryDisplayConfig,
 };
 use windows::Win32::Foundation::{E_ACCESSDENIED, E_FAIL, ERROR_INSUFFICIENT_BUFFER, HMODULE};
-use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
+use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_RESOURCE_MISC_GDI_COMPATIBLE,
     D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
@@ -30,7 +30,7 @@ use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_INVALID_CALL, DXGI_ERROR_NOT_CURRENTLY_AVAILABLE, DXGI_ERROR_NOT_FOUND, DXGI_ERROR_SESSION_DISCONNECTED,
     DXGI_ERROR_UNSUPPORTED, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_POINTER_SHAPE_INFO,
     DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR, DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR, DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME, IDXGIFactory1,
-    DXGI_OUTPUT_DESC, IDXGIAdapter1, IDXGIDevice, IDXGIOutput, IDXGIOutput1, IDXGIOutput5, IDXGIOutput6, IDXGIOutputDuplication, IDXGISurface1,
+    DXGI_OUTPUT_DESC, IDXGIAdapter, IDXGIAdapter1, IDXGIDevice, IDXGIOutput, IDXGIOutput1, IDXGIOutput5, IDXGIOutput6, IDXGIOutputDuplication, IDXGISurface1,
 };
 use windows::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject, HMONITOR, MONITOR_DEFAULTTONEAREST, MonitorFromPoint};
 use windows::Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess};
@@ -199,7 +199,7 @@ impl Output {
             }
             let (device, context) = match device {
                 Some(device) => (device.clone(), device.GetImmediateContext()?),
-                None => create_device(&adapter)?,
+                None => create_device(Some(&adapter))?,
             };
             // The encoder and the screenshot use the device from other threads.
             let lock: ID3D11Multithread = context.cast()?;
@@ -242,7 +242,7 @@ fn duplicate(output: &IDXGIOutput1, device: &ID3D11Device, hdr: bool) -> windows
 /// A device on the graphics card `monitor` is connected to, which can duplicate that screen.
 pub fn device_for(monitor: isize) -> windows::core::Result<(ID3D11Device, ID3D11DeviceContext)> {
     let (adapter, ..) = find(HMONITOR(monitor as *mut _))?;
-    create_device(&adapter)
+    create_device(Some(&adapter))
 }
 
 /// The graphics card `monitor` is connected to, its output there and that output's description.
@@ -307,10 +307,17 @@ fn white_level(name: &[u16; 32]) -> Option<f32> {
     (read == 0 && white.SDRWhiteLevel > 0).then_some(white.SDRWhiteLevel as f32 / 1000.0)
 }
 
-fn create_device(adapter: &IDXGIAdapter1) -> windows::core::Result<(ID3D11Device, ID3D11DeviceContext)> {
+/// A device on `adapter`, or on the main graphics card. One of Direct3D 10 will do, which
+/// windows-capture's `create_d3d_device` refuses.
+pub fn create_device(adapter: Option<&IDXGIAdapter>) -> windows::core::Result<(ID3D11Device, ID3D11DeviceContext)> {
     let (mut device, mut context) = (None, None);
+    let kind = if adapter.is_some() { D3D_DRIVER_TYPE_UNKNOWN } else { D3D_DRIVER_TYPE_HARDWARE };
+    #[cfg(not(test))]
+    let levels = None;
+    #[cfg(test)]
+    let levels = tests::LEVELS.get();
     unsafe {
-        D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut device), None, Some(&mut context))?;
+        D3D11CreateDevice(adapter, kind, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, D3D11_SDK_VERSION, Some(&mut device), None, Some(&mut context))?;
     }
     Ok((device.expect("D3D11CreateDevice returned no device"), context.expect("D3D11CreateDevice returned no context")))
 }
@@ -743,13 +750,20 @@ fn make_icon(bitmaps: &IconBitmaps, hot: (i32, i32)) -> Option<HICON> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
+    use std::cell::Cell;
     use std::sync::atomic::AtomicU32;
 
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL;
     use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint};
     use windows::Win32::Foundation::POINT;
 
     use super::*;
+
+    thread_local! {
+        /// The feature levels of the devices made on this thread, as an older graphics card has.
+        pub static LEVELS: Cell<Option<&'static [D3D_FEATURE_LEVEL]>> = const { Cell::new(None) };
+    }
 
     /// Held by the tests that duplicate the screen: a program can do it only once at a time.
     static SCREEN: std::sync::Mutex<()> = std::sync::Mutex::new(());

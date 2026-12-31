@@ -42,7 +42,7 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::core::{BOOL, Interface, PCWSTR, PWSTR};
 use windows_capture::window::Window;
 
-use super::duplication::{Duplication, OnFrame, Picture, Screen, device_for, hdr_white};
+use super::duplication::{Duplication, OnFrame, Picture, Screen, create_device, device_for, hdr_white};
 use super::encoder::{Com, Encoder, EncoderSettings, Outputs};
 use super::preview::Shrinker;
 use crate::camera::{CameraFrame, CameraShared};
@@ -1126,7 +1126,7 @@ impl Session {
     pub fn of_camera(camera: Arc<CameraShared>, fps: u32, preview_fps: u32, record: Option<RecordConfig>, repaint: Option<eframe::egui::Context>) -> Result<Self, String> {
         let shared = Arc::new(Shared::new(repaint));
         let awake = record.is_some().then(Awake::new).flatten();
-        let (device, context) = create_d3d_device().map_err(|e| e.to_string())?;
+        let (device, context) = create_device(None).map_err(|e| e.to_string())?;
         // The encoder, the screenshot and the window use the device from other threads.
         let _ = unsafe { context.cast::<ID3D11Multithread>().map_err(|e| e.to_string())?.SetMultithreadProtected(true) };
         let flags = Flags { shared: shared.clone(), record, fps, preview_interval: preview_interval(preview_fps) };
@@ -1966,5 +1966,34 @@ mod tests {
         let size = std::fs::metadata(&path).unwrap().len();
         let _ = std::fs::remove_file(&path);
         assert!(size > 1000, "{size} bytes");
+    }
+
+    /// The webcam alone needs no more of the graphics card than a screen does: Direct3D 10.
+    #[test]
+    fn a_camera_is_captured_on_an_older_graphics_card() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_10_0;
+        let camera = crate::camera::Camera::start_with(
+            |shared, _| {
+                while !shared.stopped() {
+                    shared.deliver(CameraFrame { width: 64, height: 36, bgra: [200, 40, 20, 255].repeat(64 * 36) }, None);
+                    thread::sleep(Duration::from_millis(15));
+                }
+                Ok(())
+            },
+            true,
+            None,
+        );
+        crate::win::duplication::tests::LEVELS.set(Some(&[D3D_FEATURE_LEVEL_10_0]));
+        let session = match Session::of_camera(camera.shared.clone(), 30, 30, None, None) {
+            Ok(session) => session,
+            Err(e) => return eprintln!("skipped, no graphics device: {e}"),
+        };
+        let start = Instant::now();
+        while session.shared.preview.lock().unwrap().is_none() {
+            assert!(start.elapsed() < Duration::from_secs(30), "no preview");
+            thread::sleep(Duration::from_millis(5));
+        }
+        let level = unsafe { session.shared.last_frame.lock().unwrap().as_ref().unwrap().0.device.GetFeatureLevel() };
+        assert_eq!(level, D3D_FEATURE_LEVEL_10_0, "asks for a newer card");
     }
 }
