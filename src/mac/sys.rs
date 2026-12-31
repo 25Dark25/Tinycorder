@@ -114,6 +114,10 @@ pub fn unhide() {
     let Some(main_thread) = objc2::MainThreadMarker::new() else { return };
     let app = objc2_app_kit::NSApplication::sharedApplication(main_thread);
     app.unhide(None);
+    // Brought back from the Dock after the application is made the active one, it stays behind others.
+    for window in app.windows().iter().filter(|w| w.isMiniaturized()) {
+        window.deminiaturize(None);
+    }
     #[allow(deprecated)] // As winit does; `activate` waits for the active application to give way.
     app.activateIgnoringOtherApps(true);
 }
