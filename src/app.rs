@@ -2669,6 +2669,8 @@ impl App {
                 if ui.button(tr!("Salir", "Exit")).clicked() {
                     self.quitting = true;
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                    // While recording it asks first, and the window stays.
+                    ui.close();
                 }
             });
             ui.menu_button(tr!("Ayuda", "Help"), |ui| {
@@ -3012,6 +3014,10 @@ impl App {
                 }
             }
         });
+        // Only a mouse's click closes the menu by itself, not Enter or a screen reader's.
+        if chosen.is_some() {
+            ui.close();
+        }
         chosen
     }
 
@@ -3050,7 +3056,6 @@ impl App {
             }
             if let Some(choice) = menu.and_then(|m| m.inner) {
                 self.add_source(ui.ctx(), choice);
-                ui.close();
             }
         });
     }
@@ -9205,6 +9210,71 @@ mod tests {
 
     fn settings_on(page: SettingsPage) -> Option<SettingsDialog> {
         Some(SettingsDialog { draft: Config::default(), page, capturing: None })
+    }
+
+    #[test]
+    fn menus_close_once_something_is_chosen_without_the_mouse() {
+        use egui::accesskit::Action;
+        let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
+        i18n::set(Language::English);
+        // As a screen reader chooses, then with Tab and Enter.
+        for keyboard in [false, true] {
+            let ctx = test_context();
+            let mut app = test_app();
+            let frame = eframe::Frame::_new_kittest();
+            ctx.enable_accesskit();
+            app.cameras = vec![camera::CameraDevice { id: "none".to_owned(), name: "A camera".to_owned() }];
+            let added = std::cell::Cell::new(false);
+            let pass = |app: &mut App, events| {
+                read_pass(&ctx, events, |ui| {
+                    app.menu_bar(ui, &frame);
+                    // Only its menu: adding the camera would ask the desktop for it.
+                    let (_, menu) = egui::containers::menu::MenuButton::new("Add").ui(ui, |ui| app.add_source_menu(ui));
+                    added.set(added.get() || menu.and_then(|m| m.inner).is_some());
+                })
+            };
+            let press = |key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+            // Chooses the control `name`, and returns what is shown a few passes later.
+            let choose = |app: &mut App, name: &str| {
+                let mut read = pass(app, vec![]);
+                if keyboard {
+                    let focused = |read: &[(egui::accesskit::NodeId, String, egui::accesskit::Node)]| {
+                        let focus = ctx.memory(|m| m.focused()).map(|id| id.accesskit_id());
+                        read.iter().any(|(id, n, _)| Some(*id) == focus && n == name)
+                    };
+                    for _ in 0..20 {
+                        if focused(&read) {
+                            break;
+                        }
+                        pass(app, vec![press(egui::Key::Tab)]);
+                        read = pass(app, vec![]);
+                    }
+                    assert!(focused(&read), "Tab does not reach {name}");
+                    pass(app, vec![press(egui::Key::Enter)]);
+                } else {
+                    let click = request(&read, Action::Click, name, None);
+                    pass(app, vec![click]);
+                }
+                for _ in 0..3 {
+                    pass(app, vec![]);
+                }
+                pass(app, vec![])
+            };
+            let shown = |read: &[(egui::accesskit::NodeId, String, egui::accesskit::Node)], name: &str| read.iter().any(|(_, n, _)| n == name);
+
+            choose(&mut app, "Add");
+            choose(&mut app, "Video Capture Device");
+            let read = choose(&mut app, "A camera");
+            assert!(added.get(), "nothing chosen");
+            assert!(!shown(&read, "Video Capture Device"), "the Add Source menu is still open (keyboard: {keyboard})");
+
+            // Exit, where closing may then be refused and the window stays.
+            choose(&mut app, "File");
+            let read = choose(&mut app, "Exit");
+            assert!(app.quitting, "nothing chosen");
+            assert!(!shown(&read, "Exit"), "the File menu is still open (keyboard: {keyboard})");
+        }
+        i18n::set(Language::Spanish);
     }
 
     #[test]
