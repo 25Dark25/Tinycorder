@@ -401,6 +401,11 @@ fn desktop(kind: InputKind, shared: &InputShared) -> Result<bool, Box<dyn Error>
         let mut change: Option<(InputKind, ScopedJoinHandle<Result<bool, String>>)> = None;
         let mut looked = Instant::now();
         while !shared.stopped() {
+            if let Some((to, done)) = change.take_if(|(_, done)| done.is_finished())
+                && changed(done, &stopped)
+            {
+                (captured, listed) = (to, true);
+            }
             if let Some((why, by_user)) = stopped.lock().unwrap().take() {
                 // Not an error when the user stopped it: it must not be started again.
                 return if by_user { Ok(false) } else { Err(why.into()) };
@@ -413,24 +418,29 @@ fn desktop(kind: InputKind, shared: &InputShared) -> Result<bool, Box<dyn Error>
                 Err(_) if quiet_for(start, &last) > SILENT_AFTER => shared.silent(),
                 Err(_) => {}
             }
-            if let Some((to, done)) = change.take_if(|(_, done)| done.is_finished())
-                && done.join().unwrap_or(Ok(false))?
-            {
-                (captured, listed) = (to, true);
-            }
             let wanted = shared.wanted(kind);
             if change.is_none() && (wanted != captured || !listed) && process_runs(wanted) && looked.elapsed() >= LOOK_EVERY {
                 looked = Instant::now();
                 let stream = &stream;
-                let changed = move || match filter_for(wanted, shared) {
+                let show = move || match filter_for(wanted, shared) {
                     Ok((filter, true)) => stream.show(&filter, || shared.stopped()).map(|()| true),
                     // Not listed yet.
                     _ => Ok(false),
                 };
-                change = Some((wanted, scope.spawn(changed)));
+                change = Some((wanted, scope.spawn(show)));
             }
         }
         Ok(false)
+    })
+}
+
+/// Whether the change `done` made was made. Why it failed ends the stream like a stop of its own,
+/// unless it has one already: the user's stop makes the change fail too, and must not be taken for
+/// a failure to try again.
+fn changed(done: ScopedJoinHandle<Result<bool, String>>, stopped: &Mutex<Option<(String, bool)>>) -> bool {
+    done.join().unwrap_or(Ok(false)).unwrap_or_else(|why| {
+        stopped.lock().unwrap().get_or_insert((why, false));
+        false
     })
 }
 
@@ -461,6 +471,20 @@ mod tests {
         let mut address = address(kAudioHardwarePropertyServiceRestarted, kAudioObjectPropertyScopeGlobal);
         unsafe { service_restarted(kAudioObjectSystemObject as u32, 1, NonNull::from(&mut address), std::ptr::null_mut()) };
         assert!(service_restarts() > before);
+    }
+
+    #[test]
+    fn a_stop_by_the_user_goes_before_the_change_that_failed_with_it() {
+        let after = |stop: Option<(String, bool)>, change: Result<bool, String>| {
+            let stopped = Mutex::new(stop);
+            let changed = std::thread::scope(|scope| changed(scope.spawn(|| change), &stopped));
+            (changed, stopped.into_inner().unwrap())
+        };
+        let by_user = Some(("stopped by the user".to_owned(), true));
+        assert_eq!(after(by_user.clone(), Err("not running".into())), (false, by_user));
+        // Without one, why the change failed is why the capture ends.
+        assert_eq!(after(None, Err("no answer".into())), (false, Some(("no answer".into(), false))));
+        assert_eq!(after(None, Ok(true)), (true, None));
     }
 
     #[test]
