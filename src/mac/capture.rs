@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
-use objc2::AllocAnyThread;
-use objc2_app_kit::NSWorkspace;
+use objc2::{AllocAnyThread, MainThreadMarker};
+use objc2_app_kit::{NSApplicationActivationPolicy, NSRunningApplication, NSWindow, NSWindowNumberListOptions, NSWorkspace};
 use objc2_core_foundation::{CFNumber, CFRetained, CFString, CFUUID, CGRect};
 use objc2_core_media::{CMSampleBuffer, CMTime, CMTimeFlags};
 use objc2_core_video::{
@@ -46,6 +46,8 @@ struct Catalog {
     running: bool,
     again: bool,
     repaint: Option<eframe::egui::Context>,
+    /// The windows shown on any Space when a listing was last asked for (see `shown_windows`).
+    shown: Vec<isize>,
 }
 
 static CATALOG: Mutex<Option<Catalog>> = Mutex::new(None);
@@ -56,7 +58,9 @@ fn with_catalog<T>(f: impl FnOnce(&mut Catalog) -> T) -> T {
 
 /// Asks for a new listing, unless one is running (it then runs once more when that one ends).
 fn refresh_catalog() {
+    let shown = shown_windows();
     let start = with_catalog(|c| {
+        c.shown = shown.unwrap_or_default();
         c.again = c.running;
         !std::mem::replace(&mut c.running, true)
     });
@@ -65,7 +69,8 @@ fn refresh_catalog() {
     }
     let spawned = thread::Builder::new().name("capture-sources".into()).spawn(|| {
         loop {
-            let listing = sck::content(true, || false).map(|content| (sources_of(&content), audio_apps_of(&content)));
+            let shown = with_catalog(|c| c.shown.clone());
+            let listing = sck::content(|| false).map(|content| (sources_of(&content, &shown), audio_apps_of(&content, &shown)));
             let (again, repaint) = with_catalog(|c| {
                 match listing {
                     Ok((sources, apps)) => (c.sources, c.apps, c.error) = (sources, apps, None),
@@ -86,6 +91,15 @@ fn refresh_catalog() {
     if spawned.is_err() {
         with_catalog(|c| c.running = false);
     }
+}
+
+/// The numbers of the windows shown on any Space, not minimized, hidden or closed. One in full screen
+/// is on a Space of its own, and so not on the screen while Tinycorder is looked at. Only the main
+/// thread, the interface's, may ask.
+fn shown_windows() -> Option<Vec<isize>> {
+    let options = NSWindowNumberListOptions::AllApplications | NSWindowNumberListOptions::AllSpaces;
+    let numbers = NSWindow::windowNumbersWithOptions(options, MainThreadMarker::new()?)?;
+    Some(numbers.iter().map(|n| n.as_isize()).collect())
 }
 
 /// The interface is repainted with `ctx` when a listing is ready.
@@ -143,19 +157,19 @@ fn running_application(name: &str) -> Option<u32> {
 /// Waits for a listing and hands back its displays and windows, or why there are none: for the
 /// self-test, which has no interface to keep responsive.
 pub fn list_sources_now() -> Result<Vec<Source>, String> {
-    let content = sck::content(true, || false)?;
-    Ok(sources_of(&content))
+    let content = sck::content(|| false)?;
+    Ok(sources_of(&content, &shown_windows().unwrap_or_default()))
 }
 
-/// Displays first (the main one first, sized in pixels), then the windows on screen, without
+/// Displays first (the main one first, sized in pixels), then the windows (see `windows`), without
 /// Tinycorder's own.
-fn sources_of(content: &Objc<objc2_screen_capture_kit::SCShareableContent>) -> Vec<Source> {
+fn sources_of(content: &Objc<objc2_screen_capture_kit::SCShareableContent>, shown: &[isize]) -> Vec<Source> {
     let displays = unsafe { content.0.displays() };
     let mut out = displays_in_order(displays.iter().map(|d| {
         let id = unsafe { d.displayID() };
         (id, display_pixels(id).unwrap_or_else(|| unsafe { (d.width() as usize, d.height() as usize) }))
     }));
-    for (window, app, title) in windows(content) {
+    for (window, app, title) in windows(content, shown) {
         // app.rs finds a saved window again by the application after the last " — ".
         out.push(Source { id: SourceId::Window(unsafe { window.windowID() } as isize), label: format!("{title} — {app}") });
     }
@@ -210,18 +224,58 @@ fn display_pixels(display: u32) -> Option<(usize, usize)> {
     (size.0 > 0 && size.1 > 0).then_some(size)
 }
 
-/// Normal windows on screen with a title, and their application's name, without Tinycorder's.
-fn windows(content: &Objc<objc2_screen_capture_kit::SCShareableContent>) -> Vec<(objc2::rc::Retained<objc2_screen_capture_kit::SCWindow>, String, String)> {
+/// Whether the process is an application with an icon in the Dock, not a helper of one or a part of macOS.
+fn in_the_dock(pid: i32) -> bool {
+    let app = NSRunningApplication::runningApplicationWithProcessIdentifier(pid);
+    app.is_some_and(|a| a.activationPolicy() == NSApplicationActivationPolicy::Regular)
+}
+
+/// What macOS says of a normal window that is shown.
+struct Seen {
+    app: String,
+    pid: i32,
+    title: String,
+    area: f64,
+}
+
+/// The name each window is listed under, if it is.
+fn titles(windows: &[Seen], in_the_dock: impl Fn(i32) -> bool) -> Vec<Option<String>> {
+    let untitled = |w: &Seen| w.title.trim().is_empty();
+    let name = |(i, w): (usize, &Seen)| {
+        if !untitled(w) {
+            return Some(w.title.clone());
+        }
+        // System Settings and Photos give their window no title. Others have such windows beside those
+        // with one: sheets, the bar at the top in full screen. The largest is the application's own.
+        let mut of_app = windows.iter().enumerate().filter(|(_, other)| other.pid == w.pid);
+        let main = of_app.all(|(j, other)| untitled(other) && (other.area, i) <= (w.area, j));
+        (main && in_the_dock(w.pid)).then(|| w.app.clone())
+    };
+    windows.iter().enumerate().map(name).collect()
+}
+
+/// Normal windows on the screen or on another Space (`shown`), with their application's name and
+/// the title they are listed under, without Tinycorder's.
+fn windows(content: &Objc<objc2_screen_capture_kit::SCShareableContent>, shown: &[isize]) -> Vec<(objc2::rc::Retained<objc2_screen_capture_kit::SCWindow>, String, String)> {
     let own = std::process::id() as i32;
-    let mut out = Vec::new();
+    let (mut found, mut seen) = (Vec::new(), Vec::new());
     for window in unsafe { content.0.windows() }.iter() {
-        let (Some(title), Some(app)) = (unsafe { window.title() }, unsafe { window.owningApplication() }) else { continue };
-        let title = title.to_string();
-        if title.trim().is_empty() || unsafe { window.windowLayer() } != 0 || !unsafe { window.isOnScreen() } || unsafe { app.processID() } == own {
+        let Some(app) = (unsafe { window.owningApplication() }) else { continue };
+        let pid = unsafe { app.processID() };
+        let is_shown = unsafe { window.isOnScreen() } || shown.contains(&(unsafe { window.windowID() } as isize));
+        if !is_shown || unsafe { window.windowLayer() } != 0 || pid == own {
             continue;
         }
-        let name = unsafe { app.applicationName() }.to_string();
-        out.push((window, name, title));
+        let size = unsafe { window.frame() }.size;
+        let title = unsafe { window.title() }.map(|t| t.to_string()).unwrap_or_default();
+        seen.push(Seen { app: unsafe { app.applicationName() }.to_string(), pid, title, area: size.width * size.height });
+        found.push(window);
+    }
+    let mut out = Vec::new();
+    for ((window, title), seen) in found.into_iter().zip(titles(&seen, in_the_dock)).zip(seen) {
+        if let Some(title) = title {
+            out.push((window, seen.app, title));
+        }
     }
     out
 }
@@ -294,10 +348,10 @@ fn window_info<T>(id: isize, read: impl FnOnce(*const std::ffi::c_void) -> T) ->
     info
 }
 
-/// Applications with a window on screen (one entry each), without Tinycorder.
-fn audio_apps_of(content: &Objc<objc2_screen_capture_kit::SCShareableContent>) -> Vec<AudioApp> {
+/// Applications with a window in the list (one entry each), without Tinycorder.
+fn audio_apps_of(content: &Objc<objc2_screen_capture_kit::SCShareableContent>, shown: &[isize]) -> Vec<AudioApp> {
     let mut apps: Vec<AudioApp> = Vec::new();
-    for (window, name, title) in windows(content) {
+    for (window, name, title) in windows(content, shown) {
         let Some(app) = (unsafe { window.owningApplication() }) else { continue };
         if !apps.iter().any(|a| a.exe.eq_ignore_ascii_case(&name)) {
             apps.push(AudioApp { pid: unsafe { app.processID() } as u32, exe: name, title });
@@ -629,7 +683,7 @@ impl Drop for Session {
 /// What a source is captured as: its filter and its size in pixels.
 fn filter_for(source: SourceId, stop: &AtomicBool) -> Result<(Objc<SCContentFilter>, Size), String> {
     // Also windows on another Space, as a full-screen one is when Tinycorder is looked at.
-    let content = sck::content(false, || stop.load(Ordering::Acquire))?;
+    let content = sck::content(|| stop.load(Ordering::Acquire))?;
     let gone = || tr!("la fuente ya no está disponible", "the source is no longer available").to_owned();
     let filter = match source {
         SourceId::Monitor(id) => {
@@ -778,6 +832,26 @@ impl Drop for Awake {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_without_a_title_are_listed_under_their_application_s_name() {
+        let window = |app: &str, title: &str, [width, height]: [f64; 2]| Seen { app: app.into(), pid: app.len() as i32, title: title.into(), area: width * height };
+        // As macOS 26 and 15 have them.
+        let windows = [
+            window("System Settings", "", [723.0, 625.0]),
+            window("System Settings", "", [400.0, 300.0]),
+            window("Music", "Music", [980.0, 600.0]),
+            window("Music", " ", [586.0, 476.0]),
+            window("TextEdit", "", [1920.0, 44.0]),
+            window("TextEdit", "Notes.txt", [1920.0, 1080.0]),
+            window("Photos", "", [1920.0, 44.0]),
+            window("Photos", "", [1920.0, 1080.0]),
+            window("Panel Service", "", [500.0, 500.0]),
+        ];
+        let listed = titles(&windows, |pid| pid != "Panel Service".len() as i32);
+        let listed: Vec<_> = listed.iter().enumerate().filter_map(|(i, title)| Some((i, title.as_deref()?))).collect();
+        assert_eq!(listed, [(0, "System Settings"), (2, "Music"), (5, "Notes.txt"), (7, "Photos")]);
+    }
 
     #[test]
     fn a_running_application_is_found_by_its_name() {
