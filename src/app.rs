@@ -4105,7 +4105,9 @@ fn settings_page(ui: &mut egui::Ui, dialog: &mut SettingsDialog, system: &[Devic
                     if called(ui.add(Button::new("+").min_size(vec2(28.0, 28.0))), || format!("{name}: +5 s"), "").clicked() {
                         c.replay_seconds = (c.replay_seconds / 5 * 5 + 5).min(*range.end());
                     }
-                    row.names(ui.add_sized([70.0, 28.0], egui::DragValue::new(&mut c.replay_seconds).range(range.clone()).suffix(" s")));
+                    // The arrow keys and a screen reader's steps go by the speed: egui's own is less than 1.
+                    let field = egui::DragValue::new(&mut c.replay_seconds).range(range.clone()).speed(1.0).suffix(" s");
+                    row.names(ui.add_sized([70.0, 28.0], field));
                     if called(ui.add(Button::new("−").min_size(vec2(28.0, 28.0))), || format!("{name}: −5 s"), "").clicked() {
                         c.replay_seconds = (c.replay_seconds.div_ceil(5) * 5).saturating_sub(5).max(*range.start());
                     }
@@ -9797,6 +9799,22 @@ mod tests {
             app.rec = rec;
             let read = read_window(&ctx, &mut app);
             ask_window(&ctx, &mut app, vec![request(&read, Action::SetValue, "Maximum Replay Time", Some(ActionData::NumericValue(60.0)))]);
+            assert_eq!(app.settings.as_ref().unwrap().draft.replay_seconds, expected);
+        }
+        i18n::set(Language::Spanish);
+    }
+
+    #[test]
+    fn a_screen_reader_steps_the_replay_time_by_a_second() {
+        use egui::accesskit::Action;
+        let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
+        i18n::set(Language::English);
+        let mut app = test_app();
+        app.settings = settings_on(SettingsPage::Recording);
+        let ctx = test_context();
+        for (action, expected) in [(Action::Increment, 21), (Action::Decrement, 20), (Action::Decrement, 19)] {
+            let read = read_window(&ctx, &mut app);
+            ask_window(&ctx, &mut app, vec![request(&read, action, "Maximum Replay Time", None)]);
             assert_eq!(app.settings.as_ref().unwrap().draft.replay_seconds, expected);
         }
         i18n::set(Language::Spanish);
