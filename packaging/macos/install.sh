@@ -147,8 +147,19 @@ install_app() {
     fi
     old=
     [ -d "$dest/$app_name" ] && old=$(requirement "$dest/$app_name")
-    rm -rf "${dest:?}/$app_name" || die "could not replace $dest/$app_name. Delete it and run this again."
-    ditto "$built" "$dest/$app_name"
+    # Copied beside the installed app, which it replaces once it is whole: a copy that fails, with a
+    # full disk say, leaves that one as it was.
+    stage=$(mktemp -d "$dest/.tinycorder.XXXXXX") || die "could not write in $dest."
+    if ! ditto "$built" "$stage/$app_name" || ! codesign --verify --strict "$stage/$app_name"; then
+        die "could not copy Tinycorder to $dest. What was there is unchanged."
+    fi
+    if [ -d "$dest/$app_name" ]; then
+        mv "$dest/$app_name" "$stage/old.app" || die "could not replace $dest/$app_name. Delete it and run this again."
+    fi
+    # From here until the next line is done, cleanup puts the old app back.
+    { [ ! -e "$dest/$app_name" ] && mv "$stage/$app_name" "$dest/$app_name"; } || die "could not put Tinycorder in $dest."
+    rm -rf "$stage" || say "The former version could not be deleted: it is in $stage."
+    stage=
     # macOS would show the old build's permissions as given while refusing them: they are cleared,
     # so that it asks for them again.
     if [ -n "$old" ] && [ "$old" != "$(requirement "$dest/$app_name")" ]; then
@@ -172,10 +183,26 @@ remove_former() {
     fi
 }
 
+# At the end, however it comes: also when the installer is stopped or fails between the two moves.
+cleanup() {
+    trap '' HUP INT TERM
+    if [ -n "$stage" ]; then
+        # Both in there: the old app was moved away and the new one has not taken its place.
+        if [ -d "$stage/$app_name" ] && { [ -e "$stage/old.app" ] || [ -L "$stage/old.app" ]; } &&
+            { [ -e "$dest/$app_name" ] || ! mv "$stage/old.app" "$dest/$app_name"; }; then
+            say "The former version could not be put back: it is in $stage."
+        else
+            rm -rf "$stage"
+        fi
+    fi
+    rm -rf "$tmp"
+}
+
 main() {
     check_mac
+    stage=
     tmp=$(mktemp -d)
-    trap 'rm -rf "$tmp"' EXIT
+    trap cleanup EXIT
     trap 'exit 1' HUP INT TERM
     get_source
     get_tools
