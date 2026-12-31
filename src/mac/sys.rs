@@ -79,6 +79,11 @@ pub fn cjk_font(language: Language) -> Option<(eframe::egui::epaint::text::Blob,
     files.iter().find_map(|&(file, index)| std::fs::read(fonts.join(file)).ok().map(|bytes| (std::sync::Arc::new(bytes) as _, index)))
 }
 
+/// None yet: names in other scripts are still boxes on macOS.
+pub fn name_fonts() -> Vec<crate::app::NameFont> {
+    Vec::new()
+}
+
 /// Files are written where the user chose: nothing is lost when Tinycorder closes.
 pub fn volatile(_path: &Path) -> bool {
     false
