@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
+use gstreamer_app::gst_base::{BaseTransform, prelude::BaseTransformExt};
 use gstreamer_video as gst_video;
 
 use super::encoder::{Encoder, EncoderSettings, FrameRef, Outputs, swap_red_blue};
@@ -580,8 +581,8 @@ fn read_x11(target: x11::Target, opts: SessionOptions, shared: &Arc<Shared>, sto
 }
 
 /// Turns the pictures of a rotated screen, which Sway sends as they are, with a tag saying how they
-/// are turned; with no such tag they go through untouched.
-const UPRIGHT: &str = "! videoflip video-direction=auto";
+/// are turned. With no such tag `take_frames` has it let them through untouched.
+const UPRIGHT: &str = "! videoflip name=upright video-direction=auto";
 
 /// Whether the desktop has said that the frames reaching `sink` are of a rotated screen.
 fn rotated(sink: &gst_app::AppSink) -> bool {
@@ -666,6 +667,11 @@ fn take_frames(pipeline: &gst::Pipeline, handler: &mut Handler, stop: &AtomicBoo
             Some(gst::PadProbeData::Buffer(b)) if b.flags().contains(gst::BufferFlags::CORRUPTED) => gst::PadProbeReturn::Drop,
             _ => gst::PadProbeReturn::Ok,
         });
+    }
+    // By itself `UPRIGHT` copies every picture until a tag comes, and the copy is without the crop of
+    // a window (see `visible`). It ends this when it has something to turn.
+    if let Some(flip) = pipeline.by_name("upright").and_then(|e| e.downcast::<BaseTransform>().ok()) {
+        flip.set_passthrough(true);
     }
     super::encoder::play(pipeline)?;
     let bus = pipeline.bus().ok_or("no bus")?;
@@ -816,6 +822,57 @@ mod tests {
             assert!(known.is_none_or(|known| rotated(&sink) == known), "{through} {turn}");
             pipeline.set_state(gst::State::Null).unwrap();
         }
+    }
+
+    #[test]
+    fn only_the_pictures_of_a_rotated_screen_are_copied() {
+        gst::init().unwrap();
+        // As GNOME sends a window: a frame as big as the screen (8×4 pixels here), with a crop.
+        let play = |format: &str, through: &str, turns: &[Option<&str>]| {
+            let pipeline = gst::parse::launch(&format!("appsrc name=src is-live=true format=time do-timestamp=true {through} ! appsink name=sink max-buffers=1 drop=true sync=false"));
+            let pipeline = pipeline.unwrap().downcast::<gst::Pipeline>().unwrap();
+            let src = pipeline.by_name("src").unwrap().downcast::<gst_app::AppSrc>().unwrap();
+            src.set_caps(Some(&gst::Caps::builder("video/x-raw").field("format", format).field("width", 8i32).field("height", 4i32).field("framerate", gst::Fraction::new(0, 1)).build()));
+            let (mut handler, stop) = (Handler::new(Arc::new(Shared::new(None)), None, 60, 0), AtomicBool::new(false));
+            let shared = handler.shared.clone();
+            let mut got = Vec::new();
+            thread::scope(|s| {
+                s.spawn(|| take_frames(&pipeline, &mut handler, &stop, false).unwrap());
+                // The start of the stream clears the tags from before it.
+                let start = Instant::now();
+                while src.static_pad("src").unwrap().sticky_event::<gst::event::StreamStart>(0).is_none() && start.elapsed() < Duration::from_secs(5) {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                for (n, turn) in turns.iter().enumerate() {
+                    if let Some(turn) = turn {
+                        let mut tags = gst::TagList::new();
+                        tags.get_mut().unwrap().add::<gst::tags::ImageOrientation>(turn, gst::TagMergeMode::Replace);
+                        src.static_pad("src").unwrap().push_event(gst::event::Tag::new(tags));
+                    }
+                    let mut buffer = gst::Buffer::from_mut_slice(vec![0u8; 8 * 4 * 4]);
+                    // Another part of the frame each time, as when the window grows.
+                    gst_video::VideoCropMeta::add(buffer.get_mut().unwrap(), (0, 1, 3 + n as u32, 2));
+                    let sent = buffer.map_readable().unwrap().as_ptr();
+                    src.push_buffer(buffer).unwrap();
+                    let start = Instant::now();
+                    let mut last = None;
+                    while last.is_none() && start.elapsed() < Duration::from_secs(5) {
+                        thread::sleep(Duration::from_millis(1));
+                        last = shared.last_frame.lock().unwrap().take();
+                    }
+                    got.push(last.map(|l| (frame_size(&l).unwrap(), l.buffer().unwrap().map_readable().unwrap().as_ptr() == sent)));
+                }
+                stop.store(true, Ordering::Release);
+            });
+            let _ = pipeline.set_state(gst::State::Null);
+            got
+        };
+        // The tag can come before the first picture, after some, or go back.
+        let got = play("BGRx", UPRIGHT, &[None, None, Some("rotate-90"), None, Some("rotate-0")]);
+        assert_eq!(got, [Some(((3, 2), true)), Some(((4, 2), true)), Some(((4, 8), false)), Some(((4, 8), false)), Some(((7, 2), true))]);
+        assert_eq!(play("BGRx", UPRIGHT, &[Some("rotate-90")]), [Some(((4, 8), false))]);
+        // A desktop with none of the usual formats: converted, still with its crop.
+        assert_eq!(play("xRGB", &format!("! videoconvert ! video/x-raw,format=BGRx {UPRIGHT}"), &[None]), [Some(((3, 2), false))]);
     }
 
     /// Plays pictures `gaps` ms apart through a capture's loop at `fps`, as a desktop sends them
