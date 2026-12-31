@@ -389,7 +389,8 @@ impl Encoder {
         let mut scaler = self.scaler.lock().unwrap();
         if scaler.as_ref().is_none_or(|(made_for, _)| *made_for != size) {
             let canvas = &self.inner.canvas.texture.0;
-            let made = Scaler::new(&self.device.0, canvas, size, self.input, place(size, self.input, self.stretch_16_9, self.area)).ok().map(Com);
+            let (from, to) = place(size, self.input, self.stretch_16_9, self.area);
+            let made = Scaler::new(&self.device.0, canvas, from, self.input, to).ok().map(Com);
             *scaler = Some((size, made));
         }
         let Some((_, Some(scaler))) = scaler.as_ref() else { return false };
@@ -482,7 +483,7 @@ impl Drop for Encoder {
     }
 }
 
-/// Where a `size`-sized frame goes on a `canvas`-sized one: scaled down to fit, never
+/// How much of a `size`-sized frame to copy and where it goes on the canvas: scaled down to fit, never
 /// up, centred (the current behaviour); with Stretch to 16:9 on, the whole canvas, stretching
 /// non-uniformly when the shapes differ, but only
 /// for the frame the recording was set up for (`area`). A window resized while recording
@@ -490,16 +491,12 @@ impl Drop for Encoder {
 /// a shrunk one, so it is fitted like Fit instead and keeps its shape. The frame size is
 /// made even before the comparison: `area` is always even, so an odd-sized window matches
 /// the setup size it is.
-fn place(size: (u32, u32), canvas: (u32, u32), stretch: bool, area: (u32, u32)) -> RECT {
+fn place(size: (u32, u32), canvas: (u32, u32), stretch: bool, area: (u32, u32)) -> ((u32, u32), RECT) {
     if stretch && (size.0 & !1, size.1 & !1) == area {
-        RECT {
-            left: 0,
-            top: 0,
-            right: canvas.0 as i32,
-            bottom: canvas.1 as i32,
-        }
+        // Leave out the odd row or column before stretching, or every row or column blurs.
+        (area, RECT { left: 0, top: 0, right: canvas.0 as i32, bottom: canvas.1 as i32 })
     } else {
-        fit(size, canvas)
+        (size, fit(size, canvas))
     }
 }
 
@@ -827,6 +824,40 @@ fn encode_audio(inner: &Inner, aacs: Vec<Com<Aac>>, rx: Receiver<(u8, Vec<u8>)>)
 mod tests {
     use super::*;
 
+    #[test]
+    fn stretching_an_odd_window_keeps_the_rows_sharp() {
+        use crate::win::{nv12, preview::Shrinker};
+        let Ok((device, context)) = windows_capture::d3d11::create_d3d_device() else { return };
+        let area = (640, 480);
+        let input = crate::config::canvas_size(true, area);
+        let settings = EncoderSettings {
+            area, input, output: input, fps: 30, bitrate: 8_000_000, audio_tracks: 0, overlay: None, stretch_16_9: true,
+        };
+        let outputs = Arc::new(Mutex::new(Outputs::default()));
+        let started = Arc::new(AtomicBool::new(false));
+        let Ok(mut encoder) = Encoder::new(&device, settings, Arc::new(Clock::new()), started, outputs) else {
+            return eprintln!("skipped, no encoder");
+        };
+        encoder.stop_threads();
+        let canvas = &encoder.inner.canvas.texture.0;
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { canvas.GetDesc(&mut desc) };
+        // Alternating black and white rows turn grey in the middle if all 481 rows are scaled to 480.
+        let rows = |height| {
+            let pixels: Vec<_> = (0..height).flat_map(|y| {
+                let v = 255 * (y % 2) as u8;
+                [v, v, v, 255].repeat(640)
+            }).collect();
+            let texture = nv12::texture(&device, (640, height), DXGI_FORMAT_B8G8R8A8_UNORM, Some(&pixels)).unwrap();
+            encoder.push_frame(&texture, (640, height), None);
+            let rgba = Shrinker::new(&device).unwrap().shrink(&context, canvas, &desc, input).unwrap();
+            let at = |y: usize| rgba[(y * input.0 as usize + 40) * 4];
+            [at(240), at(241)]
+        };
+        assert_eq!(rows(480), [0, 255]);
+        assert_eq!(rows(481), [0, 255]);
+    }
+
     fn rect(r: RECT) -> (i32, i32, i32, i32) {
         (r.left, r.top, r.right, r.bottom)
     }
@@ -1087,38 +1118,38 @@ mod tests {
         let canvas = (1920, 1080);
         let area = (1350, 1080);
         assert_eq!(
-            rect(place((1350, 1080), canvas, true, area)),
+            rect(place((1350, 1080), canvas, true, area).1),
             (0, 0, 1920, 1080)
         );
         // An odd-sized window: the frame is made even before it is compared with the
         // setup size, so it is stretched like the even frame it is.
+        let (from, to) = place((1351, 1081), canvas, true, area);
+        assert_eq!(from, area);
+        assert_eq!(rect(to), (0, 0, 1920, 1080));
+        assert_eq!(place((1353, 1081), canvas, true, area).0, (1353, 1081));
         assert_eq!(
-            rect(place((1351, 1081), canvas, true, area)),
+            rect(place((2560, 1440), canvas, true, (2560, 1440)).1),
             (0, 0, 1920, 1080)
         );
         assert_eq!(
-            rect(place((2560, 1440), canvas, true, (2560, 1440))),
-            (0, 0, 1920, 1080)
-        );
-        assert_eq!(
-            rect(place((1350, 1080), canvas, false, area)),
+            rect(place((1350, 1080), canvas, false, area).1),
             (285, 0, 1635, 1080),
             "fit centres the narrower source"
         );
         assert_eq!(
-            rect(place((640, 360), canvas, false, (640, 360))),
+            rect(place((640, 360), canvas, false, (640, 360)).1),
             (640, 360, 1280, 720),
             "fit never enlarges"
         );
         // A portrait source on its 16:9 frame, capped at 3840x2160 by the macroblock budget.
         assert_eq!(
-            rect(place((1440, 2560), (3840, 2160), true, (1440, 2560))),
+            rect(place((1440, 2560), (3840, 2160), true, (1440, 2560)).1),
             (0, 0, 3840, 2160)
         );
         // A window resized while recording no longer matches the setup size: it is fitted,
         // not stretched to fill, so a widened window is not squashed and a shrunk one is
         // not blown up.
-        assert_eq!(rect(place((1600, 1080), canvas, true, area)), (160, 0, 1760, 1080), "widened window fitted, centred");
-        assert_eq!(rect(place((1000, 1080), canvas, true, area)), (460, 0, 1460, 1080), "shrunk window fitted, centred");
+        assert_eq!(rect(place((1600, 1080), canvas, true, area).1), (160, 0, 1760, 1080), "widened window fitted, centred");
+        assert_eq!(rect(place((1000, 1080), canvas, true, area).1), (460, 0, 1460, 1080), "shrunk window fitted, centred");
     }
 }
