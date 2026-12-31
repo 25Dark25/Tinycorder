@@ -407,6 +407,9 @@ pub struct App {
     listing: u64,
     #[cfg(target_os = "macos")]
     pick_pending: bool,
+    /// Why the listing last read failed: the Screen Recording permission is missing, usually.
+    #[cfg(target_os = "macos")]
+    listing_error: Option<String>,
     /// A listing that failed is asked for again then, this many times more at most.
     #[cfg(target_os = "macos")]
     list_again: (Option<Instant>, u32),
@@ -580,6 +583,8 @@ impl App {
             listing: 0,
             #[cfg(target_os = "macos")]
             pick_pending: false,
+            #[cfg(target_os = "macos")]
+            listing_error: None,
             #[cfg(target_os = "macos")]
             list_again: (None, 3),
             display_retried: None,
@@ -1715,6 +1720,18 @@ impl App {
         }));
     }
 
+    /// Says that there is no source to record.
+    fn say_no_source(&mut self) {
+        // Nor one to add while macOS lists none, as without the Screen Recording permission: says why
+        // again, and asks for a new listing, as the permission may have been given since.
+        #[cfg(target_os = "macos")]
+        if let Some(why) = self.listing_error.clone() {
+            self.refresh_source_list();
+            return self.set_status(why, None, true);
+        }
+        self.set_status(tr!("Añade una fuente con el botón + del panel Fuentes.", "Add a source with the + button in the Sources dock."), None, true);
+    }
+
     /// Starts capturing and encoding for a recording or the replay buffer, unless already
     /// doing so. Returns whether the session is running.
     fn start_session(&mut self, ctx: &egui::Context) -> bool {
@@ -1736,7 +1753,7 @@ impl App {
             self.find_saved_source(ctx);
         }
         if !self.has_source() {
-            self.set_status(tr!("Añade una fuente con el botón + del panel Fuentes.", "Add a source with the + button in the Sources dock."), None, true);
+            self.say_no_source();
             return false;
         }
         // None: the camera by itself.
@@ -2028,7 +2045,7 @@ impl App {
             }
         }
         let Some(session) = self.active_session().or(self.preview.as_ref()) else {
-            return self.set_status(tr!("Añade una fuente con el botón + del panel Fuentes.", "Add a source with the + button in the Sources dock."), None, true);
+            return self.say_no_source();
         };
         if let Some(problem) = self.output_dir_problem() {
             return self.set_status(problem, None, true);
@@ -2105,6 +2122,15 @@ impl App {
         self.update_check = Some(UpdateCheck { result: rx, manual });
     }
 
+    /// Keeps why macOS listed nothing, and takes that off the status bar once it lists again.
+    #[cfg(target_os = "macos")]
+    fn keep_listing_error(&mut self, error: Option<String>) {
+        let before = std::mem::replace(&mut self.listing_error, error);
+        if self.listing_error.is_none() {
+            self.status.take_if(|s| Some(&s.text) == before.as_ref());
+        }
+    }
+
     /// Takes a listing of sources and applications that finished since the last frame. The
     /// first one picks the saved source and starts what needed the lists; a failed one (the
     /// Screen Recording permission) is said in the status bar, and asked for again a few times while
@@ -2124,6 +2150,7 @@ impl App {
         let saved = self.on_saved_source();
         self.sources = capture::listed_sources();
         self.audio_apps = capture::listed_audio_apps();
+        self.keep_listing_error(error.clone());
         if self.pick_pending && error.is_some() {
             const AFTER: Duration = Duration::from_secs(5);
             if self.list_again.1 > 0 {
@@ -6112,6 +6139,8 @@ mod tests {
             #[cfg(target_os = "macos")]
             pick_pending: false,
             #[cfg(target_os = "macos")]
+            listing_error: None,
+            #[cfg(target_os = "macos")]
             list_again: (None, 3),
             display_retried: None,
             picking_region: false,
@@ -7297,6 +7326,25 @@ mod tests {
             assert_eq!(app.status.as_ref().map(|s| s.text.as_str()), Some(text));
             app.stop_replay(&test_context());
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn without_a_source_the_reason_macos_gave_for_listing_none_is_said() {
+        let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut app = test_app();
+        for screenshot in [false, true] {
+            app.keep_listing_error(Some("no permission".into()));
+            if screenshot { app.take_screenshot(&test_context()) } else { assert!(!app.start_session(&test_context())) }
+            assert_eq!(app.status.as_ref().map(|s| s.text.as_str()), Some("no permission"), "screenshot: {screenshot}");
+            // The permission was given meanwhile.
+            app.keep_listing_error(None);
+            assert!(app.status.is_none(), "it stays beside the sources there are");
+        }
+        app.keep_listing_error(Some("no permission".into()));
+        app.set_status("Saved", None, false);
+        app.keep_listing_error(None);
+        assert_eq!(app.status.map(|s| s.text).as_deref(), Some("Saved"));
     }
 
     #[test]
