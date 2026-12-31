@@ -3,12 +3,15 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use ashpd::desktop::open_uri::{OpenDirectoryRequest, OpenFileRequest};
 use ashpd::documents::{DocumentID, Documents};
+use eframe::egui::epaint::text::Blob;
 
+use crate::app::NameFont;
 use crate::i18n::Language;
 
 /// No native handle is needed on Linux yet.
@@ -87,6 +90,33 @@ pub fn cjk_font(language: Language) -> Option<(eframe::egui::epaint::text::Blob,
         return None;
     }
     Some((std::sync::Arc::new(std::fs::read(file).ok()?) as _, index))
+}
+
+/// The system's fonts for names in other scripts: fontconfig picks one for each character that no
+/// font has yet.
+pub fn name_fonts() -> Vec<NameFont> {
+    // The files read, and the time it took to ask: the window waits meanwhile, so a title full of
+    // characters that no font has takes a second at most.
+    let state = Mutex::new((HashMap::<String, Blob>::new(), Duration::ZERO));
+    vec![Box::new(move |c| {
+        let mut state = state.lock().unwrap();
+        let (read, spent) = &mut *state;
+        if *spent > Duration::from_secs(1) {
+            return None;
+        }
+        let asked = Instant::now();
+        // A font of colour pictures (most emoji fonts) would draw nothing at all.
+        let pattern = format!(":charset={:x}:scalable=true:color=false", u32::from(c));
+        let out = std::process::Command::new("fc-match").arg("--format=%{file}\n%{index}").arg(pattern).output();
+        *spent += asked.elapsed();
+        let out = String::from_utf8(out.ok()?.stdout).ok()?;
+        let mut lines = out.lines();
+        let (file, index) = (lines.next()?.to_owned(), lines.next()?.parse().ok()?);
+        if !read.contains_key(&file) {
+            read.insert(file.clone(), Arc::new(std::fs::read(&file).ok()?) as Blob);
+        }
+        Some((read[&file].clone(), index))
+    })]
 }
 
 /// As gettext does: the first of LC_ALL, LC_MESSAGES and LANG that is set, unless LANGUAGE (a

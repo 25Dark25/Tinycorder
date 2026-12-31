@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use std::os::windows::io::AsRawHandle;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use eframe::egui::epaint::text::Blob;
@@ -15,6 +15,7 @@ use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
 use windows::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_READ, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, PAGE_READONLY, UnmapViewOfFile};
 use windows_future::{AsyncOperationWithProgressCompletedHandler, IAsyncOperationWithProgress};
 
+use crate::app::NameFont;
 use crate::config::Region;
 use crate::i18n::Language;
 
@@ -191,6 +192,30 @@ pub fn cjk_font(language: Language) -> Option<(Blob, u32)> {
     };
     let fonts = PathBuf::from(std::env::var_os("WINDIR")?).join("Fonts");
     files.iter().find_map(|file| Mapped::open(&fonts.join(file))).map(|font| (Arc::new(font) as Blob, 0))
+}
+
+/// The system's fonts for names in other scripts, most wanted first.
+pub fn name_fonts() -> Vec<NameFont> {
+    let fonts = PathBuf::from(std::env::var_os("WINDIR").unwrap_or_default()).join("Fonts");
+    // Emoji and symbols, Chinese (before Korean, which has only some of its characters), Japanese,
+    // Korean, Thai and India's.
+    let files: [&[&str]; 7] = [
+        &["seguiemj.ttf"],
+        &["seguisym.ttf"],
+        &["msyh.ttc", "simsun.ttc"],
+        &["YuGothR.ttc", "meiryo.ttc", "msgothic.ttc"],
+        &["malgun.ttf"],
+        &["LeelawUI.ttf"],
+        &["Nirmala.ttc", "Nirmala.ttf"],
+    ];
+    let lookup = |files: &'static [&'static str]| {
+        let (fonts, found) = (fonts.clone(), OnceLock::new());
+        Box::new(move |_| {
+            let open = || files.iter().find_map(|file| Mapped::open(&fonts.join(file))).map(|font| Arc::new(font) as Blob);
+            found.get_or_init(open).clone().map(|font| (font, 0_u32))
+        }) as NameFont
+    };
+    files.map(lookup).into()
 }
 
 /// Windows' own interface font, Segoe UI, regular and semibold, so the interface reads like the

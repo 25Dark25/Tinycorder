@@ -5404,6 +5404,37 @@ fn bundled_fonts() -> egui::FontDefinitions {
     fonts
 }
 
+/// A font of the system's that may have a character: the file and the face in it.
+pub type NameFont = Box<dyn Fn(char) -> Option<(egui::epaint::text::Blob, u32)> + Send + Sync>;
+
+/// The face `index` of a system font's file.
+fn font_data(bytes: egui::epaint::text::Blob, index: u32) -> egui::FontData {
+    // fontconfig numbers the styles of a variable font in the upper half (Fedora's Noto is
+    // one): taken as the face in the file, there was none, and Tinycorder closed at every start.
+    let mut data = egui::FontData::from_blob(bytes, index & 0xFFFF);
+    if index >> 16 != 0 {
+        // Such a font starts at its thinnest.
+        data.tweak.coords = egui::epaint::text::VariationCoords::new([(b"wght", 400.0)]);
+    }
+    data
+}
+
+/// Window, program, device and file names come in any script, whatever the interface language.
+/// egui asks each of these, in order, only for a character that no font before has, so none is
+/// opened until a name needs it, and what the fonts above draw stays as it is.
+fn name_providers(fonts: Vec<NameFont>) -> Vec<Arc<dyn egui::FontProvider>> {
+    let provider = |font: NameFont| {
+        Arc::new(move |request: &egui::FallbackRequest<'_>| {
+            let (bytes, index) = font(request.cluster.chars().next()?)?;
+            // egui keeps one face for each name.
+            let name = format!("names {:p} {index}", Arc::as_ptr(&bytes));
+            let family = egui::epaint::text::InsertFontFamily { family: request.family.clone(), priority: egui::epaint::text::FontPriority::Lowest };
+            Some(egui::FontInsert::new(&name, font_data(bytes, index), vec![family]))
+        }) as Arc<dyn egui::FontProvider>
+    };
+    fonts.into_iter().map(provider).collect()
+}
+
 /// Sets the interface language and the fonts it needs. The bundled fonts have no Chinese or
 /// Japanese characters, so those take the system's; without one the text would be empty boxes,
 /// so Tinycorder shows in English and says why.
@@ -5427,19 +5458,13 @@ fn apply_language(
     let font = if language.needs_cjk_font() { cjk_font(language) } else { None };
     let found = font.is_some() || !language.needs_cjk_font();
     if let Some((bytes, index)) = font {
-        // fontconfig numbers the styles of a variable font in the upper half (Fedora's Noto is
-        // one): taken as the face in the file, there was none, and Tinycorder closed at every start.
-        let mut data = egui::FontData::from_blob(bytes, index & 0xFFFF);
-        if index >> 16 != 0 {
-            // Such a font starts at its thinnest.
-            data.tweak.coords = egui::epaint::text::VariationCoords::new([(b"wght", 400.0)]);
-        }
-        fonts.font_data.insert("cjk".into(), Arc::new(data));
+        fonts.font_data.insert("cjk".into(), Arc::new(font_data(bytes, index)));
         for family in fonts.families.values_mut() {
             family.push("cjk".into());
         }
     }
     ctx.set_fonts(fonts);
+    ctx.set_font_providers(name_providers(crate::platform::sys::name_fonts()));
     i18n::set(if found { language } else { Language::English });
     (!found).then(|| format!("No font with {} characters was found, so Tinycorder shows in English.", language.english_name()))
 }
@@ -6043,6 +6068,22 @@ mod tests {
         // Tests leave the clipboard of whoever runs them alone.
         app.config.copy_screenshots = false;
         app
+    }
+
+    /// Window titles and device names are in any script, whatever the interface language.
+    #[cfg(windows)]
+    #[test]
+    fn names_in_other_scripts_are_not_boxes() {
+        let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
+        let ctx = test_context();
+        apply_language(&ctx, Some(Language::English), crate::platform::sys::ui_fonts(), crate::platform::sys::cjk_font);
+        ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
+        for family in [egui::FontFamily::Proportional, egui::FontFamily::Name(TITLE_FONT.into())] {
+            let font = FontId::new(14.0, family);
+            let missing: String = "마메记ไह🎮🔴".chars().filter(|&c| !ctx.fonts_mut(|f| f.has_glyph(&font, c))).collect();
+            assert_eq!(missing, "", "drawn as boxes");
+        }
+        i18n::set(Language::Spanish);
     }
 
     #[test]
