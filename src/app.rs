@@ -894,11 +894,14 @@ impl App {
             if (found || self.config.camera_only()) && std::mem::take(&mut self.replay_waits) {
                 self.handle_tray(ctx, Action::ToggleReplay);
             }
-        } else if self.config.app_audio.is_some() && self.is_replaying() && !self.is_recording() {
+        } else if self.config.app_audio.is_some() && self.is_replaying() {
             let (captured, running) = (self.captured_app(), self.running_app());
             if captured.is_some() && running == captured {
                 self.app_seen = self.looked;
-            } else if running.is_some() && (captured.is_none() || self.app_seen.elapsed() >= Duration::from_secs(self.config.replay_seconds.into())) {
+            } else if !self.is_recording() && running.is_some()
+                // It may have closed just before this look, up to one interval after the last sighting.
+                && (captured.is_none() || self.app_seen.elapsed() >= EVERY + Duration::from_secs(self.config.replay_seconds.into()))
+            {
                 self.stop_replay(ctx);
                 self.handle_tray(ctx, Action::ToggleReplay);
             }
@@ -7222,6 +7225,32 @@ mod tests {
         child
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn the_replay_buffer_tracks_the_application_while_recording() {
+        let mut app = test_app();
+        app.config.app_audio = Some(std::env::current_exe().unwrap().file_name().unwrap().to_string_lossy().into_owned());
+        app.app_audio = Some(Input::idle(InputKind::Application(std::process::id())));
+        let opts = SessionOptions { source: SourceId::Window(0), fps: 30, cursor: false, preview_fps: 5, record: None };
+        app.rec = RecState::Active { session: Session::start(opts, None).unwrap(), mixer: None, recording: Some(Recording), replay: true };
+        app.app_seen = Instant::now().checked_sub(Duration::from_secs(60)).unwrap();
+        look_now(&mut app);
+        assert_eq!(app.app_seen, app.looked);
+        let Some(opened) = capture::list_audio_apps().into_iter().next() else { return };
+        app.config.app_audio = Some(opened.exe);
+        app.config.replay_seconds = 5;
+        let seen = app.app_seen;
+        app.app_seen -= Duration::from_secs(60);
+        look_now(&mut app);
+        assert!(app.is_recording() && app.is_replaying(), "restarted during the recording");
+        app.app_seen = seen - Duration::from_secs(5);
+        if let RecState::Active { recording, .. } = &mut app.rec {
+            *recording = None;
+        }
+        look_now(&mut app);
+        assert!(app.is_replaying(), "lost the last seconds between looks");
+    }
+
     /// Opens a window: `cargo test keeps_what_the_closed_application_did -- --ignored`.
     #[cfg(windows)]
     #[test]
@@ -7247,7 +7276,7 @@ mod tests {
         look_now(&mut app);
         let after = session(&app);
         // Nothing of the first one is left in the buffer.
-        app.app_seen = Instant::now().checked_sub(Duration::from_secs(app.config.replay_seconds.into())).unwrap();
+        app.app_seen = Instant::now().checked_sub(Duration::from_secs(u64::from(app.config.replay_seconds) + 5)).unwrap();
         look_now(&mut app);
         let captured = app.captured_app();
         second.kill().unwrap();
