@@ -504,9 +504,11 @@ impl Handler {
             overlay: rec.overlay,
         };
         let shared = &self.shared;
+        // On macOS the webcam is placed in the recording's own pixels, not the canvas's.
+        let webcam = rec.camera.as_ref().and_then(|camera| crate::camera::first_overlay(camera, output, rec.overlay));
         let encoder = Encoder::new(settings, shared.clock.clone(), shared.encoder_ready.clone(), shared.outputs.clone())?;
-        if let Some(camera) = &rec.camera {
-            crate::camera::first_overlay(camera, &encoder);
+        if let Some((rect, pixels)) = webcam {
+            encoder.push_overlay(rect, pixels);
         }
         *shared.sizes.lock().unwrap() = Some((input, output));
         *shared.recorded_area.lock().unwrap() = Some(input);

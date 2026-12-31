@@ -874,11 +874,11 @@ pub(super) mod tests {
             }
             Ok(())
         }, true, None);
-        camera::first_overlay(&camera.shared, &encoder);
-        assert!(encoder.inner.overlay.lock().unwrap().is_none());
+        assert!(camera::first_overlay(&camera.shared, (320, 240), Some(Place::default())).is_none());
         // One picture, kept as the newest: the encoder has it, scaled to its place, at once.
         camera.shared.deliver(camera::CameraFrame { width: 64, height: 48, bgra: vec![200; 64 * 48 * 4] }, None);
-        camera::first_overlay(&camera.shared, &encoder);
+        let (rect, pixels) = camera::first_overlay(&camera.shared, (320, 240), Some(Place::default())).expect("a picture");
+        encoder.push_overlay(rect, pixels);
         let (pixels, rect, _) = encoder.inner.overlay.lock().unwrap().clone().expect("handed over");
         assert_eq!(rect, encoder.overlay_rect((64, 48)).unwrap());
         assert_eq!(pixels.len(), rect.2 as usize * rect.3 as usize * 4);

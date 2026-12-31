@@ -775,6 +775,7 @@ impl Sink {
                 let input = if is_region { area } else { crate::config::canvas_size(rec.stretch_16_9, area) };
                 let output = rec.resolution.apply(input);
                 let fps = crate::config::fitting_fps(self.flags.fps, output);
+                let webcam = rec.camera.as_ref().and_then(|camera| crate::camera::first_overlay(camera, input, rec.overlay));
                 let created = Encoder::new(
                     device,
                     EncoderSettings {
@@ -791,8 +792,8 @@ impl Sink {
                     shared.encoder_ready.clone(),
                     shared.outputs.clone(),
                 )?;
-                if let Some(camera) = &rec.camera {
-                    crate::camera::first_overlay(camera, &created);
+                if let Some((rect, pixels)) = webcam {
+                    created.push_overlay(rect, pixels);
                 }
                 *shared.encoder.lock().unwrap() = Some(created);
                 *shared.sizes.lock().unwrap() = Some((input, output));

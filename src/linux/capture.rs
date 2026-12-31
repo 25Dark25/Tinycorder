@@ -281,9 +281,10 @@ impl Handler {
             gpu: gpu::on_gpu(sample).then(|| sample.clone()),
         };
         let shared = &self.shared;
+        let webcam = rec.camera.as_ref().and_then(|camera| crate::camera::first_overlay(camera, input, rec.overlay));
         let encoder = Encoder::new(settings, shared.clock.clone(), shared.encoder_ready.clone(), shared.outputs.clone())?;
-        if let Some(camera) = &rec.camera {
-            crate::camera::first_overlay(camera, &encoder);
+        if let Some((rect, pixels)) = webcam {
+            encoder.push_overlay(rect, pixels);
         }
         *shared.sizes.lock().unwrap() = Some((input, output));
         *shared.recorded_area.lock().unwrap() = Some(area);
@@ -929,5 +930,47 @@ mod tests {
             assert!(handler.on_frame(&sample).is_ok());
             assert!(handler.shared.last_frame.lock().unwrap().is_none(), "a screenshot would read it");
         }
+    }
+
+    #[test]
+    fn no_sound_is_lost_while_a_new_encoder_is_handed_over() {
+        gst::init().unwrap();
+        // A webcam that fills the picture: its first one is scaled before the encoder is handed over.
+        let camera = crate::camera::Camera::start_with(
+            |shared, _| {
+                shared.deliver(crate::camera::CameraFrame { width: 1280, height: 720, bgra: vec![90; 1280 * 720 * 4] }, None);
+                while !shared.stopped() {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Ok(())
+            },
+            true,
+            None,
+        );
+        while camera.shared.latest.lock().unwrap().is_none() {
+            thread::sleep(Duration::from_millis(1));
+        }
+        let record = RecordConfig {
+            quality: Quality::Medium,
+            resolution: Resolution::Native,
+            stretch_16_9: false,
+            audio_tracks: 0,
+            region: None,
+            overlay: Some(Place { x: 1.0, y: 1.0, width: 1.0 }),
+            camera: Some(camera.shared.clone()),
+        };
+        let shared = Arc::new(Shared::new(None));
+        let mut handler = Handler::new(shared.clone(), Some(record), 30, 0);
+        let size = (3840, 2160);
+        let caps = gst::Caps::builder("video/x-raw").field("format", "BGRx").field("width", size.0 as i32).field("height", size.1 as i32).build();
+        let buffer = gst::Buffer::from_mut_slice(vec![0u8; size.0 as usize * size.1 as usize * 4]);
+        // Where there is no H.264 encoder (CI), there is nothing to test.
+        if handler.ensure_encoder(&gst::Sample::builder().buffer(&buffer).caps(&caps).build(), size).is_err() {
+            return;
+        }
+        // Sound finds the encoder from here on. It took about a second in a build for tests before; a
+        // busy PC can take some 10 ms.
+        let late = shared.clock.elapsed();
+        assert!(late < Duration::from_millis(500), "handed over {late:?} after the clock started: that much sound is lost");
     }
 }
