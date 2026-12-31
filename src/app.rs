@@ -4289,6 +4289,8 @@ impl eframe::App for App {
             .frame(egui::Frame::new().fill(GREY8).inner_margin(Margin::same(6)))
             .show(ui, |ui| self.preview_area(ui));
         self.settings_dialog(&ctx, frame);
+        #[cfg(target_os = "macos")]
+        crate::platform::hotkeys::watch_digits(self.settings.as_ref().is_some_and(|dialog| dialog.capturing.is_some()));
         self.diagnostics_dialog(&ctx);
         self.update_dialog(&ctx);
         self.exit_dialog(&ctx);
@@ -5793,6 +5795,9 @@ impl KeyWait {
             egui::Event::Key { key: egui::Key::Escape, pressed: true, .. } => Some(None),
             egui::Event::Key { key, physical_key, pressed: true, repeat, modifiers } => {
                 let place = physical_key.unwrap_or(*key);
+                // Consume a matching Mac press even for repeats that we ignore below.
+                #[cfg(any(windows, target_os = "macos"))]
+                let keypad = hotkeys::keypad(*modifiers, place, crate::platform::hotkeys::keypad_pressed);
                 if self.down.contains(&place) || self.before.contains(&place) {
                     return None; // held down, repeating
                 }
@@ -5803,6 +5808,10 @@ impl KeyWait {
                 }
                 self.down.push(place);
                 self.pressed.push(*key);
+                #[cfg(any(windows, target_os = "macos"))]
+                if let Some(text) = keypad {
+                    return Some(Some(text));
+                }
                 #[cfg(target_os = "macos")]
                 if crate::platform::hotkeys::named_after_another(*modifiers, *key, *physical_key) {
                     return None;
