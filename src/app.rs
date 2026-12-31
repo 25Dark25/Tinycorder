@@ -1889,6 +1889,8 @@ impl App {
         let shared = session.shared.clone();
         // A file that cannot be written is stopped as the user would stop it.
         let by_itself = !matches!(why, StopReason::User) || outputs.lock().unwrap().failed();
+        #[cfg(target_os = "macos")]
+        let by_user = session.stopped_by_user();
         let (encoder, stop_error) = session.stop();
         let ended = Some(self.errors.open_for());
         self.last_session = Some(SessionReport { ended, by_itself, ..self.session_report(&shared, encoder.as_ref()) });
@@ -1904,6 +1906,11 @@ impl App {
         // or be given it back without asking.
         #[cfg(target_os = "linux")]
         if matches!(why, StopReason::Ended) && stop_error.is_none() && self.selected == Some(SourceId::Portal) {
+            (self.selected, self.texture) = (None, None);
+        }
+        // Stopped in macOS' own menu: a preview started now would capture the screen again.
+        #[cfg(target_os = "macos")]
+        if by_user {
             (self.selected, self.texture) = (None, None);
         }
         // Its dialog was cancelled: not opened again for the preview.
