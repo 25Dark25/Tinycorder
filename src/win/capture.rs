@@ -210,6 +210,7 @@ pub struct Shared {
     preview_behind: AtomicU64,
     created: Instant,
     pub frames: AtomicU64,
+    pub minimized: AtomicBool,
     /// Drives video and audio timestamps. A pause leaves it running: only the file leaves it out.
     pub clock: Arc<Clock>,
     /// Set once the encoder is pulling samples and the clock has started.
@@ -236,6 +237,7 @@ impl Shared {
             preview_behind: AtomicU64::new(0),
             created: Instant::now(),
             frames: AtomicU64::new(0),
+            minimized: AtomicBool::new(false),
             clock: Arc::new(Clock::new()),
             encoder_ready: Arc::new(AtomicBool::new(false)),
             encoder: Mutex::new(None),
@@ -460,6 +462,22 @@ fn capture_window(window: HWND, options: &WindowOptions, sink: Sink, stop: &Atom
         if !window_open(window.0 as isize) {
             handler.lock().sink.ended();
             break Ok(());
+        }
+        // Open the frame pool only after restore. Otherwise even the first picture after
+        // restore can have the minimized size, and a still window may send no other.
+        if unsafe { IsIconic(window) }.as_bool() {
+            let shared = handler.lock().sink.flags.shared.clone();
+            shared.minimized.store(true, Ordering::Release);
+            if let Some(s) = started.take() {
+                let _ = s.send(thread_id);
+            }
+            let restored = pump(|| !unsafe { IsIconic(window) }.as_bool(), || !window_open(window.0 as isize));
+            shared.minimized.store(false, Ordering::Release);
+            if !restored {
+                handler.lock().sink.ended();
+                break Ok(());
+            }
+            continue;
         }
         let failed = Arc::new(parking_lot::Mutex::new(None));
         let monitor = monitor_of(window);

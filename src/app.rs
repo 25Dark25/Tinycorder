@@ -3432,6 +3432,12 @@ impl App {
                 // new one each time that changes.
                 let place = egui::UiBuilder::new().scope_id(egui::Id::unique("status")).layout(Layout::left_to_right(Align::Center));
                 ui.scope_builder(place, |ui| {
+                    #[cfg(windows)]
+                    if self.status.as_ref().is_none_or(|s| !s.error) && self.active_session().is_some_and(|s| s.shared.minimized.load(Ordering::Acquire)) {
+                        let text = tr!("La ventana está minimizada u oculta: muéstrala para grabarla", "The window is minimized or hidden: show it to record it");
+                        announced(&ui.add(egui::Label::new(RichText::new(text).small().color(TEXT_MUTED)).truncate()));
+                        return;
+                    }
                     let Some(status) = &self.status else { return };
                     let color = if status.error { ERROR_TEXT } else { TEXT_MUTED };
                     let Some(file) = status.file.as_ref().filter(|_| !status.error) else {
@@ -7198,6 +7204,64 @@ mod tests {
         assert!(app.status.as_ref().is_none_or(|s| s.text != replay_will_start()), "still says it will start");
         let Some(status) = &app.status else { return assert!(app.is_replaying(), "not started") };
         eprintln!("skipped, the screen cannot be recorded: {}", status.text);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "needs a desktop to restore the window on"]
+    fn a_recording_waits_for_a_minimized_window() {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        use windows::core::w;
+
+        let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
+        let (ctx, mut app) = (test_context(), test_app());
+        let ((send, receive), (close, closed)) = (mpsc::channel(), mpsc::channel::<()>());
+        let owner = thread::spawn(move || unsafe {
+            let w = CreateWindowExW(WS_EX_NOACTIVATE, w!("STATIC"), w!("recording test"), WS_OVERLAPPEDWINDOW,
+                40, 40, 480, 270, None, None, None, None).unwrap();
+            let _ = SetWindowPos(w, Some(HWND_BOTTOM), 40, 40, 480, 270, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            let _ = ShowWindow(w, SW_SHOWMINNOACTIVE);
+            send.send(w.0 as isize).unwrap();
+            while closed.try_recv() == Err(mpsc::TryRecvError::Empty) {
+                let mut message = MSG::default();
+                while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&message);
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            let _ = DestroyWindow(w);
+        });
+        let window = HWND(receive.recv().unwrap() as *mut _);
+        app.config.system_audio = false;
+        app.config.notifications = false;
+        app.selected = Some(SourceId::Window(window.0 as isize));
+        let file = std::env::temp_dir().join(format!("tinycorder-minimized-{}.mp4", std::process::id()));
+        // Let Windows finish minimizing it before capture asks for its size.
+        thread::sleep(Duration::from_millis(500));
+        assert!(unsafe { IsIconic(window) }.as_bool());
+        app.record_into(&ctx, Ok(file.clone()));
+        let poll = |app: &mut App, seconds| {
+            let start = Instant::now();
+            while !matches!(app.rec, RecState::Idle) && start.elapsed() < Duration::from_secs(seconds) {
+                app.poll(&ctx);
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
+        poll(&mut app, 1);
+        let waiting = read_out(&ctx, |ui| app.status_bar(ui)).iter().any(|(_, text, _)| text.contains("minimizada"));
+        unsafe { let _ = ShowWindowAsync(window, SW_SHOWNOACTIVATE); }
+        poll(&mut app, 3);
+        let recording = app.is_recording();
+        app.stop_recording(&ctx);
+        poll(&mut app, 5);
+        // Windows may never end a capture whose window closes while it runs.
+        app.preview = None;
+        close.send(()).unwrap();
+        owner.join().unwrap();
+        let saved = std::fs::remove_file(file).is_ok();
+        assert!(recording && saved, "{:?}", app.status.map(|s| s.text));
+        assert!(waiting, "nothing said about the minimized window");
     }
 
     #[cfg(windows)]
