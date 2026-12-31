@@ -500,7 +500,7 @@ fn run(opts: SessionOptions, shared: &Arc<Shared>, stop: &AtomicBool, asking: &A
             return Ok(());
         }
         let frames = shared.frames.load(Ordering::Relaxed);
-        let result = stream(&cast, &mut handler, stop);
+        let result = stream(&mut cast, &mut handler, stop);
         // Our own failure would only happen again with a new session.
         if stop.load(Ordering::Acquire) || handler.failed {
             return result;
@@ -602,7 +602,7 @@ enum Frames<'a> {
 }
 
 /// Runs the pipeline for one portal session until asked to stop or the stream ends.
-fn stream(cast: &portal::Cast, handler: &mut Handler, stop: &AtomicBool) -> Result<(), String> {
+fn stream(cast: &mut portal::Cast, handler: &mut Handler, stop: &AtomicBool) -> Result<(), String> {
     // Frames on the GPU spare copying and converting them. When the desktop cannot send them, the
     // GPU cannot encode them, or none come, they come in memory, before anything is recorded.
     if let Some(formats) = handler.gpu_formats() {
@@ -624,7 +624,7 @@ fn stream(cast: &portal::Cast, handler: &mut Handler, stop: &AtomicBool) -> Resu
 }
 
 /// `stream`, taking frames as `how` says.
-fn stream_as(cast: &portal::Cast, handler: &mut Handler, stop: &AtomicBool, how: Frames) -> Result<(), String> {
+fn stream_as(cast: &mut portal::Cast, handler: &mut Handler, stop: &AtomicBool, how: Frames) -> Result<(), String> {
     let convert = match how {
         Frames::Gpu(formats) => format!("! video/x-raw(memory:DMABuf),format=DMA_DRM,drm-format={formats}"),
         Frames::AsIs => format!("! video/x-raw,format=(string){{BGRx,BGRA,RGBx,RGBA}} {UPRIGHT}"),
@@ -649,16 +649,16 @@ fn stream_as(cast: &portal::Cast, handler: &mut Handler, stop: &AtomicBool, how:
         // Without one there is no preview; the recording goes on.
         handler.scaler = gpu::Scaler::new(move |size, rgba| show_preview(&shared, size, rgba)).ok();
     }
-    let result = take_frames(&pipeline, handler, stop, on_gpu);
+    let result = take_frames(&pipeline, handler, stop, on_gpu, &mut || cast.was_closed());
     let _ = pipeline.set_state(gst::State::Null);
     handler.scaler = None;
     result
 }
 
 /// Plays a capture pipeline and hands its frames to `handler`, at most the session's rate, until
-/// asked to stop or the stream ends. One taking frames on the GPU (`on_gpu`) ends if none comes
-/// in its first seconds, before recording.
-fn take_frames(pipeline: &gst::Pipeline, handler: &mut Handler, stop: &AtomicBool, on_gpu: bool) -> Result<(), String> {
+/// asked to stop, the stream ends or the desktop has `closed` the session. One taking frames on the
+/// GPU (`on_gpu`) ends if none comes in its first seconds, before recording.
+fn take_frames(pipeline: &gst::Pipeline, handler: &mut Handler, stop: &AtomicBool, on_gpu: bool, closed: &mut dyn FnMut() -> bool) -> Result<(), String> {
     let sink = pipeline.by_name("sink").and_then(|e| e.downcast::<gst_app::AppSink>().ok()).ok_or("no sink")?;
     // An empty one (see `on_frame`) would take the place of the picture waiting in the sink, maybe
     // the last before the screen goes still.
@@ -676,6 +676,10 @@ fn take_frames(pipeline: &gst::Pipeline, handler: &mut Handler, stop: &AtomicBoo
     let interval = Duration::from_secs_f64(1.0 / f64::from(handler.fps.max(1)));
     let mut due = started;
     while !stop.load(Ordering::Acquire) {
+        // With WirePlumber before 0.5.18 the stream of a closed session may not end, only go silent.
+        if closed() {
+            return Ok(());
+        }
         if on_gpu
             && started.elapsed() > NO_GPU_FRAMES
             && shared.frames.load(Ordering::Relaxed) == frames
@@ -729,6 +733,11 @@ mod tests {
     use super::*;
     use crate::camera::Place;
     use crate::config::{Quality, Region, Resolution};
+
+    /// `take_frames` of a session that the desktop does not close.
+    fn take_frames(pipeline: &gst::Pipeline, handler: &mut Handler, stop: &AtomicBool, on_gpu: bool) -> Result<(), String> {
+        super::take_frames(pipeline, handler, stop, on_gpu, &mut || false)
+    }
 
     #[test]
     fn rows_are_read_where_the_desktop_says_they_are() {
@@ -906,6 +915,25 @@ mod tests {
         let _ = pipeline.set_state(gst::State::Null);
         assert_eq!(shown(), 255);
         assert_eq!(shared.frames.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn a_closed_session_ends_though_its_stream_only_goes_silent() {
+        gst::init().unwrap();
+        let pipeline = gst::parse::launch("appsrc is-live=true ! appsink name=sink").unwrap().downcast::<gst::Pipeline>().unwrap();
+        let mut handler = Handler::new(Arc::new(Shared::new(None)), None, 30, 0);
+        let (start, stop) = (Instant::now(), AtomicBool::new(false));
+        thread::scope(|s| {
+            s.spawn(|| {
+                while !stop.load(Ordering::Acquire) && start.elapsed() < Duration::from_secs(5) {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                stop.store(true, Ordering::Release);
+            });
+            super::take_frames(&pipeline, &mut handler, &stop, false, &mut || start.elapsed() > Duration::from_millis(300)).unwrap();
+            assert!(!stop.swap(true, Ordering::AcqRel), "it went on until it was stopped");
+        });
+        let _ = pipeline.set_state(gst::State::Null);
     }
 
     #[test]
