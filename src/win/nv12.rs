@@ -1,8 +1,8 @@
 //! The canvas converted to NV12 for the encoder by two small shaders when
 //! the output is the canvas's size: luma at full size, then chroma at half size, into the two
-//! planes of the same texture. The video processor did it before, and still does when the picture
-//! is scaled: on an Intel card it took about 50 MB (31 MB to make, 21 MB more at its first frame).
-//! Where a driver has none that works, the canvas is made small first by the preview's shader.
+//! planes of the same texture. The video processor did it before and still scales most pictures:
+//! on an Intel card it took about 50 MB (31 MB to make, 21 MB more at its first frame).
+//! At half size, or without a working processor, the preview's shader makes the canvas small first.
 //! A card that knows no NV12 at all draws the planes into a texture each, for the CPU to read.
 //!
 //! BT.709, limited range, worked out in whole numbers so the graphics card's result can be checked
