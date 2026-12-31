@@ -4388,13 +4388,17 @@ impl DiskMeter {
     }
 }
 
-/// A file or disk size as the system's file manager shows it: 1024-based, with a decimal only
-/// below 10, so a recording of a still screen does not read 0 MB for its first seconds.
+/// How many of one unit make the next, as the system's file manager counts: 1000 in the Finder.
+const SIZE_UNIT: u64 = if cfg!(target_os = "macos") { 1000 } else { 1024 };
+
+/// A file or disk size as the system's file manager shows it, with a decimal only below 10, so a
+/// recording of a still screen does not read 0 MB for its first seconds.
 fn size_text(bytes: u64) -> String {
-    let mb = bytes as f64 / (1u64 << 20) as f64;
-    let gb = mb / 1024.0;
-    if gb >= 1024.0 {
-        format!("{:.1} TB", gb / 1024.0)
+    let unit = SIZE_UNIT as f64;
+    let mb = bytes as f64 / (unit * unit);
+    let gb = mb / unit;
+    if gb >= unit {
+        format!("{:.1} TB", gb / unit)
     } else if gb >= 10.0 {
         format!("{gb:.0} GB")
     } else if gb >= 1.0 {
@@ -8557,15 +8561,19 @@ mod tests {
 
     #[test]
     fn sizes_read_as_the_file_manager_shows_them() {
+        let [mb, gb, tb] = [2, 3, 4].map(|n| SIZE_UNIT.pow(n));
         assert_eq!(size_text(0), "0.0 MB");
-        assert_eq!(size_text(400 << 10), "0.4 MB");
-        assert_eq!(size_text(5_557_452), "5.3 MB");
-        assert_eq!(size_text(300 << 20), "300 MB");
-        assert_eq!(size_text((1 << 30) - (1 << 20)), "1023 MB");
-        assert_eq!(size_text(1 << 30), "1.0 GB");
-        assert_eq!(size_text(1_288_490_189), "1.2 GB");
-        assert_eq!(size_text(85 << 30), "85 GB");
-        assert_eq!(size_text(2 << 40), "2.0 TB");
+        assert_eq!(size_text(mb * 2 / 5), "0.4 MB");
+        assert_eq!(size_text(300 * mb), "300 MB");
+        assert_eq!(size_text(gb - mb), format!("{} MB", SIZE_UNIT - 1));
+        assert_eq!(size_text(gb), "1.0 GB");
+        assert_eq!(size_text(gb * 6 / 5), "1.2 GB");
+        assert_eq!(size_text(85 * gb), "85 GB");
+        assert_eq!(size_text(2 * tb), "2.0 TB");
+        // Explorer counts in 1024s, the Finder in 1000s.
+        let mac = cfg!(target_os = "macos");
+        assert_eq!(size_text(5_557_452), if mac { "5.6 MB" } else { "5.3 MB" });
+        assert_eq!(size_text(113_790_000_000), if mac { "114 GB" } else { "106 GB" });
     }
 
     #[test]
