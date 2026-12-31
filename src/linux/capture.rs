@@ -172,16 +172,11 @@ impl Handler {
         let shared = self.shared.clone();
         let (Some(buffer), Some((_, _, w, h))) = (sample.buffer(), visible(sample)) else { return Ok(()) };
         let size = (w, h);
-        // PipeWire before 1.4 hands on empty buffers, flagged corrupted (GNOME sends them when only
-        // the pointer moved, for one): they hold no picture, and reading one past its end panicked.
-        if buffer.flags().contains(gst::BufferFlags::CORRUPTED) {
+        if !has_picture(sample) {
             return Ok(());
         }
         let on_gpu = gpu::on_gpu(sample);
         let layout = visible_rows(sample);
-        if !on_gpu && layout.is_none() {
-            return Ok(());
-        }
         shared.frames.fetch_add(1, Ordering::Relaxed);
         *shared.last_frame.lock().unwrap() = Some(sample.clone());
         if on_gpu {
@@ -369,6 +364,22 @@ fn rows(buffer: &gst::BufferRef, (width, height): Size) -> Option<(usize, usize)
     let row = width as usize * 4;
     let end = offset.checked_add(stride.checked_mul((height as usize).checked_sub(1)?)?)?.checked_add(row)?;
     (stride >= row && end <= buffer.size()).then_some((offset, stride))
+}
+
+/// Whether there is a picture in `sample`. PipeWire before 1.4 hands on empty buffers, flagged
+/// corrupted (GNOME sends them when only the pointer moved, for one), and reading one past its end
+/// panicked. The flag alone does not say so: xdg-desktop-portal-wlr often sets it on its first
+/// picture, which is whole, and sends no other while the screen is still. So in memory the size
+/// tells; on the GPU nothing does, and what is flagged is not taken.
+fn has_picture(sample: &gst::Sample) -> bool {
+    if gpu::on_gpu(sample) {
+        return !sample.buffer().is_some_and(|b| b.flags().contains(gst::BufferFlags::CORRUPTED));
+    }
+    // One that is still to be converted may not have four bytes a pixel, as `visible_rows` takes it.
+    match sample.caps().map(gst_video::VideoInfo::from_caps) {
+        Some(Ok(info)) if info.comp_pstride(0) != 4 => sample.buffer().is_some_and(|b| b.size() >= info.size()),
+        _ => visible_rows(sample).is_some(),
+    }
 }
 
 pub struct Session {
@@ -644,6 +655,10 @@ fn stream_as(cast: &mut portal::Cast, handler: &mut Handler, stop: &AtomicBool, 
     .map_err(|e| e.to_string())?
     .downcast::<gst::Pipeline>()
     .map_err(|_| "not a pipeline".to_owned())?;
+    // pipewiresrc holds each picture until its time on the pipeline's clock, counted from the first.
+    // A first one of xdg-desktop-portal-wlr that is flagged (see `has_picture`) has the time 0, and
+    // the next, days later by that count, never came. Nothing here goes by those times.
+    pipeline.use_clock(None::<&gst::Clock>);
     handler.scaler = None;
     if on_gpu && handler.preview_interval.is_some() {
         let shared = handler.shared.clone();
@@ -661,12 +676,22 @@ fn stream_as(cast: &mut portal::Cast, handler: &mut Handler, stop: &AtomicBool, 
 /// GPU (`on_gpu`) ends if none comes in its first seconds, before recording.
 fn take_frames(pipeline: &gst::Pipeline, handler: &mut Handler, stop: &AtomicBool, on_gpu: bool, closed: &mut dyn FnMut() -> bool) -> Result<(), String> {
     let sink = pipeline.by_name("sink").and_then(|e| e.downcast::<gst_app::AppSink>().ok()).ok_or("no sink")?;
-    // An empty one (see `on_frame`) would take the place of the picture waiting in the sink, maybe
-    // the last before the screen goes still.
-    if let Some(pad) = sink.static_pad("sink") {
-        pad.add_probe(gst::PadProbeType::BUFFER, |_, info| match &info.data {
-            Some(gst::PadProbeData::Buffer(b)) if b.flags().contains(gst::BufferFlags::CORRUPTED) => gst::PadProbeReturn::Drop,
-            _ => gst::PadProbeReturn::Ok,
+    // One without a picture would take the place of the picture waiting in the sink, maybe the last
+    // before the screen goes still. Left out where the desktop's buffers come in: `UPRIGHT` makes
+    // one that is whole of it, with anything in it.
+    if let Ok(Some(source)) = pipeline.iterate_sources().next()
+        && let Some(pad) = source.static_pad("src")
+    {
+        let unflagged = AtomicBool::new(false);
+        pad.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
+            let Some(gst::PadProbeData::Buffer(buffer)) = &info.data else { return gst::PadProbeReturn::Ok };
+            if !buffer.flags().contains(gst::BufferFlags::CORRUPTED) {
+                unflagged.store(true, Ordering::Relaxed);
+                return gst::PadProbeReturn::Ok;
+            }
+            // After one without the flag, xdg-desktop-portal-wlr sets it on a copy that failed.
+            let sample = gst::Sample::builder().buffer(buffer).caps_if_some(pad.current_caps().as_ref()).build();
+            if !unflagged.load(Ordering::Relaxed) && has_picture(&sample) { gst::PadProbeReturn::Ok } else { gst::PadProbeReturn::Drop }
         });
     }
     // By itself `UPRIGHT` copies every picture until a tag comes, and the copy is without the crop of
@@ -1001,6 +1026,54 @@ mod tests {
         assert_eq!(next_frame_due(at(0), at(3), interval), at(20));
         // After a still picture, 20 ms after it.
         assert_eq!(next_frame_due(at(0), at(500), interval), at(520));
+    }
+
+    #[test]
+    fn a_picture_flagged_corrupted_is_taken_if_it_is_whole() {
+        gst::init().unwrap();
+        let pipeline = gst::parse::launch(&format!("appsrc name=src is-live=true format=time {UPRIGHT} ! appsink name=sink max-buffers=1 drop=true sync=false"));
+        let pipeline = pipeline.unwrap().downcast::<gst::Pipeline>().unwrap();
+        let src = pipeline.by_name("src").unwrap().downcast::<gst_app::AppSrc>().unwrap();
+        let caps = |feature: &str, format: &str| gst::Caps::builder("video/x-raw").features([feature]).field("format", format).field("width", 4i32).field("height", 2i32).field("framerate", gst::Fraction::new(0, 1)).build();
+        src.set_caps(Some(&caps("memory:SystemMemory", "BGRx")));
+        let picture = |byte: u8, size: usize, flagged: bool| {
+            let mut buffer = gst::Buffer::from_mut_slice(vec![byte; size]);
+            if flagged {
+                buffer.get_mut().unwrap().set_flags(gst::BufferFlags::CORRUPTED);
+            }
+            buffer
+        };
+        let mut handler = Handler::new(Arc::new(Shared::new(None)), None, 60, 0);
+        // On the GPU nothing says whether there is a picture in it.
+        let on_gpu = gst::Sample::builder().buffer(&picture(1, 32, true)).caps(&caps("memory:DMABuf", "BGRx")).build();
+        handler.on_frame(&on_gpu).unwrap();
+        // One of three bytes a pixel, which is still to be converted.
+        let bgr = |size| gst::Sample::builder().buffer(&picture(1, size, true)).caps(&caps("memory:SystemMemory", "BGR")).build();
+        assert!(has_picture(&bgr(24)) && !has_picture(&bgr(23)));
+        let (shared, stop) = (handler.shared.clone(), AtomicBool::new(false));
+        let mut taken = Vec::new();
+        thread::scope(|s| {
+            s.spawn(|| take_frames(&pipeline, &mut handler, &stop, false).unwrap());
+            // Empty and short ones hold none; the first whole one may be the only one of a still
+            // screen; once one came without the flag, one with it is a copy that failed.
+            for (byte, size, flagged) in [(1, 0, true), (2, 31, true), (3, 32, true), (4, 0, true), (5, 32, false), (6, 32, true)] {
+                let _ = src.push_buffer(picture(byte, size, flagged));
+                let start = Instant::now();
+                // Each that is to be taken before the next can take its place.
+                while [3, 5].contains(&byte) && start.elapsed() < Duration::from_secs(5) {
+                    let last = shared.last_frame.lock().unwrap().take();
+                    if let Some(last) = last {
+                        taken.push(last.buffer().unwrap().map_readable().unwrap()[0]);
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+            let _ = src.end_of_stream();
+        });
+        let _ = pipeline.set_state(gst::State::Null);
+        assert_eq!(taken, [3, 5]);
+        assert_eq!(shared.frames.load(Ordering::Relaxed), 2);
     }
 
     #[test]
