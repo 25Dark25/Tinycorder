@@ -3459,7 +3459,7 @@ impl App {
 
     /// Whether the status bar says that the window is minimized. Not over an error, nor over a file
     /// saved from this session: Alt+Tab minimizes many full-screen games, just to save a replay.
-    #[cfg(windows)]
+    #[cfg(not(target_os = "linux"))]
     fn waits_for_window(&self) -> bool {
         self.active_session().is_some_and(|session| {
             let captured = session.shared.frames.load(Ordering::Relaxed) > 0;
@@ -3486,7 +3486,7 @@ impl App {
                 // new one each time that changes.
                 let place = egui::UiBuilder::new().scope_id(egui::Id::unique("status")).layout(Layout::left_to_right(Align::Center));
                 ui.scope_builder(place, |ui| {
-                    #[cfg(windows)]
+                    #[cfg(not(target_os = "linux"))]
                     if self.waits_for_window() {
                         let text = tr!("La ventana está minimizada u oculta: muéstrala para grabarla", "The window is minimized or hidden: show it to record it");
                         announced(&ui.add(egui::Label::new(RichText::new(text).small().color(TEXT_MUTED)).truncate()));
