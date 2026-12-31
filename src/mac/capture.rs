@@ -626,6 +626,14 @@ impl Drop for Session {
     }
 }
 
+/// Whether captures of a display leave Tinycorder's windows out.
+static HIDE_TINYCORDER: AtomicBool = AtomicBool::new(false);
+
+/// Keeps Tinycorder's windows out of its captures of a display, or not, from the next one on.
+pub fn hide_tinycorder(hide: bool) {
+    HIDE_TINYCORDER.store(hide, Ordering::Relaxed);
+}
+
 /// What a source is captured as: its filter and its size in pixels.
 fn filter_for(source: SourceId, stop: &AtomicBool) -> Result<(Objc<SCContentFilter>, Size), String> {
     // Also windows on another Space, as a full-screen one is when Tinycorder is looked at.
@@ -634,8 +642,12 @@ fn filter_for(source: SourceId, stop: &AtomicBool) -> Result<(Objc<SCContentFilt
     let filter = match source {
         SourceId::Monitor(id) => {
             let display = unsafe { content.0.displays() }.iter().find(|d| unsafe { d.displayID() } as isize == id).ok_or_else(gone)?;
-            // Tinycorder's own windows are left in: they are what the user sees on that screen.
-            unsafe { SCContentFilter::initWithDisplay_excludingWindows(SCContentFilter::alloc(), &display, &NSArray::new()) }
+            let mut left_out = unsafe { content.0.applications() }.to_vec();
+            left_out.retain(|app| HIDE_TINYCORDER.load(Ordering::Relaxed) && unsafe { app.processID() } as u32 == std::process::id());
+            let left_out = NSArray::from_retained_slice(&left_out);
+            unsafe {
+                SCContentFilter::initWithDisplay_excludingApplications_exceptingWindows(SCContentFilter::alloc(), &display, &left_out, &NSArray::new())
+            }
         }
         SourceId::Window(id) => {
             let window = unsafe { content.0.windows() }.iter().find(|w| unsafe { w.windowID() } as isize == id).ok_or_else(gone)?;
