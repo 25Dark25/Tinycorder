@@ -248,16 +248,18 @@ fn without_a_key<'a>(proposed: &[&'a str], answer: &[(&str, &str)]) -> Vec<&'a s
 /// when it came.
 type LastEvent = (Duration, bool, Instant);
 
-/// Whether an event of shortcut `id` at `time`, which comes `now`, is newer than the last one
-/// passed on for it, and so is passed on. Presses and releases come in two streams, and a quick
-/// tap can have both waiting at once, in either order: a release overtaken by its press would keep
-/// the microphone on. So for push-to-talk a release wins a tie, but only with a press that comes
-/// right after it: KDE Plasma gives every event the time 0, and Hyprland whole seconds.
+/// Whether an event of shortcut `id` at `time`, which comes `now`, is passed on. Presses and
+/// releases come in two streams, and a quick tap can have both waiting at once, in either order.
+/// The other shortcuts act on the press alone, so each one counts: a recording went on when the
+/// press that was to stop it came after its own release. For push-to-talk, a release overtaken by
+/// its press would keep the microphone on, so only what is newer than the last one is passed on.
+/// There a release wins a tie, but only with a press that comes right after it: KDE Plasma gives
+/// every event the time 0, and Hyprland whole seconds.
 fn in_order(last: &mut HashMap<String, LastEvent>, id: &str, time: Duration, down: bool, now: Instant) -> bool {
     const TOGETHER: Duration = Duration::from_millis(30);
     let talk = matches!(id, crate::hotkeys::PUSH_TO_TALK | crate::hotkeys::PUSH_TO_TALK_2);
-    if last.get(id).is_some_and(|&(newest, was_down, came)| {
-        time < newest || (time == newest && !was_down && down && talk && now.saturating_duration_since(came) < TOGETHER)
+    if talk && last.get(id).is_some_and(|&(newest, was_down, came)| {
+        time < newest || (time == newest && !was_down && down && now.saturating_duration_since(came) < TOGETHER)
     }) {
         return false;
     }
@@ -436,6 +438,16 @@ mod tests {
         // The next press is newer; another shortcut keeps its own order.
         assert!(in_order(&mut last, "push-to-talk", Duration::from_millis(300), true, now));
         assert!(in_order(&mut last, "record", Duration::from_millis(50), true, now));
+    }
+
+    #[test]
+    fn a_press_overtaken_by_its_release_still_counts() {
+        let now = Instant::now();
+        for id in ["record", "pause", "save-replay", "mute-mic"] {
+            let mut last = HashMap::new();
+            assert!(in_order(&mut last, id, Duration::from_millis(130), false, now));
+            assert!(in_order(&mut last, id, Duration::from_millis(100), true, now), "{id}: the press was dropped");
+        }
     }
 
     #[test]
