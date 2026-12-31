@@ -5,7 +5,7 @@ use std::error::Error;
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant};
 
 use objc2::AllocAnyThread;
@@ -14,10 +14,10 @@ use objc2_audio_toolbox::{
     AudioQueueSetProperty, AudioQueueStart, AudioQueueStop, kAudioQueueProperty_CurrentDevice,
 };
 use objc2_core_audio::{
-    AudioObjectGetPropertyData, AudioObjectGetPropertyDataSize, AudioObjectID, AudioObjectPropertyAddress, kAudioDevicePropertyDeviceUID,
-    kAudioDevicePropertyScopeInput, kAudioDevicePropertyStreamConfiguration, kAudioHardwarePropertyDefaultInputDevice,
-    kAudioHardwarePropertyDevices, kAudioObjectPropertyElementMain, kAudioObjectPropertyName, kAudioObjectPropertyScopeGlobal,
-    kAudioObjectSystemObject,
+    AudioObjectAddPropertyListener, AudioObjectGetPropertyData, AudioObjectGetPropertyDataSize, AudioObjectID, AudioObjectPropertyAddress,
+    kAudioDevicePropertyDeviceUID, kAudioDevicePropertyScopeInput, kAudioDevicePropertyStreamConfiguration, kAudioHardwarePropertyDefaultInputDevice,
+    kAudioHardwarePropertyDevices, kAudioHardwarePropertyServiceRestarted, kAudioObjectPropertyElementMain, kAudioObjectPropertyName,
+    kAudioObjectPropertyScopeGlobal, kAudioObjectSystemObject,
 };
 use objc2_core_audio_types::{
     AudioBuffer, AudioBufferList, AudioStreamBasicDescription, AudioStreamPacketDescription, AudioTimeStamp, kAudioFormatFlagIsFloat,
@@ -59,7 +59,11 @@ pub fn list_devices(kind: InputKind) -> Vec<Device> {
 pub fn capture(kind: InputKind, device_id: Option<&str>, shared: &InputShared) -> Result<(), Box<dyn Error>> {
     match kind {
         InputKind::Microphone => microphone(device_id, shared),
-        _ => desktop(kind, shared),
+        _ => {
+            // Opened again when the system's sound service has started again.
+            while desktop(kind, shared)? {}
+            Ok(())
+        }
     }
 }
 
@@ -297,9 +301,29 @@ fn stereo_samples(sample: &CMSampleBuffer) -> Option<Vec<f32>> {
     })
 }
 
+static SERVICE_RESTARTS: AtomicU64 = AtomicU64::new(0);
+
+unsafe extern "C-unwind" fn service_restarted(_: AudioObjectID, _: u32, _: NonNull<AudioObjectPropertyAddress>, _: *mut c_void) -> i32 {
+    SERVICE_RESTARTS.fetch_add(1, Ordering::Release);
+    0
+}
+
+/// How many times the system's sound service (`coreaudiod`) has started again since this was first
+/// asked: after a crash, or when the user restarts it because there is no sound.
+fn service_restarts() -> u64 {
+    static LISTEN: Once = Once::new();
+    LISTEN.call_once(|| {
+        let mut address = address(kAudioHardwarePropertyServiceRestarted, kAudioObjectPropertyScopeGlobal);
+        unsafe { AudioObjectAddPropertyListener(kAudioObjectSystemObject as u32, NonNull::from(&mut address), Some(service_restarted), std::ptr::null_mut()) };
+    });
+    SERVICE_RESTARTS.load(Ordering::Acquire)
+}
+
 /// Desktop audio through ScreenCaptureKit, which captures it by display: the main display's,
-/// as a picture too small to cost anything.
-fn desktop(kind: InputKind, shared: &InputShared) -> Result<(), Box<dyn Error>> {
+/// as a picture too small to cost anything. Returns whether to open it again: once the system's
+/// sound service has started again, a stream from before sends silence and no error.
+fn desktop(kind: InputKind, shared: &InputShared) -> Result<bool, Box<dyn Error>> {
+    let restarts = service_restarts();
     // An application without a window on screen plays on.
     let content = sck::content(false, || shared.stopped())?;
     let display = unsafe { content.0.displays() }.firstObject().ok_or_else(|| tr!("no hay ninguna pantalla", "there is no display").to_owned())?;
@@ -359,7 +383,10 @@ fn desktop(kind: InputKind, shared: &InputShared) -> Result<(), Box<dyn Error>> 
     while !shared.stopped() {
         if let Some((why, by_user)) = stopped.lock().unwrap().take() {
             // Not an error when the user stopped it: it must not be started again.
-            return if by_user { Ok(()) } else { Err(why.into()) };
+            return if by_user { Ok(false) } else { Err(why.into()) };
+        }
+        if service_restarts() != restarts {
+            return Ok(true);
         }
         match rx.recv_timeout(Duration::from_millis(50)) {
             Ok(samples) => shared.deliver(samples),
@@ -368,7 +395,7 @@ fn desktop(kind: InputKind, shared: &InputShared) -> Result<(), Box<dyn Error>> 
         }
     }
     drop(stream);
-    Ok(())
+    Ok(false)
 }
 
 #[cfg(test)]
@@ -382,6 +409,14 @@ mod tests {
             assert!(!device.id.is_empty() && !device.name.is_empty(), "{device:?}");
         }
         assert!(list_devices(InputKind::System).is_empty());
+    }
+
+    #[test]
+    fn desktop_audio_is_told_that_the_sound_service_started_again() {
+        let before = service_restarts();
+        let mut address = address(kAudioHardwarePropertyServiceRestarted, kAudioObjectPropertyScopeGlobal);
+        unsafe { service_restarted(kAudioObjectSystemObject as u32, 1, NonNull::from(&mut address), std::ptr::null_mut()) };
+        assert!(service_restarts() > before);
     }
 
     #[test]
