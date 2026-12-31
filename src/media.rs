@@ -12,6 +12,9 @@ use crate::i18n::tr;
 /// Packet times are in 100 ns units, like Media Foundation's.
 pub const TICKS_PER_SECOND: i64 = 10_000_000;
 
+/// How long an AAC packet lasts, 1024 samples.
+const AAC_PACKET: i64 = 1024 * TICKS_PER_SECOND / crate::audio::SAMPLE_RATE as i64;
+
 /// One encoded video frame or block of audio.
 #[derive(Clone, Debug)]
 pub struct Packet {
@@ -150,6 +153,8 @@ pub struct Outputs<M: Muxer> {
     /// went on: a pause can fall when one track has more written than the others.
     audio_end: Vec<i64>,
     audio_from: Vec<i64>,
+    /// How far the times of each track are ahead of its packets played back to back.
+    audio_drift: Vec<i64>,
     /// What has been written to the file so far: the encoded data, without the MP4 boxes.
     file_bytes: u64,
 }
@@ -176,6 +181,7 @@ impl<M: Muxer> Default for Outputs<M> {
             file_end: 0,
             audio_end: Vec::new(),
             audio_from: Vec::new(),
+            audio_drift: Vec::new(),
             file_bytes: 0,
         }
     }
@@ -190,6 +196,7 @@ impl<M: Muxer> Outputs<M> {
         (self.paused, self.resuming, self.skipped, self.paused_from, self.resumed_at) = (false, false, 0, 0, 0);
         self.audio_end.clear();
         self.audio_from.clear();
+        self.audio_drift.clear();
         self.file_bytes = 0;
     }
 
@@ -365,20 +372,31 @@ impl<M: Muxer> Outputs<M> {
     /// Writes `packet` to the file, if there is one, with the time pauses took out removed.
     /// Audio from the last pause (coming late) is dropped: it would overlap what came after it. So
     /// is audio after the pause that its track already has sound for: the muxer would place it, and
-    /// every later one, after that sound, late for the video.
+    /// every later one, after that sound, late for the video. The packet playing where the file goes
+    /// on may be kept: some players (Edge) play the packets back to back whatever their times say, so
+    /// each track goes on with the packet that keeps the two within half a packet of each other.
     fn write_file(&mut self, video: bool, packet: &Packet) {
         let Some(file) = &self.file else { return };
-        if !video && (self.paused_from..self.resumed_at).contains(&packet.time) {
+        if !video && (self.paused_from..=self.resumed_at - AAC_PACKET).contains(&packet.time) {
             return;
         }
         let time = packet.time - self.skipped;
         if !video {
             let track = usize::from(packet.track);
-            if self.audio_from.get(track).is_some_and(|&from| time <= from) {
-                return;
-            }
             if track >= self.audio_end.len() {
                 self.audio_end.resize(track + 1, i64::MIN);
+                self.audio_drift.resize(track + 1, 0);
+            }
+            // The first since the pause, on a track that had sound before it.
+            if let Some(&from) = self.audio_from.get(track)
+                && from == self.audio_end[track]
+                && from != i64::MIN
+            {
+                let drift = self.audio_drift[track] + time - from - AAC_PACKET;
+                if time <= from || drift < -AAC_PACKET / 2 {
+                    return;
+                }
+                self.audio_drift[track] = drift;
             }
             self.audio_end[track] = self.audio_end[track].max(time);
         }
@@ -1022,6 +1040,36 @@ mod tests {
         let times: Vec<i64> = written.lock().unwrap().iter().filter(|(v, _)| !*v).map(|(_, t)| *t / step).collect();
         // Each once and in order, as above.
         assert_eq!(times, (0..31).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn pauses_do_not_move_sound_played_back_to_back() {
+        // At 60 fps, 16 frames last 12 and a half AAC packets: some players (Edge) ignore the odd
+        // step each pause leaves in the times, so the number of packets has to keep up.
+        let ticks = |samples: i64| samples * TICKS_PER_SECOND / 48_000;
+        for first in [0, 12_800] {
+            let written = Arc::new(Mutex::new(Vec::new()));
+            let mut outputs = Outputs::<FakeMuxer>::default();
+            outputs.start_file(PathBuf::from("rec.mp4"));
+            for n in 0..40 {
+                let start = first + n * 25_600;
+                outputs.set_file_paused(false, Duration::ZERO);
+                outputs.video(Packet { duration: ticks(12_800), ..packet(ticks(start), true) }, || Ok(written.clone()));
+                // With the packet playing at the resume, as the mixer never stops.
+                let sound = start / 1024 * 1024;
+                for sample in (sound..start + 12_800).step_by(1024) {
+                    outputs.audio(vec![Packet { duration: ticks(1024), ..packet(ticks(sample), true) }]);
+                }
+                outputs.set_file_paused(true, Duration::ZERO);
+            }
+            let written = written.lock().unwrap();
+            let times: Vec<_> = written.iter().filter(|(v, _)| !*v).map(|(_, t)| *t).collect();
+            assert!(times.len().abs_diff(500) <= 1);
+            for (n, time) in (0..).zip(&times) {
+                let drift = times[0] + ticks(n * 1024) - time;
+                assert!(drift.abs() <= ticks(512) + 100, "packet {n} is off by {drift} ticks");
+            }
+        }
     }
 
     #[test]
