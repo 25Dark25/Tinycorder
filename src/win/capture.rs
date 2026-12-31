@@ -493,7 +493,14 @@ fn capture_window(window: HWND, options: &WindowOptions, sink: Sink, stop: &Atom
         let fills = pump(again, || lost().is_some());
         // Set when Windows stopped the capture (the window closed) or a picture could not be used.
         let ended = capture.halt_handle().load(Ordering::Relaxed);
-        capture.stop_capture();
+        // Stopped by Windows while the window is still open and fills its screen: duplicated.
+        let over = ended && !fills && fills_screen(window).is_none_or(|m| !may_duplicate(no_duplication, m));
+        if over || stop.load(Ordering::Acquire) {
+            close_later(capture);
+        } else {
+            // Another capture follows, which this one would disturb.
+            capture.stop_capture();
+        }
         if let Some(e) = failed.lock().take() {
             break Err(e.to_string());
         }
@@ -501,8 +508,7 @@ fn capture_window(window: HWND, options: &WindowOptions, sink: Sink, stop: &Atom
             handler.lock().sink.ended();
             break Err(e.to_string());
         }
-        // Stopped by Windows while the window is still open and fills its screen: duplicated.
-        if ended && !fills && fills_screen(window).is_none_or(|m| !may_duplicate(no_duplication, m)) {
+        if over {
             break Ok(());
         }
     };
@@ -511,6 +517,22 @@ fn capture_window(window: HWND, options: &WindowOptions, sink: Sink, stop: &Atom
     }
     shut_down(&controller);
     result
+}
+
+/// Closes a capture that has ended a moment later, on a thread nobody waits for. Asked just after the
+/// window closed, Windows' capture service may never answer, mostly on a busy PC: the recording went
+/// on without its window, and stopping it froze Tinycorder. With 20 ms it still happened, not with 100.
+fn close_later(capture: GraphicsCaptureApi) {
+    // Its pictures are no longer used.
+    capture.halt_handle().store(true, Ordering::Relaxed);
+    let capture = Com(capture);
+    // Without a thread it is closed here, as it is dropped.
+    let _ = thread::Builder::new().name("capture-close".into()).spawn(move || {
+        let Com(capture) = { capture };
+        super::sys::init_com();
+        thread::sleep(Duration::from_millis(500));
+        capture.stop_capture();
+    });
 }
 
 /// The monitor a window is on, or the nearest.
@@ -1441,6 +1463,44 @@ mod tests {
             };
             assert_eq!(session._awake.is_some(), records);
         }
+    }
+
+    /// Keeps the PC busy for half a minute: `cargo test each_window_closed -- --ignored`.
+    #[test]
+    #[ignore = "opens windows and keeps the PC busy; without the fix it fails only now and then"]
+    fn the_capture_ends_with_each_window_closed() {
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, SW_SHOWNOACTIVATE, ShowWindow, WS_EX_NOACTIVATE, WS_POPUP};
+        let until = Instant::now() + Duration::from_secs(30);
+        let busy: Vec<_> = (0..thread::available_parallelism().map_or(4, |n| n.get() * 3 / 4))
+            .map(|_| thread::spawn(move || while Instant::now() < until { std::hint::spin_loop() }))
+            .collect();
+        let mut closed = 0;
+        while Instant::now() < until {
+            let window = unsafe {
+                let window = CreateWindowExW(WS_EX_NOACTIVATE, windows::core::w!("STATIC"), None, WS_POPUP, 0, 0, 200, 100, None, None, None, None).unwrap();
+                let _ = ShowWindow(window, SW_SHOWNOACTIVATE);
+                window
+            };
+            let options = SessionOptions { source: SourceId::Window(window.0 as isize), fps: 30, cursor: false, preview_fps: 5, record: None };
+            let session = Session::start(options, None).unwrap();
+            let started = Instant::now();
+            while session.shared.frames.load(Ordering::Relaxed) == 0 && started.elapsed() < Duration::from_secs(5) {
+                thread::sleep(Duration::from_millis(5));
+            }
+            unsafe { DestroyWindow(window) }.unwrap();
+            let asked = Instant::now();
+            while !session.is_finished() {
+                if asked.elapsed() > Duration::from_secs(5) {
+                    // Dropped, it would wait for ever.
+                    std::mem::forget(session);
+                    panic!("still capturing after its window closed; the {closed} before it ended");
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            closed += 1;
+        }
+        busy.into_iter().for_each(|thread| thread.join().unwrap());
+        assert!(closed > 0);
     }
 
     #[test]
