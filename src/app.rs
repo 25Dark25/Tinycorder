@@ -510,6 +510,8 @@ impl App {
         // In the background: otherwise the first recording would start more than a second late.
         #[cfg(windows)]
         crate::platform::encoder::list_hardware_encoders_early();
+        #[cfg(target_os = "macos")]
+        crate::platform::sys::ask_before_quitting(&cc.egui_ctx);
         apply_theme(&cc.egui_ctx);
         let font_warning = apply_language(&cc.egui_ctx, config.language, crate::platform::sys::ui_fonts(), crate::platform::sys::cjk_font);
         let actions = Arc::new(Mutex::new(Vec::new()));
@@ -3700,6 +3702,8 @@ impl App {
     /// tray). With Close to the system tray on, its close button only hides it there. Signing out
     /// or shutting down does not come through here.
     fn ask_before_exit(&mut self, ctx: &egui::Context) {
+        #[cfg(target_os = "macos")]
+        crate::platform::sys::set_recording(self.is_recording());
         // It may have stopped while the dialog was open: there is nothing left to ask.
         if self.exit_dialog && !self.is_recording() {
             self.exit_dialog = false;
@@ -4292,6 +4296,9 @@ impl eframe::App for App {
         self.diagnostics_dialog(&ctx);
         self.update_dialog(&ctx);
         self.exit_dialog(&ctx);
+        // Start or Stop may just have been clicked, and quitting asked for before the next frame.
+        #[cfg(target_os = "macos")]
+        crate::platform::sys::set_recording(self.is_recording());
         // The meters were just updated: a sound that woke the window keeps it drawing.
         ctx.request_repaint_after(repaint_interval(self.timer(), &self.meters));
     }

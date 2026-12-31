@@ -137,7 +137,10 @@ install_app() {
     fi
     if running; then
         say "Closing Tinycorder..."
-        osascript -e 'tell application "Tinycorder" to quit' >/dev/null 2>&1 || true
+        # -128: it called quitting off, to ask first.
+        case $(osascript -e 'tell application "Tinycorder" to quit' 2>&1 || true) in *-128*)
+            say "Tinycorder is recording: answer the question in its window."
+        esac
         tries=0
         while running; do
             tries=$((tries + 1))

@@ -2,6 +2,15 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use eframe::egui;
+use objc2::rc::Retained;
+use objc2::runtime::{AnyClass, AnyObject, Imp, Sel};
+use objc2::{MainThreadMarker, msg_send, sel};
+use objc2_app_kit::{NSApplication, NSApplicationTerminateReply};
+use objc2_foundation::{NSAppleEventDescriptor, NSAppleEventManager};
 
 use crate::i18n::Language;
 
@@ -13,6 +22,74 @@ pub fn window_handle(_cc: &eframe::CreationContext<'_>) -> Option<isize> {
 pub fn set_taskbar_button(_window: isize, _visible: bool) {}
 
 pub fn exclude_from_capture(_window: isize, _exclude: bool) {}
+
+/// Whether a recording is in progress: quitting then asks first.
+static RECORDING: AtomicBool = AtomicBool::new(false);
+/// The window that asks.
+static WINDOW: OnceLock<egui::Context> = OnceLock::new();
+
+pub fn set_recording(recording: bool) {
+    RECORDING.store(recording, Ordering::Relaxed);
+}
+
+/// While recording, makes Cmd+Q, Quit in the Dock and another program's request to quit do what
+/// the window's close button does: macOS ends the program without closing the window, so nothing
+/// was asked.
+pub fn ask_before_quitting(ctx: &egui::Context) {
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    let Some(delegate) = NSApplication::sharedApplication(mtm).delegate() else { return };
+    let _ = WINDOW.set(ctx.clone());
+    let delegate: &AnyObject = (*delegate).as_ref();
+    answer_quit(delegate.class());
+}
+
+type ShouldQuit = extern "C-unwind" fn(&AnyObject, Sel, &AnyObject) -> NSApplicationTerminateReply;
+
+/// macOS asks the application's delegate whether to quit. It is winit's, which has to stay and
+/// does not answer that: its class gets the method. If it answers, itself or through the class it
+/// is made from, as in a later winit perhaps, it is left as it is.
+fn answer_quit(class: &AnyClass) {
+    let quits = sel!(applicationShouldTerminate:);
+    if class.responds_to(quits) {
+        return;
+    }
+    // It returns an NSUInteger ("Q"), and takes the object, the selector and the application.
+    unsafe {
+        let method = std::mem::transmute::<ShouldQuit, Imp>(should_quit);
+        objc2::ffi::class_addMethod(std::ptr::from_ref(class).cast_mut(), quits, method, c"Q@:@".as_ptr());
+    }
+}
+
+/// Calls quitting off rather than putting it off (NSTerminateLater), during which macOS runs the
+/// program as under a dialog of its own: the question is in the window, and Exit there quits.
+extern "C-unwind" fn should_quit(_delegate: &AnyObject, _: Sel, app: &AnyObject) -> NSApplicationTerminateReply {
+    let request = NSAppleEventManager::sharedAppleEventManager().currentAppleEvent();
+    match WINDOW.get() {
+        Some(ctx) if asks_before(RECORDING.load(Ordering::Relaxed), request.as_deref()) => {
+            // Hidden (Cmd+H), the window would not show the question.
+            let _: () = unsafe { msg_send![app, unhide: None::<&AnyObject>] };
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            NSApplicationTerminateReply::TerminateCancel
+        }
+        _ => NSApplicationTerminateReply::TerminateNow,
+    }
+}
+
+/// Whether to ask before quitting. `request`: the Apple event that wants it, none for Cmd+Q and the
+/// menu. Logging out, restarting and shutting down say so in theirs, and are not held up, as on
+/// Windows: the user was asked by macOS already, and with nobody there to answer, a question would
+/// call them off. macOS waits until the recording is saved.
+fn asks_before(recording: bool, request: Option<&NSAppleEventDescriptor>) -> bool {
+    // kAEReallyLogOut, kAERestart and kAEShutDown.
+    let session_ends = |reason| [*b"rlgo", *b"rest", *b"shut"].map(u32::from_be_bytes).contains(&reason);
+    recording && !request.and_then(quit_reason).is_some_and(session_ends)
+}
+
+/// The reason a request to quit gives, if any (kAEQuitReason).
+fn quit_reason(request: &NSAppleEventDescriptor) -> Option<u32> {
+    let reason: Option<Retained<NSAppleEventDescriptor>> = unsafe { msg_send![request, attributeDescriptorForKeyword: u32::from_be_bytes(*b"why?")] };
+    reason.map(|reason| reason.typeCodeValue())
+}
 
 /// CPU time used by this process so far, in 100 ns units.
 pub fn process_cpu_time() -> Option<u64> {
@@ -172,6 +249,51 @@ mod tests {
         assert_eq!(list(&["pt-BR"]), Language::PortugueseBrazil);
         assert_eq!(list(&["ko-KR"]), Language::English);
         assert_eq!(list(&[]), Language::English);
+    }
+
+    #[test]
+    fn quitting_asks_while_recording_unless_the_session_ends() {
+        let code = |code: &[u8; 4]| u32::from_be_bytes(*code);
+        let quit = |reason: Option<&[u8; 4]>| {
+            let class = objc2::class!(NSAppleEventDescriptor);
+            let nobody = None::<&NSAppleEventDescriptor>;
+            let event: Retained<NSAppleEventDescriptor> =
+                unsafe { msg_send![class, appleEventWithEventClass: code(b"aevt"), eventID: code(b"quit"), targetDescriptor: nobody, returnID: -1_i16, transactionID: 0_i32] };
+            if let Some(reason) = reason {
+                let reason = NSAppleEventDescriptor::descriptorWithTypeCode(code(reason));
+                let _: () = unsafe { msg_send![&event, setAttributeDescriptor: &*reason, forKeyword: code(b"why?")] };
+            }
+            event
+        };
+        assert!(asks_before(true, None), "Cmd+Q");
+        assert!(asks_before(true, Some(&quit(None))), "the Dock or another program");
+        assert!(asks_before(true, Some(&quit(Some(b"quia")))), "a reason that is not the session's end");
+        for reason in [b"rlgo", b"rest", b"shut"] {
+            assert!(!asks_before(true, Some(&quit(Some(reason)))), "logging out, restarting or shutting down");
+        }
+        assert!(!asks_before(false, None) && !asks_before(false, Some(&quit(None))), "nothing is recorded");
+    }
+
+    #[test]
+    fn only_a_delegate_that_does_not_answer_quitting_gets_an_answer() {
+        extern "C-unwind" fn own(_: &AnyObject, _: Sel, _: &AnyObject) -> NSApplicationTerminateReply {
+            NSApplicationTerminateReply::TerminateLater
+        }
+        let quits = sel!(applicationShouldTerminate:);
+        let class = |name| objc2::runtime::ClassBuilder::new(name, objc2::class!(NSObject)).unwrap();
+        let silent = class(c"TinycorderSilentDelegate").register();
+        assert!(!silent.responds_to(quits));
+        answer_quit(silent);
+        assert!(silent.responds_to(quits));
+        let mut answering = class(c"TinycorderAnsweringDelegate");
+        unsafe { answering.add_method(quits, own as extern "C-unwind" fn(_, _, _) -> _) };
+        let answering = answering.register();
+        let heir = objc2::runtime::ClassBuilder::new(c"TinycorderHeirDelegate", answering).unwrap().register();
+        let before = answering.instance_method(quits).unwrap().implementation();
+        for class in [answering, heir] {
+            answer_quit(class);
+            assert!(std::ptr::fn_addr_eq(class.instance_method(quits).unwrap().implementation(), before), "{class}");
+        }
     }
 
     #[test]
