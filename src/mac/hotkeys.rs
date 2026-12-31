@@ -52,6 +52,12 @@ fn parse(text: &str, key_typing: impl Fn(char, bool) -> Option<Code>) -> Option<
     Some(HotKey::new((!mods.is_empty()).then_some(mods), typed.unwrap_or(at_us_place)))
 }
 
+/// The key to store a combination pressed by, as `parse` reads it: with neither Ctrl nor Command, the
+/// one at its place. Option types signs of its own: on a German keyboard, Option+5 is [.
+pub fn stored_by(modifiers: Modifiers, key: Key, physical_key: Option<Key>) -> Key {
+    if modifiers.ctrl || modifiers.mac_cmd { key } else { physical_key.unwrap_or(key) }
+}
+
 /// The key that types what `key` is named after.
 fn key_of(key: Key, shift: bool, key_typing: impl Fn(char, bool) -> Option<Code>) -> Option<Code> {
     let c = character(key)?;
