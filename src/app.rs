@@ -824,21 +824,11 @@ impl App {
             self.pick_pending = true;
             return;
         }
-        let saved = self.config.source_label.as_deref().and_then(|label| saved_source(&self.sources, label));
-        match saved.map(|s| (s.id, s.label.clone())) {
-            Some((id, label)) => {
-                self.selected = Some(id);
-                // A window found by its application has another title now: follow_window looks
-                // for that one if the window closes and opens again.
-                self.config.source_label = Some(label);
-                self.config.region = self.config.region.or(self.config.absent_region.take());
-            }
-            None => {
-                self.selected = self.sources.first().map(|s| s.id);
-                // A region belongs to the source it was drawn on, and is kept for it.
-                if let Some(region) = self.config.region.take() {
-                    self.config.absent_region = Some(region);
-                }
+        if !self.try_saved_source() {
+            self.selected = self.sources.first().map(|s| s.id);
+            // A region belongs to the source it was drawn on, and is kept for it.
+            if let Some(region) = self.config.region.take() {
+                self.config.absent_region = Some(region);
             }
         }
     }
@@ -855,11 +845,23 @@ impl App {
         connected(&self.config.system_device, &self.system_devices)
     }
 
+    fn try_saved_source(&mut self) -> bool {
+        let Some(label) = self.config.source_label.as_deref() else { return false };
+        let Some(source) = saved_source(&self.sources, label) else { return false };
+        self.selected = Some(source.id);
+        // A window found by its application has another title now: follow_window looks
+        // for that one if the window closes and opens again.
+        self.config.source_label = Some(source.label.clone());
+        self.config.region = self.config.region.or(self.config.absent_region.take());
+        true
+    }
+
     /// Selects the saved source, in place of the one that stands in for it, if it is there by now.
     fn find_saved_source(&mut self, ctx: &egui::Context) -> bool {
         if !self.on_saved_source() {
-            let label = self.config.source_label.as_deref().unwrap_or_default();
-            if saved_source(&capture::list_sources(), label).is_none() {
+            // Pick from the same list: the window may be gone again at the next listing.
+            self.refresh_source_list();
+            if !self.try_saved_source() {
                 return false;
             }
             self.window_owner = None;
@@ -868,8 +870,10 @@ impl App {
                 (self.display_gone, self.display_id) = (None, None);
             }
             self.texture = None;
-            self.pick_saved_source();
             self.restart_preview(ctx);
+            if !self.on_saved_source() {
+                return false;
+            }
         }
         self.awaits_source = false;
         true
@@ -1454,6 +1458,7 @@ impl App {
         let shown = shown.filter(|s| self.display_gone.is_some() || Some(&s.text) != gone.as_ref());
         // Push-to-talk has a key after all.
         let shown = shown.filter(|s| self.talk_keyless || s.text != talk_without_a_key());
+        let shown = shown.filter(|s| self.replay_waits || !waiting_for_replay(s));
         let after = (self.is_recording(), self.is_replaying());
         let error = self.status.as_ref().filter(|s| s.error).map(|s| (s.text.clone(), false));
         // Starting a recording clears the message on purpose.
@@ -1598,6 +1603,7 @@ impl App {
 
     fn start_replay(&mut self, ctx: &egui::Context) {
         self.replay_waits = false;
+        self.status.take_if(|s| waiting_for_replay(s));
         if !self.start_session(ctx) {
             return;
         }
@@ -2480,7 +2486,7 @@ impl App {
     fn apply_settings(&mut self, new: Config) {
         // The replay buffer was only waiting because of this setting. Before the language changes its text.
         if !new.replay_at_start && std::mem::take(&mut self.replay_waits) {
-            self.status.take_if(|s| s.text == replay_will_start());
+            self.status.take_if(|s| waiting_for_replay(s));
         }
         let old = self.config.clone();
         // Only Settings' fields come from its draft. Hotkeys and completed jobs can change
@@ -2514,8 +2520,11 @@ impl App {
             (old.system_audio, &old.system_device) != (c.system_audio, &c.system_device) || on_other_device(&self.system, self.system_device());
         let mic_changed = (old.mic, &old.mic_device) != (c.mic, &c.mic_device) || on_other_device(&self.mic, connected(&c.mic_device, &self.mic_devices));
         if old.language != c.language {
+            let waiting = self.status.as_ref().is_some_and(waiting_for_replay);
             if let Some(warning) = apply_language(&self.ctx, c.language, crate::platform::sys::ui_fonts(), crate::platform::sys::cjk_font) {
                 self.set_status(warning, None, true);
+            } else if waiting {
+                self.set_status(replay_will_start(), None, false);
             }
             // Source names are translated ("Pantalla 1" / "Display 1").
             let saved = self.on_saved_source();
@@ -5817,6 +5826,10 @@ fn talk_without_a_key() -> &'static str {
     tr!("Pulsar para hablar no tiene tecla en el escritorio: el micrófono se oye siempre", "Push-to-Talk has no key on the desktop: the microphone is always heard")
 }
 
+fn waiting_for_replay(status: &Status) -> bool {
+    !status.error && status.file.is_none() && status.text == replay_will_start()
+}
+
 /// What the status bar says while the replay buffer waits for the saved source.
 fn replay_will_start() -> &'static str {
     tr!("El búfer de repetición empezará cuando esté disponible la fuente elegida.", "The replay buffer will start when the chosen source is available.")
@@ -7061,6 +7074,34 @@ mod tests {
         app.catch_up(&test_context());
     }
 
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn starting_replay_keeps_other_messages() {
+        let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut app = test_app();
+        let opts = SessionOptions { source: SourceId::Window(0), fps: 30, cursor: false, preview_fps: 5, record: None };
+        app.rec = RecState::Active { session: Session::start(opts, None).unwrap(), mixer: None, recording: Some(Recording), replay: false };
+        for (text, error) in [("Saved", false), (replay_will_start(), true)] {
+            app.replay_waits = true;
+            app.set_status(text, None, error);
+            app.handle_hotkey(&test_context(), Action::ToggleReplay);
+            assert_eq!(app.status.as_ref().map(|s| s.text.as_str()), Some(text));
+            app.stop_replay(&test_context());
+        }
+    }
+
+    #[test]
+    fn the_saved_window_is_chosen_with_its_region() {
+        let mut app = test_app();
+        let window = Source { id: SourceId::Window(123), label: "Notes in the saved window".into() };
+        let region = Some(Region { x: 10, y: 10, width: 640, height: 360 });
+        app.config.source_label = Some(window.label.clone());
+        app.config.absent_region = region;
+        app.sources = vec![window.clone()];
+        assert!(app.try_saved_source());
+        assert_eq!((app.selected, app.config.region), (Some(window.id), region));
+    }
+
     #[cfg(windows)]
     #[test]
     fn the_replay_buffer_waits_for_the_saved_source_and_records_no_other() {
@@ -7076,8 +7117,10 @@ mod tests {
         let Some(source) = app.sources.first().cloned() else { return eprintln!("skipped, nothing to capture") };
         app.config.source_label = Some(source.label);
         app.selected = None;
+        app.set_status(replay_will_start(), None, false);
         look_now(&mut app);
         assert_eq!((app.selected.is_some(), app.awaits_source, app.replay_waits), (true, false, false));
+        assert!(app.status.as_ref().is_none_or(|s| s.text != replay_will_start()), "still says it will start");
         let Some(status) = &app.status else { return assert!(app.is_replaying(), "not started") };
         eprintln!("skipped, the screen cannot be recorded: {}", status.text);
     }
