@@ -332,6 +332,8 @@ const LOW_DISK: u64 = 5 << 30;
 pub struct App {
     config: Config,
     sources: Vec<Source>,
+    /// The selected window while it is minimized or hidden, so not among them (macOS): its row stays.
+    hidden_source: Option<Source>,
     selected: Option<SourceId>,
     system_devices: Vec<Device>,
     mic_devices: Vec<Device>,
@@ -547,6 +549,7 @@ impl App {
             capture_error: None,
             config,
             sources: Vec::new(),
+            hidden_source: None,
             selected: None,
             system_devices: Vec::new(),
             mic_devices: Vec::new(),
@@ -818,7 +821,12 @@ impl App {
     /// Lists the sources again (windows come and go). The selection is left as it is: only the
     /// user changes it, and a source that went away is noticed when its capture ends.
     fn refresh_source_list(&mut self) {
-        self.sources = capture::list_sources();
+        self.set_sources(capture::list_sources());
+    }
+
+    fn set_sources(&mut self, sources: Vec<Source>) {
+        self.hidden_source = self.selected_source().filter(|s| cfg!(target_os = "macos") && out_of_sight(s, &sources, capture::window_open)).cloned();
+        self.sources = sources;
     }
 
     /// At start-up: selects the saved source, or else the first one.
@@ -925,7 +933,7 @@ impl App {
     }
 
     fn selected_source(&self) -> Option<&Source> {
-        self.selected.and_then(|id| self.sources.iter().find(|s| s.id == id))
+        self.selected.and_then(|id| self.sources.iter().chain(&self.hidden_source).find(|s| s.id == id))
     }
 
     fn select_source(&mut self, ctx: &egui::Context, id: SourceId) {
@@ -2122,7 +2130,7 @@ impl App {
         let again = self.pick_pending && !first;
         self.listing = generation;
         let saved = self.on_saved_source();
-        self.sources = capture::listed_sources();
+        self.set_sources(capture::listed_sources());
         self.audio_apps = capture::listed_audio_apps();
         if self.pick_pending && error.is_some() {
             const AFTER: Duration = Duration::from_secs(5);
@@ -5932,6 +5940,11 @@ fn new_window(sources: &[Source], known: &[SourceId], label: Option<&str>, owner
         .map(|s| s.id)
 }
 
+/// Whether `source` is a window that is open but not among the `listed`: minimized or hidden.
+fn out_of_sight(source: &Source, listed: &[Source], open: impl Fn(isize) -> bool) -> bool {
+    matches!(source.id, SourceId::Window(w) if listed.iter().all(|s| s.id != source.id) && open(w))
+}
+
 /// What the status bar says while push-to-talk is off for want of a key (see `App::talk_keyless`).
 fn talk_without_a_key() -> &'static str {
     tr!("Pulsar para hablar no tiene tecla en el escritorio: el micrófono se oye siempre", "Push-to-Talk has no key on the desktop: the microphone is always heard")
@@ -6062,6 +6075,7 @@ mod tests {
         let mut app = App {
             config: Config::default(),
             sources: Vec::new(),
+            hidden_source: None,
             selected: None,
             system_devices: Vec::new(),
             mic_devices: Vec::new(),
@@ -8790,6 +8804,28 @@ mod tests {
         app.config.camera = Some(CameraConfig { device: "cam".into(), name: "Cam".into(), place: Place::default(), only: false });
         assert!(listed(&mut app, "Cam"), "the camera cannot be removed");
         assert!(!listed(&mut app, "No hay ninguna fuente"));
+    }
+
+    #[test]
+    fn a_hidden_window_keeps_its_row() {
+        let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
+        let window = |id, label: &str| Source { id: SourceId::Window(id), label: label.into() };
+        let (notes, others) = (window(1, "Notes"), [window(2, "Other")]);
+        assert!(out_of_sight(&notes, &others, |_| true));
+        assert!(!out_of_sight(&notes, &others, |_| false), "it was closed");
+        assert!(!out_of_sight(&notes, std::slice::from_ref(&notes), |_| true), "it is listed");
+        assert!(!out_of_sight(&Source { id: SourceId::Monitor(1), label: "Display 1".into() }, &others, |_| true));
+
+        let mut app = test_app();
+        (app.sources, app.hidden_source, app.selected) = (others.into(), Some(notes), Some(SourceId::Window(1)));
+        let mut row = |id| {
+            app.selected = Some(SourceId::Window(id));
+            let ctx = test_context();
+            sources_pass(&ctx, &mut app, Vec::new());
+            sources_pass(&ctx, &mut app, Vec::new()).iter().any(|(text, _)| text == "Notes")
+        };
+        assert!(row(1));
+        assert!(!row(2), "another one was chosen since");
     }
 
     #[test]
