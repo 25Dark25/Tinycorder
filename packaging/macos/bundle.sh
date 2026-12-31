@@ -11,6 +11,8 @@ set -eu
 
 cd "$(dirname "$0")/../.."
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+# Cargo's settings may name another folder for builds; the app is made from what is in this one.
+export CARGO_TARGET_DIR="$PWD/target"
 
 if [ "${1:-}" = "--universal" ]; then
     cargo build --locked --release --target aarch64-apple-darwin
