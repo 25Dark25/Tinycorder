@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
+use gstreamer_app::gst_base::{BaseTransform, prelude::BaseTransformExt};
 use gstreamer_video as gst_video;
 
 use super::encoder::{Encoder, EncoderSettings, FrameRef, Outputs, swap_red_blue};
@@ -89,6 +90,11 @@ pub fn choosing() -> bool {
 /// Whether a session can go on with the screen or window chosen before, without asking.
 pub fn choice_remembered() -> bool {
     portal::remembered().is_some()
+}
+
+/// Whether `error`, of a session, is that the user cancelled the portal's dialog.
+pub fn choice_cancelled(error: &str) -> bool {
+    error == portal::cancelled()
 }
 
 /// State shared between the capture thread, the audio mixer and the UI (as on Windows).
@@ -175,16 +181,11 @@ impl Handler {
         let shared = self.shared.clone();
         let (Some(buffer), Some((_, _, w, h))) = (sample.buffer(), visible(sample)) else { return Ok(()) };
         let size = (w, h);
-        // PipeWire before 1.4 hands on empty buffers, flagged corrupted (GNOME sends them when only
-        // the pointer moved, for one): they hold no picture, and reading one past its end panicked.
-        if buffer.flags().contains(gst::BufferFlags::CORRUPTED) {
+        if !has_picture(sample) {
             return Ok(());
         }
         let on_gpu = gpu::on_gpu(sample);
         let layout = visible_rows(sample);
-        if !on_gpu && layout.is_none() {
-            return Ok(());
-        }
         shared.frames.fetch_add(1, Ordering::Relaxed);
         *shared.last_frame.lock().unwrap() = Some(sample.clone());
         if on_gpu {
@@ -285,9 +286,10 @@ impl Handler {
             gpu: gpu::on_gpu(sample).then(|| sample.clone()),
         };
         let shared = &self.shared;
+        let webcam = rec.camera.as_ref().and_then(|camera| crate::camera::first_overlay(camera, input, rec.overlay));
         let encoder = Encoder::new(settings, shared.clock.clone(), shared.encoder_ready.clone(), shared.outputs.clone())?;
-        if let Some(camera) = &rec.camera {
-            crate::camera::first_overlay(camera, &encoder);
+        if let Some((rect, pixels)) = webcam {
+            encoder.push_overlay(rect, pixels);
         }
         *shared.sizes.lock().unwrap() = Some((input, output));
         *shared.recorded_area.lock().unwrap() = Some(area);
@@ -373,6 +375,22 @@ fn rows(buffer: &gst::BufferRef, (width, height): Size) -> Option<(usize, usize)
     (stride >= row && end <= buffer.size()).then_some((offset, stride))
 }
 
+/// Whether there is a picture in `sample`. PipeWire before 1.4 hands on empty buffers, flagged
+/// corrupted (GNOME sends them when only the pointer moved, for one), and reading one past its end
+/// panicked. The flag alone does not say so: xdg-desktop-portal-wlr often sets it on its first
+/// picture, which is whole, and sends no other while the screen is still. So in memory the size
+/// tells; on the GPU nothing does, and what is flagged is not taken.
+fn has_picture(sample: &gst::Sample) -> bool {
+    if gpu::on_gpu(sample) {
+        return !sample.buffer().is_some_and(|b| b.flags().contains(gst::BufferFlags::CORRUPTED));
+    }
+    // One that is still to be converted may not have four bytes a pixel, as `visible_rows` takes it.
+    match sample.caps().map(gst_video::VideoInfo::from_caps) {
+        Some(Ok(info)) if info.comp_pstride(0) != 4 => sample.buffer().is_some_and(|b| b.size() >= info.size()),
+        _ => visible_rows(sample).is_some(),
+    }
+}
+
 pub struct Session {
     pub shared: Arc<Shared>,
     /// Asks the portal and then runs the pipeline; the portal may show a dialog, so this
@@ -419,6 +437,15 @@ impl Session {
             })
             .map_err(|e| e.to_string())?;
         Ok(Self { shared, thread: Some(thread), stop, asking })
+    }
+
+    /// One that has ended with `error`.
+    #[cfg(test)]
+    pub fn ended(error: &str) -> Self {
+        let shared = Arc::new(Shared::new(None));
+        shared.finished.store(true, Ordering::Release);
+        *shared.error.lock().unwrap() = Some(error.to_owned());
+        Self { shared, thread: None, stop: Arc::default(), asking: Arc::default() }
     }
 
     /// The capture ended: the source went away, sharing was stopped, or the portal failed.
@@ -503,7 +530,7 @@ fn run(opts: SessionOptions, shared: &Arc<Shared>, stop: &AtomicBool, asking: &A
             return Ok(());
         }
         let frames = shared.frames.load(Ordering::Relaxed);
-        let result = stream(&cast, &mut handler, stop);
+        let result = stream(&mut cast, &mut handler, stop);
         // Our own failure would only happen again with a new session.
         if stop.load(Ordering::Acquire) || handler.failed {
             return result;
@@ -584,8 +611,8 @@ fn read_x11(target: x11::Target, opts: SessionOptions, shared: &Arc<Shared>, sto
 }
 
 /// Turns the pictures of a rotated screen, which Sway sends as they are, with a tag saying how they
-/// are turned; with no such tag they go through untouched.
-const UPRIGHT: &str = "! videoflip video-direction=auto";
+/// are turned. With no such tag `take_frames` has it let them through untouched.
+const UPRIGHT: &str = "! videoflip name=upright video-direction=auto";
 
 /// Whether the desktop has said that the frames reaching `sink` are of a rotated screen.
 fn rotated(sink: &gst_app::AppSink) -> bool {
@@ -605,7 +632,7 @@ enum Frames<'a> {
 }
 
 /// Runs the pipeline for one portal session until asked to stop or the stream ends.
-fn stream(cast: &portal::Cast, handler: &mut Handler, stop: &AtomicBool) -> Result<(), String> {
+fn stream(cast: &mut portal::Cast, handler: &mut Handler, stop: &AtomicBool) -> Result<(), String> {
     // Frames on the GPU spare copying and converting them. When the desktop cannot send them, the
     // GPU cannot encode them, or none come, they come in memory, before anything is recorded.
     if let Some(formats) = handler.gpu_formats() {
@@ -627,7 +654,7 @@ fn stream(cast: &portal::Cast, handler: &mut Handler, stop: &AtomicBool) -> Resu
 }
 
 /// `stream`, taking frames as `how` says.
-fn stream_as(cast: &portal::Cast, handler: &mut Handler, stop: &AtomicBool, how: Frames) -> Result<(), String> {
+fn stream_as(cast: &mut portal::Cast, handler: &mut Handler, stop: &AtomicBool, how: Frames) -> Result<(), String> {
     let convert = match how {
         Frames::Gpu(formats) => format!("! video/x-raw(memory:DMABuf),format=DMA_DRM,drm-format={formats}"),
         Frames::AsIs => format!("! video/x-raw,format=(string){{BGRx,BGRA,RGBx,RGBA}} {UPRIGHT}"),
@@ -646,30 +673,49 @@ fn stream_as(cast: &portal::Cast, handler: &mut Handler, stop: &AtomicBool, how:
     .map_err(|e| e.to_string())?
     .downcast::<gst::Pipeline>()
     .map_err(|_| "not a pipeline".to_owned())?;
+    // pipewiresrc holds each picture until its time on the pipeline's clock, counted from the first.
+    // A first one of xdg-desktop-portal-wlr that is flagged (see `has_picture`) has the time 0, and
+    // the next, days later by that count, never came. Nothing here goes by those times.
+    pipeline.use_clock(None::<&gst::Clock>);
     handler.scaler = None;
     if on_gpu && handler.preview_interval.is_some() {
         let shared = handler.shared.clone();
         // Without one there is no preview; the recording goes on.
         handler.scaler = gpu::Scaler::new(move |size, rgba| show_preview(&shared, size, rgba)).ok();
     }
-    let result = take_frames(&pipeline, handler, stop, on_gpu);
+    let result = take_frames(&pipeline, handler, stop, on_gpu, &mut || cast.was_closed());
     let _ = pipeline.set_state(gst::State::Null);
     handler.scaler = None;
     result
 }
 
 /// Plays a capture pipeline and hands its frames to `handler`, at most the session's rate, until
-/// asked to stop or the stream ends. One taking frames on the GPU (`on_gpu`) ends if none comes
-/// in its first seconds, before recording.
-fn take_frames(pipeline: &gst::Pipeline, handler: &mut Handler, stop: &AtomicBool, on_gpu: bool) -> Result<(), String> {
+/// asked to stop, the stream ends or the desktop has `closed` the session. One taking frames on the
+/// GPU (`on_gpu`) ends if none comes in its first seconds, before recording.
+fn take_frames(pipeline: &gst::Pipeline, handler: &mut Handler, stop: &AtomicBool, on_gpu: bool, closed: &mut dyn FnMut() -> bool) -> Result<(), String> {
     let sink = pipeline.by_name("sink").and_then(|e| e.downcast::<gst_app::AppSink>().ok()).ok_or("no sink")?;
-    // An empty one (see `on_frame`) would take the place of the picture waiting in the sink, maybe
-    // the last before the screen goes still.
-    if let Some(pad) = sink.static_pad("sink") {
-        pad.add_probe(gst::PadProbeType::BUFFER, |_, info| match &info.data {
-            Some(gst::PadProbeData::Buffer(b)) if b.flags().contains(gst::BufferFlags::CORRUPTED) => gst::PadProbeReturn::Drop,
-            _ => gst::PadProbeReturn::Ok,
+    // One without a picture would take the place of the picture waiting in the sink, maybe the last
+    // before the screen goes still. Left out where the desktop's buffers come in: `UPRIGHT` makes
+    // one that is whole of it, with anything in it.
+    if let Ok(Some(source)) = pipeline.iterate_sources().next()
+        && let Some(pad) = source.static_pad("src")
+    {
+        let unflagged = AtomicBool::new(false);
+        pad.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
+            let Some(gst::PadProbeData::Buffer(buffer)) = &info.data else { return gst::PadProbeReturn::Ok };
+            if !buffer.flags().contains(gst::BufferFlags::CORRUPTED) {
+                unflagged.store(true, Ordering::Relaxed);
+                return gst::PadProbeReturn::Ok;
+            }
+            // After one without the flag, xdg-desktop-portal-wlr sets it on a copy that failed.
+            let sample = gst::Sample::builder().buffer(buffer).caps_if_some(pad.current_caps().as_ref()).build();
+            if !unflagged.load(Ordering::Relaxed) && has_picture(&sample) { gst::PadProbeReturn::Ok } else { gst::PadProbeReturn::Drop }
         });
+    }
+    // By itself `UPRIGHT` copies every picture until a tag comes, and the copy is without the crop of
+    // a window (see `visible`). It ends this when it has something to turn.
+    if let Some(flip) = pipeline.by_name("upright").and_then(|e| e.downcast::<BaseTransform>().ok()) {
+        flip.set_passthrough(true);
     }
     if !start(pipeline, stop, SLOW_START)? {
         // The same stream again, so without the portal's dialog.
@@ -683,6 +729,10 @@ fn take_frames(pipeline: &gst::Pipeline, handler: &mut Handler, stop: &AtomicBoo
     let interval = Duration::from_secs_f64(1.0 / f64::from(handler.fps.max(1)));
     let mut due = started;
     while !stop.load(Ordering::Acquire) {
+        // With WirePlumber before 0.5.18 the stream of a closed session may not end, only go silent.
+        if closed() {
+            return Ok(());
+        }
         if on_gpu
             && started.elapsed() > NO_GPU_FRAMES
             && shared.frames.load(Ordering::Relaxed) == frames
@@ -782,6 +832,11 @@ mod tests {
     use super::*;
     use crate::camera::Place;
     use crate::config::{Quality, Region, Resolution};
+
+    /// `take_frames` of a session that the desktop does not close.
+    fn take_frames(pipeline: &gst::Pipeline, handler: &mut Handler, stop: &AtomicBool, on_gpu: bool) -> Result<(), String> {
+        super::take_frames(pipeline, handler, stop, on_gpu, &mut || false)
+    }
 
     #[test]
     fn rows_are_read_where_the_desktop_says_they_are() {
@@ -930,6 +985,57 @@ mod tests {
         }
     }
 
+    #[test]
+    fn only_the_pictures_of_a_rotated_screen_are_copied() {
+        gst::init().unwrap();
+        // As GNOME sends a window: a frame as big as the screen (8×4 pixels here), with a crop.
+        let play = |format: &str, through: &str, turns: &[Option<&str>]| {
+            let pipeline = gst::parse::launch(&format!("appsrc name=src is-live=true format=time do-timestamp=true {through} ! appsink name=sink max-buffers=1 drop=true sync=false"));
+            let pipeline = pipeline.unwrap().downcast::<gst::Pipeline>().unwrap();
+            let src = pipeline.by_name("src").unwrap().downcast::<gst_app::AppSrc>().unwrap();
+            src.set_caps(Some(&gst::Caps::builder("video/x-raw").field("format", format).field("width", 8i32).field("height", 4i32).field("framerate", gst::Fraction::new(0, 1)).build()));
+            let (mut handler, stop) = (Handler::new(Arc::new(Shared::new(None)), None, 60, 0), AtomicBool::new(false));
+            let shared = handler.shared.clone();
+            let mut got = Vec::new();
+            thread::scope(|s| {
+                s.spawn(|| take_frames(&pipeline, &mut handler, &stop, false).unwrap());
+                // The start of the stream clears the tags from before it.
+                let start = Instant::now();
+                while src.static_pad("src").unwrap().sticky_event::<gst::event::StreamStart>(0).is_none() && start.elapsed() < Duration::from_secs(5) {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                for (n, turn) in turns.iter().enumerate() {
+                    if let Some(turn) = turn {
+                        let mut tags = gst::TagList::new();
+                        tags.get_mut().unwrap().add::<gst::tags::ImageOrientation>(turn, gst::TagMergeMode::Replace);
+                        src.static_pad("src").unwrap().push_event(gst::event::Tag::new(tags));
+                    }
+                    let mut buffer = gst::Buffer::from_mut_slice(vec![0u8; 8 * 4 * 4]);
+                    // Another part of the frame each time, as when the window grows.
+                    gst_video::VideoCropMeta::add(buffer.get_mut().unwrap(), (0, 1, 3 + n as u32, 2));
+                    let sent = buffer.map_readable().unwrap().as_ptr();
+                    src.push_buffer(buffer).unwrap();
+                    let start = Instant::now();
+                    let mut last = None;
+                    while last.is_none() && start.elapsed() < Duration::from_secs(5) {
+                        thread::sleep(Duration::from_millis(1));
+                        last = shared.last_frame.lock().unwrap().take();
+                    }
+                    got.push(last.map(|l| (frame_size(&l).unwrap(), l.buffer().unwrap().map_readable().unwrap().as_ptr() == sent)));
+                }
+                stop.store(true, Ordering::Release);
+            });
+            let _ = pipeline.set_state(gst::State::Null);
+            got
+        };
+        // The tag can come before the first picture, after some, or go back.
+        let got = play("BGRx", UPRIGHT, &[None, None, Some("rotate-90"), None, Some("rotate-0")]);
+        assert_eq!(got, [Some(((3, 2), true)), Some(((4, 2), true)), Some(((4, 8), false)), Some(((4, 8), false)), Some(((7, 2), true))]);
+        assert_eq!(play("BGRx", UPRIGHT, &[Some("rotate-90")]), [Some(((4, 8), false))]);
+        // A desktop with none of the usual formats: converted, still with its crop.
+        assert_eq!(play("xRGB", &format!("! videoconvert ! video/x-raw,format=BGRx {UPRIGHT}"), &[None]), [Some(((3, 2), false))]);
+    }
+
     /// Plays pictures `gaps` ms apart through a capture's loop at `fps`, as a desktop sends them
     /// (without a rate), and gives how many frames it took and the last one's first byte.
     fn taken(fps: u32, gaps: &[u64]) -> (u64, u8) {
@@ -1020,6 +1126,25 @@ mod tests {
     }
 
     #[test]
+    fn a_closed_session_ends_though_its_stream_only_goes_silent() {
+        gst::init().unwrap();
+        let pipeline = gst::parse::launch("appsrc is-live=true ! appsink name=sink").unwrap().downcast::<gst::Pipeline>().unwrap();
+        let mut handler = Handler::new(Arc::new(Shared::new(None)), None, 30, 0);
+        let (start, stop) = (Instant::now(), AtomicBool::new(false));
+        thread::scope(|s| {
+            s.spawn(|| {
+                while !stop.load(Ordering::Acquire) && start.elapsed() < Duration::from_secs(5) {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                stop.store(true, Ordering::Release);
+            });
+            super::take_frames(&pipeline, &mut handler, &stop, false, &mut || start.elapsed() > Duration::from_millis(300)).unwrap();
+            assert!(!stop.swap(true, Ordering::AcqRel), "it went on until it was stopped");
+        });
+        let _ = pipeline.set_state(gst::State::Null);
+    }
+
+    #[test]
     fn frames_are_taken_on_the_beat() {
         let (start, interval) = (Instant::now(), Duration::from_millis(20));
         let at = |ms| start + Duration::from_millis(ms);
@@ -1027,6 +1152,54 @@ mod tests {
         assert_eq!(next_frame_due(at(0), at(3), interval), at(20));
         // After a still picture, 20 ms after it.
         assert_eq!(next_frame_due(at(0), at(500), interval), at(520));
+    }
+
+    #[test]
+    fn a_picture_flagged_corrupted_is_taken_if_it_is_whole() {
+        gst::init().unwrap();
+        let pipeline = gst::parse::launch(&format!("appsrc name=src is-live=true format=time {UPRIGHT} ! appsink name=sink max-buffers=1 drop=true sync=false"));
+        let pipeline = pipeline.unwrap().downcast::<gst::Pipeline>().unwrap();
+        let src = pipeline.by_name("src").unwrap().downcast::<gst_app::AppSrc>().unwrap();
+        let caps = |feature: &str, format: &str| gst::Caps::builder("video/x-raw").features([feature]).field("format", format).field("width", 4i32).field("height", 2i32).field("framerate", gst::Fraction::new(0, 1)).build();
+        src.set_caps(Some(&caps("memory:SystemMemory", "BGRx")));
+        let picture = |byte: u8, size: usize, flagged: bool| {
+            let mut buffer = gst::Buffer::from_mut_slice(vec![byte; size]);
+            if flagged {
+                buffer.get_mut().unwrap().set_flags(gst::BufferFlags::CORRUPTED);
+            }
+            buffer
+        };
+        let mut handler = Handler::new(Arc::new(Shared::new(None)), None, 60, 0);
+        // On the GPU nothing says whether there is a picture in it.
+        let on_gpu = gst::Sample::builder().buffer(&picture(1, 32, true)).caps(&caps("memory:DMABuf", "BGRx")).build();
+        handler.on_frame(&on_gpu).unwrap();
+        // One of three bytes a pixel, which is still to be converted.
+        let bgr = |size| gst::Sample::builder().buffer(&picture(1, size, true)).caps(&caps("memory:SystemMemory", "BGR")).build();
+        assert!(has_picture(&bgr(24)) && !has_picture(&bgr(23)));
+        let (shared, stop) = (handler.shared.clone(), AtomicBool::new(false));
+        let mut taken = Vec::new();
+        thread::scope(|s| {
+            s.spawn(|| take_frames(&pipeline, &mut handler, &stop, false).unwrap());
+            // Empty and short ones hold none; the first whole one may be the only one of a still
+            // screen; once one came without the flag, one with it is a copy that failed.
+            for (byte, size, flagged) in [(1, 0, true), (2, 31, true), (3, 32, true), (4, 0, true), (5, 32, false), (6, 32, true)] {
+                let _ = src.push_buffer(picture(byte, size, flagged));
+                let start = Instant::now();
+                // Each that is to be taken before the next can take its place.
+                while [3, 5].contains(&byte) && start.elapsed() < Duration::from_secs(5) {
+                    let last = shared.last_frame.lock().unwrap().take();
+                    if let Some(last) = last {
+                        taken.push(last.buffer().unwrap().map_readable().unwrap()[0]);
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+            let _ = src.end_of_stream();
+        });
+        let _ = pipeline.set_state(gst::State::Null);
+        assert_eq!(taken, [3, 5]);
+        assert_eq!(shared.frames.load(Ordering::Relaxed), 2);
     }
 
     #[test]
@@ -1041,5 +1214,47 @@ mod tests {
             assert!(handler.on_frame(&sample).is_ok());
             assert!(handler.shared.last_frame.lock().unwrap().is_none(), "a screenshot would read it");
         }
+    }
+
+    #[test]
+    fn no_sound_is_lost_while_a_new_encoder_is_handed_over() {
+        gst::init().unwrap();
+        // A webcam that fills the picture: its first one is scaled before the encoder is handed over.
+        let camera = crate::camera::Camera::start_with(
+            |shared, _| {
+                shared.deliver(crate::camera::CameraFrame { width: 1280, height: 720, bgra: vec![90; 1280 * 720 * 4] }, None);
+                while !shared.stopped() {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Ok(())
+            },
+            true,
+            None,
+        );
+        while camera.shared.latest.lock().unwrap().is_none() {
+            thread::sleep(Duration::from_millis(1));
+        }
+        let record = RecordConfig {
+            quality: Quality::Medium,
+            resolution: Resolution::Native,
+            stretch_16_9: false,
+            audio_tracks: 0,
+            region: None,
+            overlay: Some(Place { x: 1.0, y: 1.0, width: 1.0 }),
+            camera: Some(camera.shared.clone()),
+        };
+        let shared = Arc::new(Shared::new(None));
+        let mut handler = Handler::new(shared.clone(), Some(record), 30, 0);
+        let size = (3840, 2160);
+        let caps = gst::Caps::builder("video/x-raw").field("format", "BGRx").field("width", size.0 as i32).field("height", size.1 as i32).build();
+        let buffer = gst::Buffer::from_mut_slice(vec![0u8; size.0 as usize * size.1 as usize * 4]);
+        // Where there is no H.264 encoder (CI), there is nothing to test.
+        if handler.ensure_encoder(&gst::Sample::builder().buffer(&buffer).caps(&caps).build(), size).is_err() {
+            return;
+        }
+        // Sound finds the encoder from here on. It took about a second in a build for tests before; a
+        // busy PC can take some 10 ms.
+        let late = shared.clock.elapsed();
+        assert!(late < Duration::from_millis(500), "handed over {late:?} after the clock started: that much sound is lost");
     }
 }

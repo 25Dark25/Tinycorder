@@ -172,21 +172,26 @@ impl InputShared {
         for s in &mut samples {
             *s = if s.is_finite() { *s } else { 0.0 };
         }
+        // Held until the samples are in the buffer, so that a mixer starting empties both at once.
         let mut denoiser = self.denoiser.lock().unwrap();
+        // The volume of each sample that goes to the mixer, when it is not `gain`: noise
+        // suppression gives the sound back late, and it keeps the volume it was delivered at.
+        let mut gains = Vec::new();
         if self.denoise.load(Ordering::Relaxed) {
-            samples = denoiser.get_or_insert_with(Denoiser::new).process(&samples);
+            (samples, gains) = denoiser.get_or_insert_with(Denoiser::new).process(&samples, gain);
         } else {
             *denoiser = None;
         }
-        drop(denoiser);
         let (peak_l, peak_r) = samples.as_chunks::<2>().0.iter().fold((0f32, 0f32), |(pl, pr), &[l, r]| (pl.max(l.abs()), pr.max(r.abs())));
         let peak = peak_l.max(peak_r);
         let mut buf = self.buffer.lock().unwrap();
         // A push-to-talk press or release must not change the sound already waiting to be mixed.
-        buf.extend(samples.into_iter().map(|s| s * gain));
+        let late = gains.iter().flat_map(|&g| [g; CHANNELS]).chain(std::iter::repeat(gain));
+        buf.extend(samples.into_iter().zip(late).map(|(s, g)| s * g));
         let excess = buf.len().saturating_sub(MAX_BUFFERED);
         buf.drain(..excess);
         drop(buf);
+        drop(denoiser);
         self.peak_l.store(peak_l.to_bits(), Ordering::Relaxed);
         self.peak_r.store(peak_r.to_bits(), Ordering::Relaxed);
         let before = f32::from_bits(self.peak.swap(peak.to_bits(), Ordering::Relaxed));
@@ -237,7 +242,24 @@ impl Input {
         capture: impl Fn(&InputShared) -> Result<(), String> + Send + 'static,
     ) -> Self {
         let shared = Arc::new(InputShared::new(gain, repaint));
-        let thread = thread::Builder::new()
+        let thread = Some(Self::run(kind, &shared, capture));
+        Self { kind, device: device_id, shared, thread }
+    }
+
+    /// Captures `kind` from now on, for the mixer that reads this input too.
+    pub fn switch(&mut self, kind: InputKind) {
+        self.end();
+        self.shared.stop.store(false, Ordering::Relaxed);
+        *self.shared.failure.lock().unwrap() = Failure::default();
+        self.kind = kind;
+        let device = self.device.clone();
+        self.thread = Some(Self::run(kind, &self.shared, move |shared| {
+            crate::platform::audio::capture(kind, device.as_deref(), shared).map_err(|e| e.to_string())
+        }));
+    }
+
+    fn run(kind: InputKind, shared: &Arc<InputShared>, capture: impl Fn(&InputShared) -> Result<(), String> + Send + 'static) -> JoinHandle<()> {
+        thread::Builder::new()
             .name(format!("audio-{kind:?}"))
             .spawn({
                 let shared = shared.clone();
@@ -264,8 +286,15 @@ impl Input {
                     }
                 }
             })
-            .expect("spawn audio thread");
-        Self { kind, device: device_id, shared, thread: Some(thread) }
+            .expect("spawn audio thread")
+    }
+
+    fn end(&mut self) {
+        self.shared.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            t.thread().unpark();
+            let _ = t.join();
+        }
     }
 }
 
@@ -304,11 +333,7 @@ impl Input {
 
 impl Drop for Input {
     fn drop(&mut self) {
-        self.shared.stop.store(true, Ordering::Relaxed);
-        if let Some(t) = self.thread.take() {
-            t.thread().unpark();
-            let _ = t.join();
-        }
+        self.end();
     }
 }
 
@@ -317,31 +342,55 @@ impl Drop for Input {
 struct Denoiser {
     state: Box<DenoiseState<'static>>,
     pending: Vec<f32>,
-    /// RNNoise's first frame contains artifacts; it is replaced by silence.
-    first: bool,
+    /// The volume of each mono sample not given back yet, in order.
+    gains: VecDeque<f32>,
+    /// How many of the next frames are replaced by silence: RNNoise's first one contains artifacts.
+    silent: u8,
 }
 
 impl Denoiser {
     fn new() -> Self {
-        Self { state: DenoiseState::new(), pending: Vec::new(), first: true }
+        // Its output is one frame behind its input: the first one is of no sample at all.
+        let gains = std::iter::repeat_n(0.0, DenoiseState::FRAME_SIZE).collect();
+        Self { state: DenoiseState::new(), pending: Vec::new(), gains, silent: 1 }
     }
 
-    /// Interleaved stereo in, interleaved stereo out, delayed by under one frame.
-    fn process(&mut self, stereo: &[f32]) -> Vec<f32> {
+    /// Interleaved stereo in, interleaved stereo out in whole frames, one to two frames late, with
+    /// the `gain` each of its frames came in at. Muted sound does not go in, so none of it is in what
+    /// RNNoise remembers and mixes into the sound after it.
+    fn process(&mut self, stereo: &[f32], gain: f32) -> (Vec<f32>, Vec<f32>) {
         // RNNoise expects 16-bit sample values.
-        self.pending.extend(stereo.as_chunks::<2>().0.iter().map(|[l, r]| (l + r) * 0.5 * 32768.0));
+        let scale = if gain == 0.0 { 0.0 } else { 32768.0 };
+        self.pending.extend(stereo.as_chunks::<2>().0.iter().map(|[l, r]| (l + r) * 0.5 * scale));
+        self.gains.extend(std::iter::repeat_n(gain, stereo.len() / CHANNELS));
         let mut out = Vec::with_capacity(stereo.len() + DenoiseState::FRAME_SIZE * 2);
         let mut frame = [0f32; DenoiseState::FRAME_SIZE];
-        for input in self.pending.as_chunks::<{ DenoiseState::FRAME_SIZE }>().0 {
-            self.state.process_frame(&mut frame, input);
-            if std::mem::take(&mut self.first) {
+        for (n, input) in self.pending.as_chunks::<{ DenoiseState::FRAME_SIZE }>().0.iter().enumerate() {
+            // Whether any of the frame it gives back, and then of the one that goes in, is heard. Silence
+            // would make it forget the noise it has learned, so a muted frame only brings out the one
+            // before it, on a copy.
+            let heard = |n: usize| self.gains.range(n * DenoiseState::FRAME_SIZE..(n + 1) * DenoiseState::FRAME_SIZE).any(|&g| g != 0.0);
+            match (heard(n), heard(n + 1)) {
+                (_, true) => _ = self.state.process_frame(&mut frame, input),
+                (true, false) => _ = self.state.clone().process_frame(&mut frame, input),
+                (false, false) => frame.fill(0.0),
+            }
+            if self.silent > 0 {
+                self.silent -= 1;
                 frame.fill(0.0);
             }
             out.extend(frame.iter().flat_map(|s| [s / 32768.0; 2]));
         }
         let done = self.pending.len() / DenoiseState::FRAME_SIZE * DenoiseState::FRAME_SIZE;
         self.pending.drain(..done);
-        out
+        let gains = self.gains.drain(..out.len() / CHANNELS).collect();
+        (out, gains)
+    }
+
+    /// Leaves out the sound not given back yet, and its echo, in the next 30 ms. The noise it has
+    /// learned stays: starting afresh, the noise was heard again for a moment.
+    fn silence_held(&mut self) {
+        self.silent = 3;
     }
 }
 
@@ -380,8 +429,14 @@ impl Mixer {
                         }
                         thread::sleep(Duration::from_millis(2));
                     }
-                    let clear = || inputs.iter().for_each(|i| i.buffer.lock().unwrap().clear());
-                    clear();
+                    // What noise suppression still holds is from before too.
+                    inputs.iter().for_each(|i| {
+                        let mut denoiser = i.denoiser.lock().unwrap();
+                        if let Some(denoiser) = &mut *denoiser {
+                            denoiser.silence_held();
+                        }
+                        i.buffer.lock().unwrap().clear();
+                    });
                     let mut produced: u64 = 0;
                     let mut mix = Vec::new();
                     let mut sources = vec![Vec::new(); if separate { inputs.len() } else { 0 }];
@@ -856,18 +911,112 @@ mod tests {
         assert!(wakes(0.0, 0.0005, 4.0), "turned up above the floor");
     }
 
+    /// What a noise-suppressed microphone hands over to be mixed: 48 blocks of `block` frames of a
+    /// tone or of noise (silence where `sound` says), block `n` at `gain(n)`.
+    fn suppressed(block: usize, noise: bool, gain: impl Fn(usize) -> f32, sound: impl Fn(usize) -> bool) -> Vec<f32> {
+        let mic = InputShared::new(0.0, None);
+        mic.set_denoise(true);
+        let (mut random, mut out) = (1u32, Vec::new());
+        for n in 0..48 {
+            mic.set_gain(gain(n));
+            let samples = (n * block..(n + 1) * block).flat_map(|i| {
+                random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let value = if noise { random as f32 / u32::MAX as f32 - 0.5 } else { (i as f32 * std::f32::consts::TAU / 120.0).sin() };
+                [if sound(n) { 0.8 * value } else { 0.0 }; 2]
+            });
+            mic.deliver(samples.collect());
+            out.extend(mic.buffer.lock().unwrap().drain(..));
+        }
+        out
+    }
+
+    #[test]
+    fn noise_suppression_lets_nothing_muted_through() {
+        // Sound only while muted, then the key is pressed or the mute taken off.
+        for (block, noise) in [480, 441, 1000].into_iter().flat_map(|b| [(b, false), (b, true)]) {
+            let heard = suppressed(block, noise, |n| if n < 24 { 0.0 } else { 1.0 }, |n| n < 24);
+            let peak = heard.iter().fold(0f32, |p, s| p.max(s.abs()));
+            assert!(peak < 0.001, "blocks of {block}, noise {noise}: peak {peak}");
+        }
+    }
+
+    #[test]
+    fn noise_suppression_gives_each_sample_the_volume_it_was_delivered_at() {
+        // It gives the sound back one frame late: the volume has to be late with it, up to the last
+        // sample before a mute.
+        let gain = |n: usize| if (12..24).contains(&n) || n >= 36 { 0.0 } else if n < 6 { 0.5 } else { 1.0 };
+        for (block, noise) in [480, 441, 1000].into_iter().flat_map(|b| [(b, false), (b, true)]) {
+            let heard = suppressed(block, noise, gain, |_| true);
+            let unmuted = suppressed(block, noise, |n| if gain(n) > 0.0 { 1.0 } else { 0.0 }, |_| true);
+            assert_eq!(heard.len(), unmuted.len());
+            for (i, (heard, unmuted)) in heard.iter().zip(&unmuted).enumerate() {
+                let delivered = (i / CHANNELS).checked_sub(DenoiseState::FRAME_SIZE);
+                let expected = unmuted * delivered.map_or(0.0, |frame| gain(frame / block));
+                assert!((heard - expected).abs() < 1e-6, "blocks of {block}, noise {noise}: sample {i} is {heard}, not {expected}");
+            }
+        }
+    }
+
+    #[test]
+    fn noise_suppression_still_knows_the_noise_after_a_mute_and_in_a_new_recording() {
+        // A fan: with silence going in while muted, it was heard again for a moment after every mute,
+        // and starting afresh, at the start of every recording.
+        let (mut d, mut random, mut fan) = (Denoiser::new(), 1u32, 0f32);
+        let mut loudest = |d: &mut Denoiser, blocks: usize, gain: f32| {
+            let mut peak = 0f32;
+            for _ in 0..blocks {
+                let noise = (0..480).flat_map(|_| {
+                    random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    fan += 0.1 * (random as f32 / u32::MAX as f32 - 0.5 - fan);
+                    [0.5 * fan; 2]
+                });
+                let (out, gains) = d.process(&noise.collect::<Vec<_>>(), gain);
+                peak = out.chunks(CHANNELS).zip(gains).fold(peak, |p, (s, g)| p.max((s[0] * g).abs()));
+            }
+            peak
+        };
+        loudest(&mut d, 300, 1.0);
+        loudest(&mut d, 100, 0.0);
+        let after = loudest(&mut d, 50, 1.0);
+        assert!(after < 0.005, "the noise is back after a mute: {after}");
+        d.silence_held();
+        let after = loudest(&mut d, 50, 1.0);
+        assert!(after < 0.005, "the noise is back in a new recording: {after}");
+    }
+
+    #[test]
+    fn a_new_recording_hears_nothing_from_before_it() {
+        let mic = Arc::new(InputShared::new(1.0, None));
+        mic.set_denoise(true);
+        mic.deliver(sine(0.8, 0.105));
+        let (ready, heard) = (Arc::new(AtomicBool::new(false)), Arc::new(Mutex::new(Vec::new())));
+        let _mixer = Mixer::start(vec![mic.clone()], false, ready.clone(), Arc::new(Clock::new()), {
+            let heard = heard.clone();
+            move |_, pcm| heard.lock().unwrap().extend(pcm)
+        });
+        ready.store(true, Ordering::Release);
+        wait_for(|| mic.buffer.lock().unwrap().is_empty());
+        for _ in 0..20 {
+            mic.deliver(vec![0.0; 960]);
+            thread::sleep(Duration::from_millis(10));
+        }
+        let peak = heard.lock().unwrap().as_chunks::<2>().0.iter().map(|&b| i16::from_le_bytes(b).unsigned_abs()).max();
+        // It was heard at 80 %; what may be left of its echo is about 3 %.
+        assert!(peak.is_some_and(|p| p < 1311), "peak {peak:?}");
+    }
+
     #[test]
     fn denoiser_keeps_the_stream_length_in_whole_frames() {
         let mut d = Denoiser::new();
         let frame = DenoiseState::FRAME_SIZE;
-        assert_eq!(d.process(&vec![0.0; 300 * 2]).len(), 0); // under one frame: held back
-        assert_eq!(d.process(&vec![0.0; 700 * 2]).len(), 2 * frame * 2); // 1000 mono samples: two frames
+        assert_eq!(d.process(&vec![0.0; 300 * 2], 1.0).0.len(), 0); // under one frame: held back
+        assert_eq!(d.process(&vec![0.0; 700 * 2], 1.0).0.len(), 2 * frame * 2); // 1000 mono samples: two frames
         assert_eq!(d.pending.len(), 1000 - 2 * frame);
     }
 
     #[test]
     fn denoiser_keeps_silence_silent() {
-        let output = Denoiser::new().process(&vec![0.0; SAMPLE_RATE as usize * 2]);
+        let (output, _) = Denoiser::new().process(&vec![0.0; SAMPLE_RATE as usize * 2], 1.0);
         assert!(!output.is_empty());
         assert!(output.iter().all(|s| s.abs() < 1e-4));
     }

@@ -225,10 +225,14 @@ impl Encoder {
                     (false, false) => "BGRx",
                     (false, true) => "RGBx",
                 };
+                // `videoscale` reads the two nearest pixels each way: made smaller than half, it skips
+                // some, and thin lines with them. `bilinear2` reads every one.
+                let under_half = s.output.0 * 2 < s.input.0 || s.output.1 * 2 < s.input.1;
+                let method = if under_half { "bilinear2" } else { "bilinear" };
                 let video = launch(&format!(
                     "appsrc name=src is-live=true format=time block=false max-bytes={max} \
                        caps=video/x-raw,format={canvas},width={iw},height={ih},framerate={fps}/1 \
-                     ! videoconvert n-threads=2 ! videoscale ! {caps} \
+                     ! videoconvert n-threads=2 ! videoscale method={method} ! {caps} \
                      ! {h264} ! h264parse ! video/x-h264,stream-format=avc,alignment=au \
                      ! appsink name=sink sync=false",
                     max = iw as u64 * ih as u64 * 4 * (QUEUED_FRAMES + 2),
@@ -1872,6 +1876,51 @@ mod tests {
         assert!(mp4.finish().is_err());
         assert!(finishing.elapsed() < Duration::from_secs(5), "a failed muxer does not wait for its end of stream");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn every_one_pixel_line_survives_recording_at_a_third_of_the_size() {
+        gst::init().unwrap();
+        let (input, output) = ((3840, 2160), (1280, 720));
+        if h264_encoder(h264_candidates(8_000_000, 30), |format, fragment| encodes(format, fragment, output)).is_err() {
+            return;
+        }
+        let settings = EncoderSettings {
+            origin: (0, 0),
+            area: input,
+            input,
+            output,
+            fps: 30,
+            bitrate: 8_000_000,
+            audio_tracks: 0,
+            overlay: None,
+            stretch_16_9: false,
+            red_first: false,
+            gpu: None,
+        };
+        let encoder = Encoder::new(settings, Arc::new(Clock::new()), Arc::default(), Arc::default()).unwrap();
+        // What the encoder is given, after the program's own conversion and scaling.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let pad = by_name::<gst::Element>(&encoder.video, "enc").unwrap().static_pad("sink").unwrap();
+        pad.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
+            if let (Some(buffer), Some(caps)) = (info.buffer(), pad.current_caps()) {
+                let _ = tx.send(gst::Sample::builder().buffer(buffer).caps(&caps).build());
+            }
+            gst::PadProbeReturn::Ok
+        });
+        // White lines one pixel high on black, every 16th row: 135 of them.
+        let mut data = vec![0; 3840 * 2160 * 4];
+        data.as_chunks_mut::<{ 3840 * 4 }>().0.iter_mut().step_by(16).for_each(|row| row.fill(255));
+        encoder.push_handle().push_frame(&FrameRef { data: &data, size: input, stride: 3840 * 4 });
+        let picture = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        use gst_video::VideoFrameExt;
+        let info = gst_video::VideoInfo::from_caps(picture.caps().unwrap()).unwrap();
+        let frame = gst_video::VideoFrameRef::from_buffer_ref_readable(picture.buffer().unwrap(), &info).unwrap();
+        // The first component: brightness (or red, for an encoder that takes RGB), halfway across.
+        let (rows, stride, step) = (frame.comp_data(0).unwrap(), frame.comp_stride(0) as usize, frame.comp_pstride(0) as usize);
+        let seen = |y: usize| rows[y * stride + 640 * step] > 48;
+        let lost = (0..135usize).filter(|n| !((n * 16 / 3).saturating_sub(1)..=n * 16 / 3 + 1).any(seen)).count();
+        assert_eq!(lost, 0, "lines of 135 lost");
     }
 
     #[test]

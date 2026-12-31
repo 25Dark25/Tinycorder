@@ -395,6 +395,10 @@ pub struct App {
     /// What to go back to if nothing is chosen in the portal's dialog, once it was opened.
     #[cfg(target_os = "linux")]
     chosen_before: Option<ChosenBefore>,
+    /// The portal's dialog was cancelled when a recording or the replay buffer opened it: the preview
+    /// does not open it again. The source stays, and the next start asks.
+    #[cfg(target_os = "linux")]
+    dialog_cancelled: bool,
     /// The process of the window last selected, to know its new one by.
     window_owner: Option<u32>,
     /// macOS lists sources in the background: the listing last read, and whether the saved
@@ -565,6 +569,8 @@ impl App {
             source_lost_said: None,
             #[cfg(target_os = "linux")]
             chosen_before: None,
+            #[cfg(target_os = "linux")]
+            dialog_cancelled: false,
             #[cfg(not(target_os = "linux"))]
             display_gone: None,
             #[cfg(not(target_os = "linux"))]
@@ -737,7 +743,7 @@ impl App {
             Some(unfinished) if !unfinished.tried => unfinished.tried = true,
             _ => self.config.recording_finished(&path),
         }
-        let _ = self.config.save();
+        let _ = self.save_settings();
         let ctx = self.ctx.clone();
         self.repairing = Some(thread::spawn(move || {
             let result = crate::mp4::repair(&path);
@@ -772,7 +778,7 @@ impl App {
             }
         }
         // Saved now too: Windows shutting down ends Tinycorder without its exit.
-        let _ = self.config.save();
+        let _ = self.save_settings();
     }
 
     fn is_recording(&self) -> bool {
@@ -824,21 +830,11 @@ impl App {
             self.pick_pending = true;
             return;
         }
-        let saved = self.config.source_label.as_deref().and_then(|label| saved_source(&self.sources, label));
-        match saved.map(|s| (s.id, s.label.clone())) {
-            Some((id, label)) => {
-                self.selected = Some(id);
-                // A window found by its application has another title now: follow_window looks
-                // for that one if the window closes and opens again.
-                self.config.source_label = Some(label);
-                self.config.region = self.config.region.or(self.config.absent_region.take());
-            }
-            None => {
-                self.selected = self.sources.first().map(|s| s.id);
-                // A region belongs to the source it was drawn on, and is kept for it.
-                if let Some(region) = self.config.region.take() {
-                    self.config.absent_region = Some(region);
-                }
+        if !self.try_saved_source() {
+            self.selected = self.sources.first().map(|s| s.id);
+            // A region belongs to the source it was drawn on, and is kept for it.
+            if let Some(region) = self.config.region.take() {
+                self.config.absent_region = Some(region);
             }
         }
     }
@@ -855,11 +851,23 @@ impl App {
         connected(&self.config.system_device, &self.system_devices)
     }
 
+    fn try_saved_source(&mut self) -> bool {
+        let Some(label) = self.config.source_label.as_deref() else { return false };
+        let Some(source) = saved_source(&self.sources, label) else { return false };
+        self.selected = Some(source.id);
+        // A window found by its application has another title now: follow_window looks
+        // for that one if the window closes and opens again.
+        self.config.source_label = Some(source.label.clone());
+        self.config.region = self.config.region.or(self.config.absent_region.take());
+        true
+    }
+
     /// Selects the saved source, in place of the one that stands in for it, if it is there by now.
     fn find_saved_source(&mut self, ctx: &egui::Context) -> bool {
         if !self.on_saved_source() {
-            let label = self.config.source_label.as_deref().unwrap_or_default();
-            if saved_source(&capture::list_sources(), label).is_none() {
+            // Pick from the same list: the window may be gone again at the next listing.
+            self.refresh_source_list();
+            if !self.try_saved_source() {
                 return false;
             }
             self.window_owner = None;
@@ -868,8 +876,10 @@ impl App {
                 (self.display_gone, self.display_id) = (None, None);
             }
             self.texture = None;
-            self.pick_saved_source();
             self.restart_preview(ctx);
+            if !self.on_saved_source() {
+                return false;
+            }
         }
         self.awaits_source = false;
         true
@@ -894,11 +904,14 @@ impl App {
             if (found || self.config.camera_only()) && std::mem::take(&mut self.replay_waits) {
                 self.handle_tray(ctx, Action::ToggleReplay);
             }
-        } else if self.config.app_audio.is_some() && self.is_replaying() && !self.is_recording() {
+        } else if self.config.app_audio.is_some() && self.is_replaying() {
             let (captured, running) = (self.captured_app(), self.running_app());
             if captured.is_some() && running == captured {
                 self.app_seen = self.looked;
-            } else if running.is_some() && (captured.is_none() || self.app_seen.elapsed() >= Duration::from_secs(self.config.replay_seconds.into())) {
+            } else if !self.is_recording() && running.is_some()
+                // It may have closed just before this look, up to one interval after the last sighting.
+                && (captured.is_none() || self.app_seen.elapsed() >= EVERY + Duration::from_secs(self.config.replay_seconds.into()))
+            {
                 self.stop_replay(ctx);
                 self.handle_tray(ctx, Action::ToggleReplay);
             }
@@ -921,7 +934,8 @@ impl App {
             // Not when the dialog was open already: that is no source yet.
             if self.selected != Some(SourceId::Portal) || !capture::choosing() {
                 self.chosen_before = Some(ChosenBefore {
-                    source: self.selected,
+                    // One whose dialog was cancelled would only open it again.
+                    source: self.selected.filter(|&id| id != SourceId::Portal || !self.dialog_cancelled),
                     label: self.config.source_label.clone(),
                     region: self.config.region,
                     absent_region: self.config.absent_region,
@@ -929,6 +943,7 @@ impl App {
                 });
             }
             capture::ask_again(true);
+            self.dialog_cancelled = false;
         }
         self.selected = Some(id);
         (self.window_owner, self.window_gone) = (None, None);
@@ -1057,6 +1072,24 @@ impl App {
         let wanted = system_kind(self.app_audio.as_ref().map(|a| a.kind), self.system_device());
         if self.system.as_ref().is_some_and(|s| s.kind != wanted) {
             self.restart_input(InputKind::System);
+        }
+    }
+
+    /// Goes on with the application's sound in the running session if it was closed and opened again:
+    /// `catch_up` waits until nothing of before is left in the replay buffer, and a recording started
+    /// meanwhile would have none of it.
+    fn follow_app(&mut self) {
+        let running = self.running_app();
+        if running == self.captured_app() {
+            return;
+        }
+        let (Some(pid), Some(app)) = (running, &mut self.app_audio) else { return };
+        app.switch(InputKind::Application(pid));
+        self.app_seen = Instant::now();
+        if let Some(system) = &mut self.system
+            && matches!(system.kind, InputKind::SystemExcept(_))
+        {
+            system.switch(InputKind::SystemExcept(pid));
         }
     }
 
@@ -1230,6 +1263,10 @@ impl App {
         }
         self.window_gone = None;
         let Some(source) = self.selected else { return };
+        #[cfg(target_os = "linux")]
+        if source == SourceId::Portal && self.dialog_cancelled {
+            return;
+        }
         if let SourceId::Window(w) = source {
             self.window_owner = capture::window_owner(w);
         }
@@ -1325,6 +1362,8 @@ impl App {
     /// The selected source cannot be captured (e.g. its window was closed): stop showing
     /// it as the source and drop its last frame from the preview.
     fn source_lost(&mut self, message: String) {
+        // Without the preview there is nowhere to finish the drag or press Escape.
+        (self.picking_region, self.region_drag) = (false, None);
         // The screen or window chosen stays, for when the camera goes over it again.
         if self.config.camera_only() {
             (self.preview, self.texture, self.texture_seq) = (None, None, None);
@@ -1454,6 +1493,7 @@ impl App {
         let shown = shown.filter(|s| self.display_gone.is_some() || Some(&s.text) != gone.as_ref());
         // Push-to-talk has a key after all.
         let shown = shown.filter(|s| self.talk_keyless || s.text != talk_without_a_key());
+        let shown = shown.filter(|s| self.replay_waits || !waiting_for_replay(s));
         let after = (self.is_recording(), self.is_replaying());
         let error = self.status.as_ref().filter(|s| s.error).map(|s| (s.text.clone(), false));
         // Starting a recording clears the message on purpose.
@@ -1588,7 +1628,7 @@ impl App {
         self.status = None;
         // Saved now, so the next start can repair the file if Tinycorder stops while writing it.
         self.config.recording_started(path);
-        let _ = self.config.save();
+        let _ = self.save_settings();
         // The source the replay buffer waited for was found just now, or the camera is recorded in its
         // place, and `catch_up` has not seen it yet.
         if self.replay_waits && (!self.awaits_source || self.config.camera_only()) {
@@ -1598,6 +1638,7 @@ impl App {
 
     fn start_replay(&mut self, ctx: &egui::Context) {
         self.replay_waits = false;
+        self.status.take_if(|s| waiting_for_replay(s));
         if !self.start_session(ctx) {
             return;
         }
@@ -1682,6 +1723,7 @@ impl App {
                 // What is not working is told again: the session goes on without it, and so does
                 // a recording started in it.
                 (self.camera_ended_shown, self.audio_ended_shown) = (false, [false; 3]);
+                self.follow_app();
                 return true;
             }
             RecState::Saving(_) => return false,
@@ -1704,6 +1746,10 @@ impl App {
         // pictures are counted from 0 again, so the one on screen is not taken for its first.
         self.preview = None;
         self.texture_seq = None;
+        #[cfg(target_os = "linux")]
+        {
+            self.dialog_cancelled = false;
+        }
         // A menu left open (the session started from a hotkey) would still change the sources.
         egui::Popup::close_all(ctx);
         // So would a region still being drawn, which would show on the preview but not be in the
@@ -1811,9 +1857,9 @@ impl App {
         }
         *recording = None;
         // The replay buffer keeps the session going: only the file ends.
-        let file = session.shared.outputs.lock().unwrap().take_file();
+        let file = session.shared.outputs.lock().unwrap().stop_file(session.shared.clock.elapsed());
         self.set_status(tr!("Guardando grabación…", "Saving recording…"), None, false);
-        self.spawn_job(ctx, move || match file.map(PendingFile::finish) {
+        self.spawn_job(ctx, move || match file.finish() {
             Some(Ok(path)) => saved(tr!("Grabación guardada: {}", "Recording saved: {}", file_name(&path)), path),
             Some(Err(e)) => failed(tr!("Error al guardar la grabación: {}", "Error saving the recording: {}", e)),
             None => failed(tr!("no se capturó ningún fotograma", "no frames were captured").into()),
@@ -1862,8 +1908,16 @@ impl App {
         }
         // Its dialog was cancelled: not opened again for the preview.
         #[cfg(target_os = "linux")]
-        if stop_error.is_some() && self.selected == Some(SourceId::Portal) && capture::choosing() && !self.go_back(ctx) {
-            (self.selected, self.texture) = (None, None);
+        if let Some(error) = &stop_error
+            && self.selected == Some(SourceId::Portal)
+        {
+            if !capture::choosing() {
+                self.dialog_cancelled = capture::choice_cancelled(error);
+                // Not a last picture that looks like the preview going on.
+                self.texture.take_if(|_| self.dialog_cancelled);
+            } else if !self.go_back(ctx) {
+                (self.selected, self.texture) = (None, None);
+            }
         }
         // The window was closed: the one with its id now, if any, is another.
         #[cfg(target_os = "linux")]
@@ -2280,7 +2334,6 @@ impl App {
             });
         }
 
-        self.repair_recordings();
         let (done, running) = std::mem::take(&mut self.jobs).into_iter().partition(JoinHandle::is_finished);
         self.jobs = running;
         // The recording above, one saved while the replay buffer goes on, a replay or a screenshot.
@@ -2294,6 +2347,8 @@ impl App {
             }
             self.announce(status);
         }
+        // Last: a repair that failed is told only once, and a file saved now must not hide it.
+        self.repair_recordings();
         // After the hotkeys and the tray, as a second press meant to start it would stop it, and after
         // the files saved, which must not hide why it did not start.
         self.start_waiting_recording(ctx);
@@ -2480,7 +2535,7 @@ impl App {
     fn apply_settings(&mut self, new: Config) {
         // The replay buffer was only waiting because of this setting. Before the language changes its text.
         if !new.replay_at_start && std::mem::take(&mut self.replay_waits) {
-            self.status.take_if(|s| s.text == replay_will_start());
+            self.status.take_if(|s| waiting_for_replay(s));
         }
         let old = self.config.clone();
         // Only Settings' fields come from its draft. Hotkeys and completed jobs can change
@@ -2514,8 +2569,11 @@ impl App {
             (old.system_audio, &old.system_device) != (c.system_audio, &c.system_device) || on_other_device(&self.system, self.system_device());
         let mic_changed = (old.mic, &old.mic_device) != (c.mic, &c.mic_device) || on_other_device(&self.mic, connected(&c.mic_device, &self.mic_devices));
         if old.language != c.language {
+            let waiting = self.status.as_ref().is_some_and(waiting_for_replay);
             if let Some(warning) = apply_language(&self.ctx, c.language, crate::platform::sys::ui_fonts(), crate::platform::sys::cjk_font) {
                 self.set_status(warning, None, true);
+            } else if waiting {
+                self.set_status(replay_will_start(), None, false);
             }
             // Source names are translated ("Pantalla 1" / "Display 1").
             let saved = self.on_saved_source();
@@ -2542,7 +2600,7 @@ impl App {
             let ctx = self.ctx.clone();
             self.restart_preview(&ctx);
         }
-        if let Err(e) = self.config.save() {
+        if let Err(e) = self.save_settings() {
             let text = tr!("No se pudieron guardar los ajustes: {}", "Could not save the settings: {}", e);
             self.settings_error = Some(text.clone());
             self.set_status(text, None, true);
@@ -2555,6 +2613,19 @@ impl App {
         }
     }
 
+    fn save_settings(&mut self) -> std::io::Result<()> {
+        self.config.save()?;
+        // A save may have picked up unfinished recordings from another copy of Tinycorder.
+        self.saved_settings = serde_json::to_string(&self.config).unwrap_or_default();
+        // The error is no longer true; another message shown since stays.
+        if let Some(text) = self.settings_error.take()
+            && self.status.as_ref().is_some_and(|status| status.text == text)
+        {
+            self.status = None;
+        }
+        Ok(())
+    }
+
     /// Saves the settings once a second when they changed (a volume, a mute, the region…):
     /// signing out or shutting down Windows ends Tinycorder without its exit, which saved them.
     fn save_changed_settings(&mut self) {
@@ -2563,14 +2634,8 @@ impl App {
         }
         self.settings_checked = Instant::now();
         let Ok(now) = serde_json::to_string(&self.config) else { return };
-        if now != self.saved_settings && self.config.save().is_ok() {
-            self.saved_settings = serde_json::to_string(&self.config).unwrap_or(now);
-            // The error is no longer true; another message shown since stays.
-            if let Some(text) = self.settings_error.take()
-                && self.status.as_ref().is_some_and(|status| status.text == text)
-            {
-                self.status = None;
-            }
+        if now != self.saved_settings {
+            let _ = self.save_settings();
         }
     }
 
@@ -2666,6 +2731,8 @@ impl App {
                 if ui.button(tr!("Salir", "Exit")).clicked() {
                     self.quitting = true;
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                    // While recording it asks first, and the window stays.
+                    ui.close();
                 }
             });
             ui.menu_button(tr!("Ayuda", "Help"), |ui| {
@@ -3009,6 +3076,10 @@ impl App {
                 }
             }
         });
+        // Only a mouse's click closes the menu by itself, not Enter or a screen reader's.
+        if chosen.is_some() {
+            ui.close();
+        }
         chosen
     }
 
@@ -3047,7 +3118,6 @@ impl App {
             }
             if let Some(choice) = menu.and_then(|m| m.inner) {
                 self.add_source(ui.ctx(), choice);
-                ui.close();
             }
         });
     }
@@ -3405,6 +3475,12 @@ impl App {
                 // new one each time that changes.
                 let place = egui::UiBuilder::new().scope_id(egui::Id::unique("status")).layout(Layout::left_to_right(Align::Center));
                 ui.scope_builder(place, |ui| {
+                    #[cfg(windows)]
+                    if self.status.as_ref().is_none_or(|s| !s.error) && self.active_session().is_some_and(|s| s.shared.minimized.load(Ordering::Acquire)) {
+                        let text = tr!("La ventana está minimizada u oculta: muéstrala para grabarla", "The window is minimized or hidden: show it to record it");
+                        announced(&ui.add(egui::Label::new(RichText::new(text).small().color(TEXT_MUTED)).truncate()));
+                        return;
+                    }
                     let Some(status) = &self.status else { return };
                     let color = if status.error { ERROR_TEXT } else { TEXT_MUTED };
                     let Some(file) = status.file.as_ref().filter(|_| !status.error) else {
@@ -3872,7 +3948,7 @@ impl App {
             });
         if skip {
             self.config.skipped_version = Some(release.version.clone());
-            let _ = self.config.save();
+            let _ = self.save_settings();
         }
         #[cfg(windows)]
         if let Some(installer) = start {
@@ -4217,10 +4293,10 @@ impl eframe::App for App {
             self.config.window = self.window_place;
         }
         // Saved first, in case finishing the recording hangs.
-        let _ = self.config.save();
+        let _ = self.save_settings();
         if let Some(path) = finish_on_exit(std::mem::replace(&mut self.rec, RecState::Idle)) {
             self.config.recording_finished(&path);
-            let _ = self.config.save();
+            let _ = self.save_settings();
         }
         for job in self.jobs.drain(..) {
             let _ = job.join();
@@ -5404,6 +5480,37 @@ fn bundled_fonts() -> egui::FontDefinitions {
     fonts
 }
 
+/// A font of the system's that may have a character: the file and the face in it.
+pub type NameFont = Box<dyn Fn(char) -> Option<(egui::epaint::text::Blob, u32)> + Send + Sync>;
+
+/// The face `index` of a system font's file.
+fn font_data(bytes: egui::epaint::text::Blob, index: u32) -> egui::FontData {
+    // fontconfig numbers the styles of a variable font in the upper half (Fedora's Noto is
+    // one): taken as the face in the file, there was none, and Tinycorder closed at every start.
+    let mut data = egui::FontData::from_blob(bytes, index & 0xFFFF);
+    if index >> 16 != 0 {
+        // Such a font starts at its thinnest.
+        data.tweak.coords = egui::epaint::text::VariationCoords::new([(b"wght", 400.0)]);
+    }
+    data
+}
+
+/// Window, program, device and file names come in any script, whatever the interface language.
+/// egui asks each of these, in order, only for a character that no font before has, so none is
+/// opened until a name needs it, and what the fonts above draw stays as it is.
+fn name_providers(fonts: Vec<NameFont>) -> Vec<Arc<dyn egui::FontProvider>> {
+    let provider = |font: NameFont| {
+        Arc::new(move |request: &egui::FallbackRequest<'_>| {
+            let (bytes, index) = font(request.cluster.chars().next()?)?;
+            // egui keeps one face for each name.
+            let name = format!("names {:p} {index}", Arc::as_ptr(&bytes));
+            let family = egui::epaint::text::InsertFontFamily { family: request.family.clone(), priority: egui::epaint::text::FontPriority::Lowest };
+            Some(egui::FontInsert::new(&name, font_data(bytes, index), vec![family]))
+        }) as Arc<dyn egui::FontProvider>
+    };
+    fonts.into_iter().map(provider).collect()
+}
+
 /// Sets the interface language and the fonts it needs. The bundled fonts have no Chinese or
 /// Japanese characters, so those take the system's; without one the text would be empty boxes,
 /// so Tinycorder shows in English and says why.
@@ -5427,19 +5534,13 @@ fn apply_language(
     let font = if language.needs_cjk_font() { cjk_font(language) } else { None };
     let found = font.is_some() || !language.needs_cjk_font();
     if let Some((bytes, index)) = font {
-        // fontconfig numbers the styles of a variable font in the upper half (Fedora's Noto is
-        // one): taken as the face in the file, there was none, and Tinycorder closed at every start.
-        let mut data = egui::FontData::from_blob(bytes, index & 0xFFFF);
-        if index >> 16 != 0 {
-            // Such a font starts at its thinnest.
-            data.tweak.coords = egui::epaint::text::VariationCoords::new([(b"wght", 400.0)]);
-        }
-        fonts.font_data.insert("cjk".into(), Arc::new(data));
+        fonts.font_data.insert("cjk".into(), Arc::new(font_data(bytes, index)));
         for family in fonts.families.values_mut() {
             family.push("cjk".into());
         }
     }
     ctx.set_fonts(fonts);
+    ctx.set_font_providers(name_providers(crate::platform::sys::name_fonts()));
     i18n::set(if found { language } else { Language::English });
     (!found).then(|| format!("No font with {} characters was found, so Tinycorder shows in English.", language.english_name()))
 }
@@ -5817,6 +5918,10 @@ fn talk_without_a_key() -> &'static str {
     tr!("Pulsar para hablar no tiene tecla en el escritorio: el micrófono se oye siempre", "Push-to-Talk has no key on the desktop: the microphone is always heard")
 }
 
+fn waiting_for_replay(status: &Status) -> bool {
+    !status.error && status.file.is_none() && status.text == replay_will_start()
+}
+
 /// What the status bar says while the replay buffer waits for the saved source.
 fn replay_will_start() -> &'static str {
     tr!("El búfer de repetición empezará cuando esté disponible la fuente elegida.", "The replay buffer will start when the chosen source is available.")
@@ -5976,6 +6081,8 @@ mod tests {
             source_lost_said: None,
             #[cfg(target_os = "linux")]
             chosen_before: None,
+            #[cfg(target_os = "linux")]
+            dialog_cancelled: false,
             #[cfg(not(target_os = "linux"))]
             display_gone: None,
             #[cfg(not(target_os = "linux"))]
@@ -6045,6 +6152,22 @@ mod tests {
         app
     }
 
+    /// Window titles and device names are in any script, whatever the interface language.
+    #[cfg(windows)]
+    #[test]
+    fn names_in_other_scripts_are_not_boxes() {
+        let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
+        let ctx = test_context();
+        apply_language(&ctx, Some(Language::English), crate::platform::sys::ui_fonts(), crate::platform::sys::cjk_font);
+        ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
+        for family in [egui::FontFamily::Proportional, egui::FontFamily::Name(TITLE_FONT.into())] {
+            let font = FontId::new(14.0, family);
+            let missing: String = "마메记ไह🎮🔴".chars().filter(|&c| !ctx.fonts_mut(|f| f.has_glyph(&font, c))).collect();
+            assert_eq!(missing, "", "drawn as boxes");
+        }
+        i18n::set(Language::Spanish);
+    }
+
     #[test]
     fn a_selection_on_the_preview_maps_to_source_pixels() {
         // A 200×100 preview of a 1920×960 source.
@@ -6056,6 +6179,19 @@ mod tests {
         // A click without a drag selects nothing.
         let click = Rect::from_min_max(pos2(150.0, 75.0), pos2(150.5, 75.5));
         assert_eq!(region_from_rect(click, canvas, (1920, 960)), None);
+    }
+
+    #[test]
+    fn losing_the_source_cancels_the_drag_but_keeps_the_region() {
+        let mut app = test_app();
+        let region = Some(Region { x: 10, y: 10, width: 640, height: 360 });
+        app.config.region = region;
+        app.selected = Some(SourceId::Window(0));
+        app.picking_region = true;
+        app.region_drag = Some((pos2(10.0, 20.0), pos2(80.0, 90.0)));
+        app.source_lost("closed".into());
+        assert!(!app.picking_region && app.region_drag.is_none(), "still picking without a preview");
+        assert_eq!(app.config.region, region);
     }
 
     #[test]
@@ -6381,6 +6517,50 @@ mod tests {
         let saved = Config::load();
         let _ = std::fs::remove_dir_all(std::env::temp_dir().join(format!("tinycorder-test-{}", std::process::id())));
         assert!(saved.mic_muted && saved.system_volume == 0.25, "not saved");
+    }
+
+    #[test]
+    fn muting_again_after_settings_is_saved() {
+        let _settings = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut app = test_app();
+        app.config.mic_muted = true;
+        app.saved_settings = serde_json::to_string(&app.config).unwrap();
+        app.open_settings();
+        app.handle(&test_context(), Action::ToggleMicMute);
+        let draft = app.settings.take().unwrap().draft;
+        app.apply_settings(draft);
+        let unmuted = !Config::load().mic_muted;
+        app.handle(&test_context(), Action::ToggleMicMute);
+        app.settings_checked -= Duration::from_secs(2);
+        app.save_changed_settings();
+        let muted = Config::load().mic_muted;
+        let _ = std::fs::remove_dir_all(std::env::temp_dir().join(format!("tinycorder-test-{}", std::process::id())));
+        assert!(unmuted && muted, "the last mute was not saved");
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn a_recording_finished_before_the_next_check_leaves_the_repair_list() {
+        let _settings = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
+        let ctx = test_context();
+        let mut app = test_app();
+        app.saved_settings = serde_json::to_string(&app.config).unwrap();
+        let opts = SessionOptions { source: SourceId::Window(0), fps: 30, cursor: false, preview_fps: 5, record: None };
+        app.rec = RecState::Active { session: Session::start(opts, None).unwrap(), mixer: None, recording: None, replay: false };
+        let path = PathBuf::from("rec.mp4");
+        app.record_into(&ctx, Ok(path.clone()));
+        // Other tests may have left a recording of theirs in the list.
+        let listed = || Config::load().unfinished.iter().any(|u| u.path == Path::new("rec.mp4"));
+        let started = listed();
+        let (tx, rx) = mpsc::channel();
+        tx.send(Ok(path)).unwrap();
+        app.rec = RecState::Saving(rx);
+        app.poll(&ctx);
+        app.settings_checked -= Duration::from_secs(2);
+        app.save_changed_settings();
+        let still = listed();
+        let _ = std::fs::remove_dir_all(std::env::temp_dir().join(format!("tinycorder-test-{}", std::process::id())));
+        assert!(started && !still, "still there after the next check");
     }
 
     #[test]
@@ -6815,6 +6995,29 @@ mod tests {
         std::fs::remove_dir_all(&app.config.output_dir).unwrap();
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_cancelled_dialog_is_not_opened_again_for_the_preview() {
+        let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
+        let ctx = test_context();
+        for recording in [Some(Recording), None] {
+            let mut app = test_app();
+            app.selected = Some(SourceId::Portal);
+            let session = Session::ended("se canceló la elección de pantalla o ventana");
+            app.rec = RecState::Active { session, mixer: None, replay: recording.is_none(), recording };
+            let start = Instant::now();
+            while app.is_session_active() || matches!(app.rec, RecState::Saving(_)) {
+                assert!(start.elapsed() < Duration::from_secs(5));
+                app.poll(&ctx);
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(app.preview.is_none(), "asked again");
+            assert_eq!(app.selected, Some(SourceId::Portal), "nothing left to start again");
+            let status = app.status.take().expect("told").text;
+            assert!(status.contains("se canceló la elección"), "{status}");
+        }
+    }
+
     #[test]
     fn a_recording_the_capture_cut_short_says_why_once_saved() {
         let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
@@ -7061,6 +7264,34 @@ mod tests {
         app.catch_up(&test_context());
     }
 
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn starting_replay_keeps_other_messages() {
+        let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut app = test_app();
+        let opts = SessionOptions { source: SourceId::Window(0), fps: 30, cursor: false, preview_fps: 5, record: None };
+        app.rec = RecState::Active { session: Session::start(opts, None).unwrap(), mixer: None, recording: Some(Recording), replay: false };
+        for (text, error) in [("Saved", false), (replay_will_start(), true)] {
+            app.replay_waits = true;
+            app.set_status(text, None, error);
+            app.handle_hotkey(&test_context(), Action::ToggleReplay);
+            assert_eq!(app.status.as_ref().map(|s| s.text.as_str()), Some(text));
+            app.stop_replay(&test_context());
+        }
+    }
+
+    #[test]
+    fn the_saved_window_is_chosen_with_its_region() {
+        let mut app = test_app();
+        let window = Source { id: SourceId::Window(123), label: "Notes in the saved window".into() };
+        let region = Some(Region { x: 10, y: 10, width: 640, height: 360 });
+        app.config.source_label = Some(window.label.clone());
+        app.config.absent_region = region;
+        app.sources = vec![window.clone()];
+        assert!(app.try_saved_source());
+        assert_eq!((app.selected, app.config.region), (Some(window.id), region));
+    }
+
     #[cfg(windows)]
     #[test]
     fn the_replay_buffer_waits_for_the_saved_source_and_records_no_other() {
@@ -7076,10 +7307,70 @@ mod tests {
         let Some(source) = app.sources.first().cloned() else { return eprintln!("skipped, nothing to capture") };
         app.config.source_label = Some(source.label);
         app.selected = None;
+        app.set_status(replay_will_start(), None, false);
         look_now(&mut app);
         assert_eq!((app.selected.is_some(), app.awaits_source, app.replay_waits), (true, false, false));
+        assert!(app.status.as_ref().is_none_or(|s| s.text != replay_will_start()), "still says it will start");
         let Some(status) = &app.status else { return assert!(app.is_replaying(), "not started") };
         eprintln!("skipped, the screen cannot be recorded: {}", status.text);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "needs a desktop to restore the window on"]
+    fn a_recording_waits_for_a_minimized_window() {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        use windows::core::w;
+
+        let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
+        let (ctx, mut app) = (test_context(), test_app());
+        let ((send, receive), (close, closed)) = (mpsc::channel(), mpsc::channel::<()>());
+        let owner = thread::spawn(move || unsafe {
+            let w = CreateWindowExW(WS_EX_NOACTIVATE, w!("STATIC"), w!("recording test"), WS_OVERLAPPEDWINDOW,
+                40, 40, 480, 270, None, None, None, None).unwrap();
+            let _ = SetWindowPos(w, Some(HWND_BOTTOM), 40, 40, 480, 270, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            let _ = ShowWindow(w, SW_SHOWMINNOACTIVE);
+            send.send(w.0 as isize).unwrap();
+            while closed.try_recv() == Err(mpsc::TryRecvError::Empty) {
+                let mut message = MSG::default();
+                while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&message);
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            let _ = DestroyWindow(w);
+        });
+        let window = HWND(receive.recv().unwrap() as *mut _);
+        app.config.system_audio = false;
+        app.config.notifications = false;
+        app.selected = Some(SourceId::Window(window.0 as isize));
+        let file = std::env::temp_dir().join(format!("tinycorder-minimized-{}.mp4", std::process::id()));
+        // Let Windows finish minimizing it before capture asks for its size.
+        thread::sleep(Duration::from_millis(500));
+        assert!(unsafe { IsIconic(window) }.as_bool());
+        app.record_into(&ctx, Ok(file.clone()));
+        let poll = |app: &mut App, seconds| {
+            let start = Instant::now();
+            while !matches!(app.rec, RecState::Idle) && start.elapsed() < Duration::from_secs(seconds) {
+                app.poll(&ctx);
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
+        poll(&mut app, 1);
+        let waiting = read_out(&ctx, |ui| app.status_bar(ui)).iter().any(|(_, text, _)| text.contains("minimizada"));
+        unsafe { let _ = ShowWindowAsync(window, SW_SHOWNOACTIVATE); }
+        poll(&mut app, 3);
+        let recording = app.is_recording();
+        app.stop_recording(&ctx);
+        poll(&mut app, 5);
+        // Windows may never end a capture whose window closes while it runs.
+        app.preview = None;
+        close.send(()).unwrap();
+        owner.join().unwrap();
+        let saved = std::fs::remove_file(file).is_ok();
+        assert!(recording && saved, "{:?}", app.status.map(|s| s.text));
+        assert!(waiting, "nothing said about the minimized window");
     }
 
     #[cfg(windows)]
@@ -7201,6 +7492,32 @@ mod tests {
         child
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn the_replay_buffer_tracks_the_application_while_recording() {
+        let mut app = test_app();
+        app.config.app_audio = Some(std::env::current_exe().unwrap().file_name().unwrap().to_string_lossy().into_owned());
+        app.app_audio = Some(Input::idle(InputKind::Application(std::process::id())));
+        let opts = SessionOptions { source: SourceId::Window(0), fps: 30, cursor: false, preview_fps: 5, record: None };
+        app.rec = RecState::Active { session: Session::start(opts, None).unwrap(), mixer: None, recording: Some(Recording), replay: true };
+        app.app_seen = Instant::now().checked_sub(Duration::from_secs(60)).unwrap();
+        look_now(&mut app);
+        assert_eq!(app.app_seen, app.looked);
+        let Some(opened) = capture::list_audio_apps().into_iter().next() else { return };
+        app.config.app_audio = Some(opened.exe);
+        app.config.replay_seconds = 5;
+        let seen = app.app_seen;
+        app.app_seen -= Duration::from_secs(60);
+        look_now(&mut app);
+        assert!(app.is_recording() && app.is_replaying(), "restarted during the recording");
+        app.app_seen = seen - Duration::from_secs(5);
+        if let RecState::Active { recording, .. } = &mut app.rec {
+            *recording = None;
+        }
+        look_now(&mut app);
+        assert!(app.is_replaying(), "lost the last seconds between looks");
+    }
+
     /// Opens a window: `cargo test keeps_what_the_closed_application_did -- --ignored`.
     #[cfg(windows)]
     #[test]
@@ -7226,13 +7543,42 @@ mod tests {
         look_now(&mut app);
         let after = session(&app);
         // Nothing of the first one is left in the buffer.
-        app.app_seen = Instant::now().checked_sub(Duration::from_secs(app.config.replay_seconds.into())).unwrap();
+        app.app_seen = Instant::now().checked_sub(Duration::from_secs(u64::from(app.config.replay_seconds) + 5)).unwrap();
         look_now(&mut app);
         let captured = app.captured_app();
         second.kill().unwrap();
         second.wait().unwrap();
         assert_eq!(after, before, "its last seconds are lost");
         assert_eq!((app.is_replaying(), captured), (true, Some(second.id())), "its sound is not in the buffer");
+    }
+
+    /// Opens a window: `cargo test a_recording_has_the_sound_of_the_reopened -- --ignored`.
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn a_recording_has_the_sound_of_the_reopened_application_with_the_replay_buffer_on() {
+        let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut app = test_app();
+        app.config.app_audio = Some("powershell.exe".into());
+        let mut first = open_application();
+        app.app_audio = Some(Input::idle(InputKind::Application(first.id())));
+        app.system = Some(Input::idle(InputKind::SystemExcept(first.id())));
+        let read_by_the_mixer = |app: &App| [&app.app_audio, &app.system].map(|i| Arc::as_ptr(&i.as_ref().unwrap().shared));
+        let before = read_by_the_mixer(&app);
+        let opts = SessionOptions { source: SourceId::Window(0), fps: 30, cursor: false, preview_fps: 5, record: None };
+        app.rec = RecState::Active { session: Session::start(opts, None).unwrap(), mixer: None, recording: None, replay: true };
+        first.kill().unwrap();
+        first.wait().unwrap();
+        let mut second = open_application();
+        app.app_seen = Instant::now().checked_sub(Duration::from_secs(60)).unwrap();
+        let started = app.start_session(&test_context());
+        let captured = (app.captured_app(), app.system.as_ref().map(|s| s.kind));
+        second.kill().unwrap();
+        second.wait().unwrap();
+        assert!(started);
+        assert_eq!(captured, (Some(second.id()), Some(InputKind::SystemExcept(second.id()))), "none of its sound");
+        assert_eq!(read_by_the_mixer(&app), before, "not in the session");
+        assert!(app.app_seen.elapsed() < Duration::from_secs(30), "closed again now, the replay buffer would be lost");
     }
 
     #[cfg(windows)]
@@ -7457,6 +7803,22 @@ mod tests {
         app.set_status("disk full", None, true);
         assert!(app.handle_hotkey(&ctx, Action::ToggleMicMute).is_none());
         assert_eq!(app.status.as_ref().unwrap().text, "disk full");
+    }
+
+    #[test]
+    fn a_file_saved_at_the_same_moment_does_not_hide_a_failed_repair() {
+        let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
+        let ctx = test_context();
+        let mut app = test_app();
+        app.config.notifications = false;
+        app.repairing = Some(thread::spawn(|| (PathBuf::from("cut.mp4"), Err(std::io::ErrorKind::InvalidData.into()))));
+        app.spawn_job(&ctx, || saved("shot.png".into(), PathBuf::from("shot.png")));
+        while !app.repairing.as_ref().is_some_and(JoinHandle::is_finished) || !app.jobs.iter().all(JoinHandle::is_finished) {
+            thread::sleep(Duration::from_millis(1));
+        }
+        app.poll(&ctx);
+        let status = app.status.as_ref().unwrap();
+        assert!(status.error, "hidden by: {}", status.text);
     }
 
     #[test]
@@ -8215,6 +8577,8 @@ mod tests {
         let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("tinycorder-recover-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
+        // Another test may have left a recording to repair in the settings, which they all share.
+        let _ = std::fs::remove_file(crate::config::path().unwrap());
         let path = dir.join("cut.mp4");
         // Writing stopped inside the last fragment's data.
         let (mut file, _, _) = crate::mp4::tests::fragmented();
@@ -9171,6 +9535,71 @@ mod tests {
 
     fn settings_on(page: SettingsPage) -> Option<SettingsDialog> {
         Some(SettingsDialog { draft: Config::default(), page, capturing: None })
+    }
+
+    #[test]
+    fn menus_close_once_something_is_chosen_without_the_mouse() {
+        use egui::accesskit::Action;
+        let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
+        i18n::set(Language::English);
+        // As a screen reader chooses, then with Tab and Enter.
+        for keyboard in [false, true] {
+            let ctx = test_context();
+            let mut app = test_app();
+            let frame = eframe::Frame::_new_kittest();
+            ctx.enable_accesskit();
+            app.cameras = vec![camera::CameraDevice { id: "none".to_owned(), name: "A camera".to_owned() }];
+            let added = std::cell::Cell::new(false);
+            let pass = |app: &mut App, events| {
+                read_pass(&ctx, events, |ui| {
+                    app.menu_bar(ui, &frame);
+                    // Only its menu: adding the camera would ask the desktop for it.
+                    let (_, menu) = egui::containers::menu::MenuButton::new("Add").ui(ui, |ui| app.add_source_menu(ui));
+                    added.set(added.get() || menu.and_then(|m| m.inner).is_some());
+                })
+            };
+            let press = |key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+            // Chooses the control `name`, and returns what is shown a few passes later.
+            let choose = |app: &mut App, name: &str| {
+                let mut read = pass(app, vec![]);
+                if keyboard {
+                    let focused = |read: &[(egui::accesskit::NodeId, String, egui::accesskit::Node)]| {
+                        let focus = ctx.memory(|m| m.focused()).map(|id| id.accesskit_id());
+                        read.iter().any(|(id, n, _)| Some(*id) == focus && n == name)
+                    };
+                    for _ in 0..20 {
+                        if focused(&read) {
+                            break;
+                        }
+                        pass(app, vec![press(egui::Key::Tab)]);
+                        read = pass(app, vec![]);
+                    }
+                    assert!(focused(&read), "Tab does not reach {name}");
+                    pass(app, vec![press(egui::Key::Enter)]);
+                } else {
+                    let click = request(&read, Action::Click, name, None);
+                    pass(app, vec![click]);
+                }
+                for _ in 0..3 {
+                    pass(app, vec![]);
+                }
+                pass(app, vec![])
+            };
+            let shown = |read: &[(egui::accesskit::NodeId, String, egui::accesskit::Node)], name: &str| read.iter().any(|(_, n, _)| n == name);
+
+            choose(&mut app, "Add");
+            choose(&mut app, "Video Capture Device");
+            let read = choose(&mut app, "A camera");
+            assert!(added.get(), "nothing chosen");
+            assert!(!shown(&read, "Video Capture Device"), "the Add Source menu is still open (keyboard: {keyboard})");
+
+            // Exit, where closing may then be refused and the window stays.
+            choose(&mut app, "File");
+            let read = choose(&mut app, "Exit");
+            assert!(app.quitting, "nothing chosen");
+            assert!(!shown(&read, "Exit"), "the File menu is still open (keyboard: {keyboard})");
+        }
+        i18n::set(Language::Spanish);
     }
 
     #[test]

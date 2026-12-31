@@ -4,6 +4,7 @@
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -11,6 +12,9 @@ use crate::i18n::tr;
 
 /// Packet times are in 100 ns units, like Media Foundation's.
 pub const TICKS_PER_SECOND: i64 = 10_000_000;
+
+/// How long an AAC packet lasts, 1024 samples.
+const AAC_PACKET: i64 = 1024 * TICKS_PER_SECOND / crate::audio::SAMPLE_RATE as i64;
 
 /// One encoded video frame or block of audio.
 #[derive(Clone, Debug)]
@@ -126,6 +130,8 @@ pub struct Outputs<M: Muxer> {
     /// Audio not yet in the file: from the last second, or since the recording was asked for.
     pending_audio: VecDeque<Packet>,
     replay: Option<Ring>,
+    /// Files stopped while the encoder goes on, which still get what it has from before.
+    stopped: Vec<Rest>,
     video_format: Option<M::Format>,
     audio_format: Option<Audio<M::Format>>,
     /// The encoder should make its next frame a keyframe, for a recording to start on.
@@ -150,6 +156,8 @@ pub struct Outputs<M: Muxer> {
     /// went on: a pause can fall when one track has more written than the others.
     audio_end: Vec<i64>,
     audio_from: Vec<i64>,
+    /// How far the times of each track are ahead of its packets played back to back.
+    audio_drift: Vec<i64>,
     /// What has been written to the file so far: the encoded data, without the MP4 boxes.
     file_bytes: u64,
 }
@@ -161,6 +169,7 @@ impl<M: Muxer> Default for Outputs<M> {
             file: None,
             pending_audio: VecDeque::new(),
             replay: None,
+            stopped: Vec::new(),
             video_format: None,
             audio_format: None,
             keyframe_wanted: false,
@@ -176,6 +185,7 @@ impl<M: Muxer> Default for Outputs<M> {
             file_end: 0,
             audio_end: Vec::new(),
             audio_from: Vec::new(),
+            audio_drift: Vec::new(),
             file_bytes: 0,
         }
     }
@@ -190,6 +200,7 @@ impl<M: Muxer> Outputs<M> {
         (self.paused, self.resuming, self.skipped, self.paused_from, self.resumed_at) = (false, false, 0, 0, 0);
         self.audio_end.clear();
         self.audio_from.clear();
+        self.audio_drift.clear();
         self.file_bytes = 0;
     }
 
@@ -234,7 +245,52 @@ impl<M: Muxer> Outputs<M> {
         self.path.is_some() && self.error.is_some()
     }
 
-    /// Stops recording; the returned file must still be finished (it can take a moment).
+    /// Stops recording while the encoder goes on for the replay buffer, `now` on the recording clock.
+    /// What was recorded until then may still be on its way: finishing the file, on another thread,
+    /// waits for it. Another recording can start meanwhile.
+    pub fn stop_file(&mut self, now: Duration) -> StoppedFile<M> {
+        let goes_on = Self {
+            replay: self.replay.take(),
+            stopped: std::mem::take(&mut self.stopped),
+            video_format: self.video_format.clone(),
+            audio_format: self.audio_format.clone(),
+            // Both may still start at the keyframe this sound waits for.
+            pending_audio: self.pending_audio.clone(),
+            keyframe_wanted: self.keyframe_wanted,
+            encoder_error: self.encoder_error.clone(),
+            ..Self::default()
+        };
+        let file = std::mem::replace(self, goes_on);
+        let (until, (tx, packets)) = ((now.as_nanos() / 100) as i64, mpsc::channel());
+        // Nothing to wait for after an error, or before the encoder's first frame.
+        if file.error.is_none() && file.video_format.is_some() {
+            let tracks = file.audio_format.as_ref().map_or(0, |a| a.tracks as u8);
+            let streams = std::iter::once((true, 0)).chain((0..tracks).map(|track| (false, track))).collect();
+            self.stopped.push(Rest { until, streams, packets: tx, expires: Instant::now() + LAST_PACKETS_WAIT });
+            // The next file starts after this one's last picture.
+            self.file_start = until;
+        }
+        StoppedFile { outputs: file, until, packets }
+    }
+
+    /// Gives `packet` to the files stopped after it was made. Each stream's packets come in order: at
+    /// the first from after the stop, the file has all of that stream.
+    fn give_rest(&mut self, video: bool, packet: &Packet) {
+        self.stopped.retain_mut(|file| {
+            // Its thread waits no longer: a stream that sends nothing more would keep it here.
+            if Instant::now() >= file.expires {
+                return false;
+            }
+            if packet.time < file.until {
+                return file.packets.send((video, packet.clone())).is_ok();
+            }
+            file.streams.retain(|stream| *stream != (video, packet.track));
+            !file.streams.is_empty()
+        });
+    }
+
+    /// Stops recording once the encoder has ended; the returned file must still be finished (it can
+    /// take a moment).
     pub fn take_file(&mut self) -> Option<PendingFile<M>> {
         let path = self.path.take()?;
         (self.paused, self.resuming) = (false, false);
@@ -277,6 +333,7 @@ impl<M: Muxer> Outputs<M> {
     /// A video packet from the encoder; `video_format` is asked for at the first keyframe,
     /// when the encoder knows its codec data.
     pub fn video(&mut self, packet: Packet, video_format: impl FnOnce() -> Result<M::Format, String>) {
+        self.give_rest(true, &packet);
         if packet.key && self.video_format.is_none() {
             match video_format() {
                 Ok(format) => self.video_format = Some(format),
@@ -285,8 +342,10 @@ impl<M: Muxer> Outputs<M> {
                 }
             }
         }
-        // Shown during the pause, so not for the file. The one asked for may be such a frame too.
-        let early = self.resuming && packet.time < self.resumed;
+        // Shown during the pause, or before the stop of the recording before this one, so not for the
+        // file. The one asked for may be such a frame too.
+        let early = (self.resuming && packet.time < self.resumed)
+            || (self.path.is_some() && self.file.is_none() && packet.time < self.file_start);
         self.keyframe_wanted |= early && packet.key;
         // A file that could not be created is not tried again at every keyframe.
         if let (Some(path), None, None, true, false, Some(video)) =
@@ -326,6 +385,7 @@ impl<M: Muxer> Outputs<M> {
 
     pub fn audio(&mut self, packets: Vec<Packet>) {
         for packet in packets {
+            self.give_rest(false, &packet);
             // Audio comes a little after the video of its time: what was made before the pause
             // is recorded even if it comes after it.
             let paused = (self.paused || self.resuming) && packet.time >= self.paused_from;
@@ -365,20 +425,31 @@ impl<M: Muxer> Outputs<M> {
     /// Writes `packet` to the file, if there is one, with the time pauses took out removed.
     /// Audio from the last pause (coming late) is dropped: it would overlap what came after it. So
     /// is audio after the pause that its track already has sound for: the muxer would place it, and
-    /// every later one, after that sound, late for the video.
+    /// every later one, after that sound, late for the video. The packet playing where the file goes
+    /// on may be kept: some players (Edge) play the packets back to back whatever their times say, so
+    /// each track goes on with the packet that keeps the two within half a packet of each other.
     fn write_file(&mut self, video: bool, packet: &Packet) {
         let Some(file) = &self.file else { return };
-        if !video && (self.paused_from..self.resumed_at).contains(&packet.time) {
+        if !video && (self.paused_from..=self.resumed_at - AAC_PACKET).contains(&packet.time) {
             return;
         }
         let time = packet.time - self.skipped;
         if !video {
             let track = usize::from(packet.track);
-            if self.audio_from.get(track).is_some_and(|&from| time <= from) {
-                return;
-            }
             if track >= self.audio_end.len() {
                 self.audio_end.resize(track + 1, i64::MIN);
+                self.audio_drift.resize(track + 1, 0);
+            }
+            // The first since the pause, on a track that had sound before it.
+            if let Some(&from) = self.audio_from.get(track)
+                && from == self.audio_end[track]
+                && from != i64::MIN
+            {
+                let drift = self.audio_drift[track] + time - from - AAC_PACKET;
+                if time <= from || drift < -AAC_PACKET / 2 {
+                    return;
+                }
+                self.audio_drift[track] = drift;
             }
             self.audio_end[track] = self.audio_end[track].max(time);
         }
@@ -445,6 +516,49 @@ impl<M: Muxer> PendingFile<M> {
             // the file is there all the same.
             (Some(e), Some(_)) | (None, Some(Err(e))) => Err(kept_in(e, &self.path)),
         }
+    }
+}
+
+/// How long a stopped file waits for its last packets, which take a few hundredths of a second (or a
+/// second, with the GPU held up): an encoder that stopped answering sends none.
+const LAST_PACKETS_WAIT: Duration = Duration::from_secs(2);
+
+/// What a stopped file still gets: the packets from before `until` (encoder time), until each of
+/// `streams` (video or not, track) has got there.
+struct Rest {
+    until: i64,
+    streams: Vec<(bool, u8)>,
+    packets: Sender<(bool, Packet)>,
+    expires: Instant,
+}
+
+/// A recording that was stopped while the encoder goes on: `packets` ends with its last one.
+pub struct StoppedFile<M: Muxer> {
+    outputs: Outputs<M>,
+    until: i64,
+    packets: Receiver<(bool, Packet)>,
+}
+
+impl<M: Muxer> StoppedFile<M> {
+    /// Writes what comes from before the stop and finishes the file (see `PendingFile::finish`).
+    pub fn finish(mut self) -> Option<Result<PathBuf, String>> {
+        let end = Instant::now() + LAST_PACKETS_WAIT;
+        while let Ok((video, packet)) = self.packets.recv_timeout(end.saturating_duration_since(Instant::now())) {
+            if video {
+                self.outputs.video(packet, || unreachable!("known since before the stop"));
+            } else {
+                self.outputs.audio(vec![packet]);
+            }
+        }
+        // The last picture was on screen until the stop, or the pause the file had ended at.
+        if !self.outputs.paused
+            && !self.outputs.resuming
+            && let Some(file) = &mut self.outputs.file
+            && let Some(last) = file.held.get_mut().unwrap()
+        {
+            last.duration = self.until - self.outputs.skipped - last.time;
+        }
+        self.outputs.take_file().map(PendingFile::finish)
     }
 }
 
@@ -896,6 +1010,72 @@ mod tests {
     }
 
     #[test]
+    fn a_recording_stopped_with_the_replay_buffer_on_has_all_from_before_the_stop() {
+        // The encoder is 8 frames behind, and the sound of the two tracks 2 and 4.
+        let step = TICKS_PER_SECOND / 30;
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let mut outputs = Outputs::<FakeMuxer>::default();
+        outputs.set_audio_format(Some(Audio { format: written.clone(), tracks: 2 }));
+        outputs.set_replay(Some(20));
+        outputs.start_file(PathBuf::from("rec.mp4"));
+        let run = |outputs: &mut Outputs<FakeMuxer>, from: i64, to: i64| {
+            for n in from..to {
+                for (track, late) in [(0, 2), (1, 4)] {
+                    outputs.audio(vec![Packet { track, ..packet((n - late) * step, true) }]);
+                }
+                if n >= 8 {
+                    // The key frame at 55 is from before the stop, but comes after the next one has started.
+                    outputs.video(Packet { duration: step, ..packet((n - 8) * step, [8, 63, 68].contains(&n)) }, || Ok(written.clone()));
+                }
+            }
+        };
+        let taken = |video: bool| -> Vec<i64> { written.lock().unwrap().iter().filter(|w| w.0 == video).map(|w| w.1 / step).collect() };
+        run(&mut outputs, 0, 60);
+        let stopped = outputs.stop_file(at(60));
+        // The next one starts at once, at frame 60, while the first still waits for its end.
+        let first = std::mem::take(&mut *written.lock().unwrap());
+        outputs.start_file(PathBuf::from("next.mp4"));
+        run(&mut outputs, 60, 120);
+        assert!(outputs.stopped.is_empty(), "everything it waited for has come");
+        outputs.take_file().unwrap().finish().unwrap();
+        assert_eq!(taken(true), (0..52).collect::<Vec<_>>(), "the next one");
+        let mut sound = taken(false);
+        sound.sort();
+        assert_eq!(sound, (0..112).map(|n| n / 2).chain([56, 57]).collect::<Vec<_>>(), "its sound");
+        *written.lock().unwrap() = first;
+        assert_eq!(stopped.finish().unwrap().unwrap(), PathBuf::from("rec.mp4"));
+        assert_eq!(taken(true), (0..60).collect::<Vec<_>>(), "all from before the stop, and nothing from after it");
+        sound = taken(false);
+        sound.sort();
+        assert_eq!(sound, (0..120).map(|n| n / 2).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn the_last_picture_of_a_stopped_recording_ends_at_the_stop_or_the_pause() {
+        let step = TICKS_PER_SECOND / 30;
+        for (paused, last) in [(false, step / 2), (true, step)] {
+            let written = Arc::new(Mutex::new(Vec::new()));
+            let mut outputs = Outputs::<Timing>::default();
+            // A track that never sends anything.
+            outputs.set_audio_format(Some(Audio { format: written.clone(), tracks: 1 }));
+            outputs.start_file(PathBuf::from("rec.mp4"));
+            for n in 0..2 {
+                outputs.video(Packet { duration: step, ..packet(n * step, n == 0) }, || Ok(written.clone()));
+            }
+            outputs.set_file_paused(paused, at(1));
+            let stopped = outputs.stop_file(at(1) + at(1) / 2);
+            // The encoder has nothing more for it: it stopped answering, or ended.
+            let goes_on = (!paused).then_some(outputs);
+            stopped.finish().unwrap().unwrap();
+            assert_eq!(*written.lock().unwrap(), [(0, step), (step, last)]);
+            if let Some(mut outputs) = goes_on {
+                outputs.video(packet(2 * step, false), || unreachable!());
+                assert!(outputs.stopped.is_empty(), "nothing is kept for a file that is finished");
+            }
+        }
+    }
+
+    #[test]
     fn a_recording_without_frames_is_an_error() {
         let mut outputs = Outputs::<FakeMuxer>::default();
         outputs.start_file(PathBuf::from("rec.mp4"));
@@ -1022,6 +1202,36 @@ mod tests {
         let times: Vec<i64> = written.lock().unwrap().iter().filter(|(v, _)| !*v).map(|(_, t)| *t / step).collect();
         // Each once and in order, as above.
         assert_eq!(times, (0..31).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn pauses_do_not_move_sound_played_back_to_back() {
+        // At 60 fps, 16 frames last 12 and a half AAC packets: some players (Edge) ignore the odd
+        // step each pause leaves in the times, so the number of packets has to keep up.
+        let ticks = |samples: i64| samples * TICKS_PER_SECOND / 48_000;
+        for first in [0, 12_800] {
+            let written = Arc::new(Mutex::new(Vec::new()));
+            let mut outputs = Outputs::<FakeMuxer>::default();
+            outputs.start_file(PathBuf::from("rec.mp4"));
+            for n in 0..40 {
+                let start = first + n * 25_600;
+                outputs.set_file_paused(false, Duration::ZERO);
+                outputs.video(Packet { duration: ticks(12_800), ..packet(ticks(start), true) }, || Ok(written.clone()));
+                // With the packet playing at the resume, as the mixer never stops.
+                let sound = start / 1024 * 1024;
+                for sample in (sound..start + 12_800).step_by(1024) {
+                    outputs.audio(vec![Packet { duration: ticks(1024), ..packet(ticks(sample), true) }]);
+                }
+                outputs.set_file_paused(true, Duration::ZERO);
+            }
+            let written = written.lock().unwrap();
+            let times: Vec<_> = written.iter().filter(|(v, _)| !*v).map(|(_, t)| *t).collect();
+            assert!(times.len().abs_diff(500) <= 1);
+            for (n, time) in (0..).zip(&times) {
+                let drift = times[0] + ticks(n * 1024) - time;
+                assert!(drift.abs() <= ticks(512) + 100, "packet {n} is off by {drift} ticks");
+            }
+        }
     }
 
     #[test]

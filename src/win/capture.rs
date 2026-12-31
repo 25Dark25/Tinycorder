@@ -42,7 +42,7 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::core::{BOOL, Interface, PCWSTR, PWSTR};
 use windows_capture::window::Window;
 
-use super::duplication::{Duplication, OnFrame, Picture, Screen, device_for, hdr_white};
+use super::duplication::{Duplication, OnFrame, Picture, Screen, create_device, device_for, hdr_white};
 use super::encoder::{Com, Encoder, EncoderSettings, Outputs};
 use super::preview::Shrinker;
 use crate::camera::{CameraFrame, CameraShared};
@@ -210,6 +210,7 @@ pub struct Shared {
     preview_behind: AtomicU64,
     created: Instant,
     pub frames: AtomicU64,
+    pub minimized: AtomicBool,
     /// Drives video and audio timestamps. A pause leaves it running: only the file leaves it out.
     pub clock: Arc<Clock>,
     /// Set once the encoder is pulling samples and the clock has started.
@@ -236,6 +237,7 @@ impl Shared {
             preview_behind: AtomicU64::new(0),
             created: Instant::now(),
             frames: AtomicU64::new(0),
+            minimized: AtomicBool::new(false),
             clock: Arc::new(Clock::new()),
             encoder_ready: Arc::new(AtomicBool::new(false)),
             encoder: Mutex::new(None),
@@ -461,6 +463,22 @@ fn capture_window(window: HWND, options: &WindowOptions, sink: Sink, stop: &Atom
             handler.lock().sink.ended();
             break Ok(());
         }
+        // Open the frame pool only after restore. Otherwise even the first picture after
+        // restore can have the minimized size, and a still window may send no other.
+        if unsafe { IsIconic(window) }.as_bool() {
+            let shared = handler.lock().sink.flags.shared.clone();
+            shared.minimized.store(true, Ordering::Release);
+            if let Some(s) = started.take() {
+                let _ = s.send(thread_id);
+            }
+            let restored = pump(|| !unsafe { IsIconic(window) }.as_bool(), || !window_open(window.0 as isize));
+            shared.minimized.store(false, Ordering::Release);
+            if !restored {
+                handler.lock().sink.ended();
+                break Ok(());
+            }
+            continue;
+        }
         let failed = Arc::new(parking_lot::Mutex::new(None));
         let monitor = monitor_of(window);
         let interval = update_interval(options.fps, monitor);
@@ -493,7 +511,14 @@ fn capture_window(window: HWND, options: &WindowOptions, sink: Sink, stop: &Atom
         let fills = pump(again, || lost().is_some());
         // Set when Windows stopped the capture (the window closed) or a picture could not be used.
         let ended = capture.halt_handle().load(Ordering::Relaxed);
-        capture.stop_capture();
+        // Stopped by Windows while the window is still open and fills its screen: duplicated.
+        let over = ended && !fills && fills_screen(window).is_none_or(|m| !may_duplicate(no_duplication, m));
+        if over || stop.load(Ordering::Acquire) {
+            close_later(capture);
+        } else {
+            // Another capture follows, which this one would disturb.
+            capture.stop_capture();
+        }
         if let Some(e) = failed.lock().take() {
             break Err(e.to_string());
         }
@@ -501,8 +526,7 @@ fn capture_window(window: HWND, options: &WindowOptions, sink: Sink, stop: &Atom
             handler.lock().sink.ended();
             break Err(e.to_string());
         }
-        // Stopped by Windows while the window is still open and fills its screen: duplicated.
-        if ended && !fills && fills_screen(window).is_none_or(|m| !may_duplicate(no_duplication, m)) {
+        if over {
             break Ok(());
         }
     };
@@ -511,6 +535,22 @@ fn capture_window(window: HWND, options: &WindowOptions, sink: Sink, stop: &Atom
     }
     shut_down(&controller);
     result
+}
+
+/// Closes a capture that has ended a moment later, on a thread nobody waits for. Asked just after the
+/// window closed, Windows' capture service may never answer, mostly on a busy PC: the recording went
+/// on without its window, and stopping it froze Tinycorder. With 20 ms it still happened, not with 100.
+fn close_later(capture: GraphicsCaptureApi) {
+    // Its pictures are no longer used.
+    capture.halt_handle().store(true, Ordering::Relaxed);
+    let capture = Com(capture);
+    // Without a thread it is closed here, as it is dropped.
+    let _ = thread::Builder::new().name("capture-close".into()).spawn(move || {
+        let Com(capture) = { capture };
+        super::sys::init_com();
+        thread::sleep(Duration::from_millis(500));
+        capture.stop_capture();
+    });
 }
 
 /// The monitor a window is on, or the nearest.
@@ -775,6 +815,7 @@ impl Sink {
                 let input = if is_region { area } else { crate::config::canvas_size(rec.stretch_16_9, area) };
                 let output = rec.resolution.apply(input);
                 let fps = crate::config::fitting_fps(self.flags.fps, output);
+                let webcam = rec.camera.as_ref().and_then(|camera| crate::camera::first_overlay(camera, input, rec.overlay));
                 let created = Encoder::new(
                     device,
                     EncoderSettings {
@@ -791,8 +832,8 @@ impl Sink {
                     shared.encoder_ready.clone(),
                     shared.outputs.clone(),
                 )?;
-                if let Some(camera) = &rec.camera {
-                    crate::camera::first_overlay(camera, &created);
+                if let Some((rect, pixels)) = webcam {
+                    created.push_overlay(rect, pixels);
                 }
                 *shared.encoder.lock().unwrap() = Some(created);
                 *shared.sizes.lock().unwrap() = Some((input, output));
@@ -1086,7 +1127,7 @@ impl Session {
     pub fn of_camera(camera: Arc<CameraShared>, fps: u32, preview_fps: u32, record: Option<RecordConfig>, repaint: Option<eframe::egui::Context>) -> Result<Self, String> {
         let shared = Arc::new(Shared::new(repaint));
         let awake = record.is_some().then(Awake::new).flatten();
-        let (device, context) = create_d3d_device().map_err(|e| e.to_string())?;
+        let (device, context) = create_device(None).map_err(|e| e.to_string())?;
         // The encoder, the screenshot and the window use the device from other threads.
         let _ = unsafe { context.cast::<ID3D11Multithread>().map_err(|e| e.to_string())?.SetMultithreadProtected(true) };
         let flags = Flags { shared: shared.clone(), record, fps, preview_interval: preview_interval(preview_fps) };
@@ -1441,6 +1482,44 @@ mod tests {
             };
             assert_eq!(session._awake.is_some(), records);
         }
+    }
+
+    /// Keeps the PC busy for half a minute: `cargo test each_window_closed -- --ignored`.
+    #[test]
+    #[ignore = "opens windows and keeps the PC busy; without the fix it fails only now and then"]
+    fn the_capture_ends_with_each_window_closed() {
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, SW_SHOWNOACTIVATE, ShowWindow, WS_EX_NOACTIVATE, WS_POPUP};
+        let until = Instant::now() + Duration::from_secs(30);
+        let busy: Vec<_> = (0..thread::available_parallelism().map_or(4, |n| n.get() * 3 / 4))
+            .map(|_| thread::spawn(move || while Instant::now() < until { std::hint::spin_loop() }))
+            .collect();
+        let mut closed = 0;
+        while Instant::now() < until {
+            let window = unsafe {
+                let window = CreateWindowExW(WS_EX_NOACTIVATE, windows::core::w!("STATIC"), None, WS_POPUP, 0, 0, 200, 100, None, None, None, None).unwrap();
+                let _ = ShowWindow(window, SW_SHOWNOACTIVATE);
+                window
+            };
+            let options = SessionOptions { source: SourceId::Window(window.0 as isize), fps: 30, cursor: false, preview_fps: 5, record: None };
+            let session = Session::start(options, None).unwrap();
+            let started = Instant::now();
+            while session.shared.frames.load(Ordering::Relaxed) == 0 && started.elapsed() < Duration::from_secs(5) {
+                thread::sleep(Duration::from_millis(5));
+            }
+            unsafe { DestroyWindow(window) }.unwrap();
+            let asked = Instant::now();
+            while !session.is_finished() {
+                if asked.elapsed() > Duration::from_secs(5) {
+                    // Dropped, it would wait for ever.
+                    std::mem::forget(session);
+                    panic!("still capturing after its window closed; the {closed} before it ended");
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            closed += 1;
+        }
+        busy.into_iter().for_each(|thread| thread.join().unwrap());
+        assert!(closed > 0);
     }
 
     #[test]
@@ -1888,5 +1967,34 @@ mod tests {
         let size = std::fs::metadata(&path).unwrap().len();
         let _ = std::fs::remove_file(&path);
         assert!(size > 1000, "{size} bytes");
+    }
+
+    /// The webcam alone needs no more of the graphics card than a screen does: Direct3D 10.
+    #[test]
+    fn a_camera_is_captured_on_an_older_graphics_card() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_10_0;
+        let camera = crate::camera::Camera::start_with(
+            |shared, _| {
+                while !shared.stopped() {
+                    shared.deliver(CameraFrame { width: 64, height: 36, bgra: [200, 40, 20, 255].repeat(64 * 36) }, None);
+                    thread::sleep(Duration::from_millis(15));
+                }
+                Ok(())
+            },
+            true,
+            None,
+        );
+        crate::win::duplication::tests::LEVELS.set(Some(&[D3D_FEATURE_LEVEL_10_0]));
+        let session = match Session::of_camera(camera.shared.clone(), 30, 30, None, None) {
+            Ok(session) => session,
+            Err(e) => return eprintln!("skipped, no graphics device: {e}"),
+        };
+        let start = Instant::now();
+        while session.shared.preview.lock().unwrap().is_none() {
+            assert!(start.elapsed() < Duration::from_secs(30), "no preview");
+            thread::sleep(Duration::from_millis(5));
+        }
+        let level = unsafe { session.shared.last_frame.lock().unwrap().as_ref().unwrap().0.device.GetFeatureLevel() };
+        assert_eq!(level, D3D_FEATURE_LEVEL_10_0, "asks for a newer card");
     }
 }

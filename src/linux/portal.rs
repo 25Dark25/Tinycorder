@@ -23,15 +23,29 @@ pub struct Cast {
     pub fd: OwnedFd,
     pub node: u32,
     session: Session<Screencast>,
-    /// The session's `Closed` signal: the desktop ended it (sharing stopped from the desktop,
-    /// the screen or window went away). A portal that crashes ends the stream without it.
-    closed: MessageStream,
+    closed: Closed,
+}
+
+/// The session's `Closed` signal: the desktop ended it (sharing stopped from the desktop, the screen
+/// or window went away). A portal that crashes ends the stream without it.
+struct Closed {
+    signal: MessageStream,
+    /// It comes once, and is asked about again after that.
+    came: bool,
+}
+
+impl Closed {
+    fn came(&mut self) -> bool {
+        // Not an error, nor the end of the signals: that is the session bus gone, not the session.
+        self.came |= matches!(self.signal.next().now_or_never(), Some(Some(Ok(_))));
+        self.came
+    }
 }
 
 impl Cast {
     /// Whether the desktop has ended the session.
     pub fn was_closed(&mut self) -> bool {
-        self.closed.next().now_or_never().is_some()
+        self.closed.came()
     }
 }
 
@@ -68,8 +82,14 @@ async fn select_sources(proxy: &Screencast, session: &Session<Screencast>, curso
     match select(token).await {
         Err(ashpd::Error::Portal(PortalError::InvalidArgument(_))) if token.is_some() => select(None).await?,
         selected => selected?,
-    };
-    Ok(())
+    }
+    // Sway and Hyprland ask the user already here, not in `Start`.
+    .response()
+}
+
+/// The error of a session whose dialog the user cancelled.
+pub fn cancelled() -> &'static str {
+    tr!("se canceló la elección de pantalla o ventana", "choosing a screen or window was cancelled")
 }
 
 /// Another choice was asked for and not made yet: `start` shows the dialog, whatever is remembered.
@@ -99,9 +119,7 @@ pub fn start(cursor: bool) -> Result<Cast, String> {
         Ok::<_, ashpd::Error>((session, closed, fd, node))
     });
     let (session, closed, fd, node) = result.map_err(|e| match e {
-        ashpd::Error::Response(ashpd::desktop::ResponseError::Cancelled) => {
-            tr!("se canceló la elección de pantalla o ventana", "choosing a screen or window was cancelled").to_owned()
-        }
+        ashpd::Error::Response(ashpd::desktop::ResponseError::Cancelled) => cancelled().to_owned(),
         // Cinnamon, MATE and Xfce have none: say so instead of naming the D-Bus interface, and, on
         // X11, where their screens are listed, what works instead.
         ashpd::Error::PortalNotFound(_) if super::x11::session() => {
@@ -113,7 +131,7 @@ pub fn start(cursor: bool) -> Result<Cast, String> {
         e => e.to_string(),
     })?;
     let node = node.ok_or_else(|| tr!("el portal no devolvió ninguna imagen", "the portal returned no stream").to_owned())?;
-    Ok(Cast { fd, node, session, closed })
+    Ok(Cast { fd, node, session, closed: Closed { signal: closed, came: false } })
 }
 
 /// Keeps the token of the choice just made, for the next session. Of another choice (`another`) the
@@ -283,6 +301,33 @@ mod tests {
     }
 
     #[test]
+    fn a_session_the_desktop_closed_stays_closed() {
+        let Some((bus, address)) = own_bus() else { return };
+        let builder = || zbus::connection::Builder::address(address.trim()).unwrap();
+        pollster::block_on(async {
+            let (portal, app) = (builder().build().await.unwrap(), builder().build().await.unwrap());
+            let signal = async || {
+                let rule = MatchRule::builder().msg_type(message::Type::Signal).member("Closed").unwrap().build();
+                Closed { signal: MessageStream::for_match_rule(rule, &app, Some(1)).await.unwrap(), came: false }
+            };
+            let mut closed = signal().await;
+            assert!(!closed.came());
+            portal.emit_signal(None::<&str>, "/session", "org.freedesktop.portal.Session", "Closed", &()).await.unwrap();
+            let sent = std::time::Instant::now();
+            while !closed.came() {
+                assert!(sent.elapsed().as_secs() < 5, "not seen");
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            assert!(closed.came(), "a new session would be started");
+            // The session bus went away: no reason to end a recording.
+            let mut lost = signal().await;
+            drop(bus);
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            assert!(!lost.came() && !lost.came());
+        });
+    }
+
+    #[test]
     fn the_portal_decides_whether_a_token_is_one() {
         type Options = HashMap<String, zvariant::OwnedValue>;
         let Some((_bus, address)) = own_bus() else { return };
@@ -292,7 +337,8 @@ mod tests {
             let portal = builder().name("org.freedesktop.portal.Desktop").unwrap().build().await.unwrap();
             let mut calls = MessageStream::from(&portal).filter_map(async |m| m.ok().filter(|m| m.message_type() == message::Type::MethodCall)).boxed_local();
             let mut tokens = Vec::new();
-            // Takes one token and refuses all others; notes the ones it was given.
+            // Takes one token and refuses all others; notes the ones it was given. Its user cancels
+            // when asked for the pointer too.
             let pretend = async {
                 while let Some(call) = calls.next().await {
                     let header = call.header();
@@ -307,6 +353,7 @@ mod tests {
                     let text = |key: &str| options.get(key).map(|v| String::try_from(v.clone()).unwrap());
                     let sender = header.sender().unwrap();
                     let own = |kind: &str, token: String| format!("/org/freedesktop/portal/desktop/{kind}/{}/{token}", sender[1..].replace('.', "_"));
+                    let answer = u32::from(options.get("cursor_mode").map(|v| u32::try_from(v.clone()).unwrap()) == Some(CursorMode::Embedded as u32));
                     let mut results = HashMap::new();
                     if let Some(token) = text("session_handle_token") {
                         results.insert("session_handle", zvariant::Value::from(own("session", token)));
@@ -320,7 +367,7 @@ mod tests {
                     }
                     let request = OwnedObjectPath::try_from(own("request", text("handle_token").unwrap())).unwrap();
                     portal.reply(&header, &request).await.unwrap();
-                    portal.emit_signal(Some(sender.as_str()), &request, "org.freedesktop.portal.Request", "Response", &(0u32, results)).await.unwrap();
+                    portal.emit_signal(Some(sender.as_str()), &request, "org.freedesktop.portal.Request", "Response", &(answer, results)).await.unwrap();
                 }
             };
             let app = async {
@@ -329,11 +376,14 @@ mod tests {
                     let session = proxy.create_session(CreateSessionOptions::default()).await.unwrap();
                     select_sources(&proxy, &session, CursorMode::Hidden, token).await.unwrap();
                 }
+                let session = proxy.create_session(CreateSessionOptions::default()).await.unwrap();
+                let cancelled = select_sources(&proxy, &session, CursorMode::Embedded, None).await;
+                assert!(matches!(cancelled, Err(ashpd::Error::Response(ashpd::desktop::ResponseError::Cancelled))), "{cancelled:?}");
             };
             futures_util::future::select(std::pin::pin!(pretend), std::pin::pin!(app)).await;
             let given: Vec<_> = tokens.iter().map(Option::as_deref).collect();
             // The one it takes once, and each it refuses followed by none.
-            assert_eq!(given, [Some(new_token), Some("5f1c2b1e-0a4d"), None, Some(""), None, None]);
+            assert_eq!(given, [Some(new_token), Some("5f1c2b1e-0a4d"), None, Some(""), None, None, None]);
         });
     }
 

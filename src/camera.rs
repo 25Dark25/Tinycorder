@@ -182,15 +182,17 @@ pub fn resize(src: &[u8], (sw, sh): (u32, u32), (dw, dh): (u32, u32)) -> Vec<u8>
     out
 }
 
-/// Hands a new `encoder` the camera's newest picture, once, before its first frame. Otherwise
-/// the webcam only came with the camera's next picture, up to 33 ms later at 30 fps, and the
-/// first frames of a recording had no webcam.
-pub(crate) fn first_overlay(camera: &CameraShared, encoder: &crate::platform::encoder::Encoder) {
-    let Some(frame) = camera.latest.lock().unwrap().clone() else { return };
+/// The camera's newest picture, scaled to its place on a `canvas`-sized recording, for a new
+/// encoder to take before its first frame. Otherwise the webcam only came with the camera's next
+/// picture, up to 33 ms later at 30 fps, and the first frames of a recording had no webcam.
+///
+/// Called before the encoder is made, as making it starts the recording's clock: scaling a large
+/// picture after that held back the encoder, and the sound that found none was lost.
+pub(crate) fn first_overlay(camera: &CameraShared, canvas: (u32, u32), place: Option<Place>) -> Option<(PixelRect, Vec<u8>)> {
+    let frame = camera.latest.lock().unwrap().clone()?;
     let size = (frame.width, frame.height);
-    if let Some(rect) = encoder.overlay_rect(size) {
-        encoder.push_overlay(rect, resize(&frame.bgra, size, (rect.2, rect.3)));
-    }
+    let rect = overlay_rect(canvas, size, place?);
+    Some((rect, resize(&frame.bgra, size, (rect.2, rect.3))))
 }
 
 /// `v.round() as u8` for `v` from 0 to 255, without the call to the C library that `round`
