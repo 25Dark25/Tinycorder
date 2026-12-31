@@ -48,6 +48,18 @@ struct Catalog {
     repaint: Option<eframe::egui::Context>,
     /// The windows shown on any Space when a listing was last asked for (see `shown_windows`).
     shown: Vec<isize>,
+    /// Those of the last completed listing, and of the one the interface has read.
+    shown_in_listing: Vec<isize>,
+    shown_when_read: Vec<isize>,
+}
+
+impl Catalog {
+    fn read_sources(&mut self) -> Vec<Source> {
+        // A request for application audio can already see the replacement window while
+        // the interface still has the list from before the old window closed.
+        self.shown_when_read.clone_from(&self.shown_in_listing);
+        self.sources.clone()
+    }
 }
 
 static CATALOG: Mutex<Option<Catalog>> = Mutex::new(None);
@@ -72,6 +84,7 @@ fn refresh_catalog() {
             let shown = with_catalog(|c| c.shown.clone());
             let listing = sck::content(|| false).map(|content| (sources_of(&content, &shown), audio_apps_of(&content, &shown)));
             let (again, repaint) = with_catalog(|c| {
+                c.shown_in_listing = shown;
                 match listing {
                     Ok((sources, apps)) => (c.sources, c.apps, c.error) = (sources, apps, None),
                     Err(e) => (c.sources, c.apps, c.error) = (Vec::new(), Vec::new(), Some(e)),
@@ -114,12 +127,12 @@ pub fn listing() -> (u64, Option<String>) {
 
 /// The displays and windows of the last listing, without asking for a new one.
 pub fn listed_sources() -> Vec<Source> {
-    with_catalog(|c| c.sources.clone())
+    with_catalog(Catalog::read_sources)
 }
 
-/// The windows shown when a listing was last asked for, those it leaves out too.
+/// The windows shown in the listing the interface last read, those it leaves out too.
 pub fn shown_when_listed() -> Vec<isize> {
-    with_catalog(|c| c.shown.clone())
+    with_catalog(|c| c.shown_when_read.clone())
 }
 
 /// The applications of the last listing, without asking for a new one.
@@ -837,6 +850,18 @@ impl Drop for Awake {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_listing_does_not_change_which_windows_were_known() {
+        let mut catalog = Catalog { shown_in_listing: vec![1, 2], ..Catalog::default() };
+        catalog.read_sources();
+        catalog.shown = vec![2, 3];
+        assert_eq!(catalog.shown_when_read, [1, 2], "another listing was asked for");
+        catalog.shown_in_listing = catalog.shown.clone();
+        assert_eq!(catalog.shown_when_read, [1, 2], "it finished but has not been read");
+        catalog.read_sources();
+        assert_eq!(catalog.shown_when_read, [2, 3]);
+    }
 
     #[test]
     fn windows_without_a_title_are_listed_under_their_application_s_name() {
