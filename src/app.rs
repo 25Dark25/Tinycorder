@@ -894,7 +894,7 @@ impl App {
         const EVERY: Duration = Duration::from_secs(5);
         // Settings applies a copy of the config taken when it opened, and an update waits for no session.
         let busy = self.settings.is_some() || self.picking_region || matches!(self.updating, Updating::Downloading(_));
-        if !cfg!(windows) || busy || self.looked.elapsed() < EVERY {
+        if busy || self.looked.elapsed() < EVERY {
             return;
         }
         self.looked = Instant::now();
@@ -7269,7 +7269,7 @@ mod tests {
     }
 
     /// As at the first pass after the time between two looks.
-    #[cfg(windows)]
+    #[cfg(not(target_os = "linux"))]
     fn look_now(app: &mut App) {
         app.looked = Instant::now().checked_sub(Duration::from_secs(5)).unwrap();
         app.catch_up(&test_context());
@@ -7511,6 +7511,27 @@ mod tests {
         let before = session(&app);
         look_now(&mut app);
         assert_eq!(session(&app), before);
+    }
+
+    /// The Finder is always open where there is a desktop.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_replay_buffer_starts_again_with_the_application_opened_after_it() {
+        if capture::audio_app("Finder").is_none() {
+            return eprintln!("skipped, no desktop");
+        }
+        let mut app = test_app();
+        app.config.system_audio = false;
+        app.config.app_audio = Some("Closed".into());
+        // No such window: the buffer does not start again, but the inputs are looked at before.
+        app.selected = Some(SourceId::Window(0));
+        let opts = SessionOptions { source: SourceId::Window(0), fps: 30, cursor: false, preview_fps: 5, record: None };
+        app.rec = RecState::Active { session: Session::start(opts, None).unwrap(), mixer: None, recording: None, replay: true };
+        look_now(&mut app);
+        assert!(app.is_replaying() && app.captured_app().is_none());
+        app.config.app_audio = Some("Finder".into());
+        look_now(&mut app);
+        assert!(app.captured_app().is_some(), "its sound is not in the buffer");
     }
 
     /// An application with a window, that this test opens and closes.
