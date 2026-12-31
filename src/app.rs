@@ -796,8 +796,11 @@ impl App {
 
     /// Before the recording is stopped: without a file there is none to repair at the next start.
     fn forget_empty_recording(&mut self) {
-        let session = self.active_session().filter(|_| self.nothing_recorded());
-        if let Some(path) = session.and_then(|s| s.shared.outputs.lock().unwrap().path().map(Path::to_path_buf)) {
+        let Some(session) = self.active_session().filter(|_| self.nothing_recorded()) else { return };
+        // A picture may have arrived while we waited for the encoder's output lock.
+        let mut outputs = session.shared.outputs.lock().unwrap();
+        if session.shared.frames.load(Ordering::Relaxed) == 0 && let Some(path) = outputs.cancel_unstarted_file() {
+            drop(outputs);
             self.config.recording_finished(&path);
         }
     }
