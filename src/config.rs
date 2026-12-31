@@ -346,8 +346,8 @@ pub struct Config {
     pub minimize_to_tray: bool,
     /// Closing the window hides it to the tray instead of quitting; Exit in the tray's menu quits.
     pub close_to_tray: bool,
-    /// Windows starts Tinycorder at sign-in, in the tray. Windows keeps this, not the file (see
-    /// `sys::starts_with_windows`): only Settings' draft has it.
+    /// Windows starts Tinycorder at sign-in, in the tray, and macOS opens it at login. The system
+    /// keeps this, not the file (see `sys::starts_with_windows`): only Settings' draft has it.
     #[serde(skip)]
     pub start_with_windows: bool,
     /// A desktop notification when a recording, a replay or a screenshot has been saved, or failed.

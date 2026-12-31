@@ -2525,7 +2525,7 @@ impl App {
     fn open_settings(&mut self) {
         self.refresh_devices();
         self.settings = Some(SettingsDialog { draft: self.config.clone(), page: SettingsPage::General, capturing: None });
-        #[cfg(windows)]
+        #[cfg(not(target_os = "linux"))]
         if let Some(dialog) = &mut self.settings {
             dialog.draft.start_with_windows = crate::platform::sys::starts_with_windows();
         }
@@ -2605,7 +2605,7 @@ impl App {
             self.settings_error = Some(text.clone());
             self.set_status(text, None, true);
         }
-        #[cfg(windows)]
+        #[cfg(not(target_os = "linux"))]
         if new.start_with_windows != crate::platform::sys::starts_with_windows()
             && let Err(e) = crate::platform::sys::start_with_windows(new.start_with_windows)
         {
@@ -4026,6 +4026,9 @@ fn settings_page(ui: &mut egui::Ui, dialog: &mut SettingsDialog, system: &[Devic
                     };
                     combo(ui, "language", row, &mut c.language, &options, name, 250.0);
                 });
+                if cfg!(target_os = "macos") {
+                    setting_switch(ui, tr!("Abrir al iniciar sesión", "Open at login"), "", &mut c.start_with_windows);
+                }
                 // The taskbar button can be taken away only there.
                 if cfg!(windows) {
                     setting_switch(ui, tr!("Iniciar con Windows", "Start with Windows"), tr!("En la bandeja del sistema", "In the system tray"), &mut c.start_with_windows);

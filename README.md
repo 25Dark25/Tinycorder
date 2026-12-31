@@ -260,7 +260,7 @@ repaired after a crash.
   versions.
 - **Permissions**: the first capture asks for *Screen Recording* (*System Settings › Privacy &
   Security*); macOS then wants Tinycorder opened again.
-- **Not on macOS yet**: *Stretch to 16:9*, starting with the system or with the replay buffer on,
+- **Not on macOS yet**: *Stretch to 16:9*, starting with the replay buffer on,
   minimizing or closing to the tray, hiding Tinycorder from capture (a
   capture of the whole display shows Tinycorder; capture a window instead, or minimize it),
   push-to-talk on a key alone and the update notice.

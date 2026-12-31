@@ -3,7 +3,9 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::i18n::Language;
+use objc2_service_management::{SMAppService, SMAppServiceStatus};
+
+use crate::i18n::{Language, tr};
 
 /// No native handle is needed on macOS.
 pub fn window_handle(_cc: &eframe::CreationContext<'_>) -> Option<isize> {
@@ -13,6 +15,26 @@ pub fn window_handle(_cc: &eframe::CreationContext<'_>) -> Option<isize> {
 pub fn set_taskbar_button(_window: isize, _visible: bool) {}
 
 pub fn exclude_from_capture(_window: isize, _exclude: bool) {}
+
+/// Whether macOS opens Tinycorder at login: not when it was turned off in System Settings.
+pub fn starts_with_windows() -> bool {
+    unsafe { SMAppService::mainAppService().status() == SMAppServiceStatus::Enabled }
+}
+
+/// Has macOS open Tinycorder at login, or no longer.
+pub fn start_with_windows(on: bool) -> Result<(), String> {
+    let service = unsafe { SMAppService::mainAppService() };
+    let done = unsafe { if on { service.registerAndReturnError() } else { service.unregisterAndReturnError() } };
+    // Turned off in System Settings before, it can only be turned on there.
+    if on && unsafe { service.status() } == SMAppServiceStatus::RequiresApproval {
+        return Err(tr!(
+            "actívalo en Ajustes del Sistema > General > Ítems de inicio",
+            "turn it on in System Settings > General > Login Items"
+        )
+        .to_owned());
+    }
+    done.map_err(|e| e.localizedDescription().to_string())
+}
 
 /// CPU time used by this process so far, in 100 ns units.
 pub fn process_cpu_time() -> Option<u64> {
