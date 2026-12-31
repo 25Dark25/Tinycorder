@@ -8215,6 +8215,8 @@ mod tests {
         let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("tinycorder-recover-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
+        // Another test may have left a recording to repair in the settings, which they all share.
+        let _ = std::fs::remove_file(crate::config::path().unwrap());
         let path = dir.join("cut.mp4");
         // Writing stopped inside the last fragment's data.
         let (mut file, _, _) = crate::mp4::tests::fragmented();
