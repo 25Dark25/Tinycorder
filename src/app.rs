@@ -5790,6 +5790,8 @@ impl KeyWait {
                 if crate::platform::hotkeys::named_after_another(*modifiers, *key, *physical_key) {
                     return None;
                 }
+                #[cfg(target_os = "macos")]
+                let key = &crate::platform::hotkeys::stored_by(*modifiers, *key, *physical_key);
                 hotkeys::format(*modifiers, *key).map(Some)
             }
             egui::Event::Key { key, physical_key, pressed: false, .. } => {
@@ -8871,6 +8873,15 @@ mod tests {
         let event = |key, pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
         assert_eq!(wait.frame(&[event(egui::Key::SuperLeft, true), event(egui::Key::F9, true), event(egui::Key::F9, false), event(egui::Key::SuperLeft, false)], false, false), None);
         assert_eq!(wait.frame(&[event(egui::Key::F9, true)], false, false), Some(Some("F9".into())));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_option_hotkey_is_the_key_pressed_not_the_sign_it_types() {
+        // Option+5 types [ on a German keyboard.
+        let press = |modifiers| egui::Event::Key { key: egui::Key::OpenBracket, physical_key: Some(egui::Key::Num5), pressed: true, repeat: false, modifiers };
+        assert_eq!(KeyWait::default().frame(&[press(egui::Modifiers::ALT)], false, false), Some(Some("Alt+5".into())));
+        assert_eq!(KeyWait::default().frame(&[press(egui::Modifiers::ALT | egui::Modifiers::SHIFT)], false, false), Some(Some("Alt+Shift+5".into())));
     }
 
     #[test]
