@@ -788,6 +788,20 @@ impl App {
         matches!(self.rec, RecState::Active { recording: Some(_), .. })
     }
 
+    /// No picture has come for the recording yet, as of a window hidden from the start (macOS): it has
+    /// no file, and stopped now it leaves none.
+    fn nothing_recorded(&self) -> bool {
+        self.is_recording() && self.active_session().is_some_and(|s| s.shared.frames.load(Ordering::Relaxed) == 0)
+    }
+
+    /// Before the recording is stopped: without a file there is none to repair at the next start.
+    fn forget_empty_recording(&mut self) {
+        let session = self.active_session().filter(|_| self.nothing_recorded());
+        if let Some(path) = session.and_then(|s| s.shared.outputs.lock().unwrap().path().map(Path::to_path_buf)) {
+            self.config.recording_finished(&path);
+        }
+    }
+
     fn is_replaying(&self) -> bool {
         matches!(self.rec, RecState::Active { replay: true, .. })
     }
@@ -1856,6 +1870,7 @@ impl App {
     }
 
     fn stop_recording(&mut self, ctx: &egui::Context) {
+        self.forget_empty_recording();
         let RecState::Active { session, recording, replay, .. } = &mut self.rec else { return };
         if recording.is_none() {
             return;
@@ -1885,6 +1900,7 @@ impl App {
 
     /// Ends capture and encoding, writing out the recording if there is one.
     fn stop_session(&mut self, ctx: &egui::Context, why: StopReason) {
+        self.forget_empty_recording();
         let RecState::Active { session, mixer, recording, replay } = std::mem::replace(&mut self.rec, RecState::Idle) else {
             return;
         };
@@ -3727,7 +3743,9 @@ impl App {
             self.hide_to_tray(ctx);
             return;
         }
-        if self.is_recording() {
+        // The question says that the recording will be saved.
+        let nothing_to_save = cfg!(target_os = "macos") && self.nothing_recorded();
+        if self.is_recording() && !nothing_to_save {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.exit_dialog = true;
             // Minimized or in the tray, the question would not be seen.
@@ -4313,6 +4331,7 @@ impl eframe::App for App {
         if self.window_place.is_some() {
             self.config.window = self.window_place;
         }
+        self.forget_empty_recording();
         // Saved first, in case finishing the recording hangs.
         let _ = self.save_settings();
         if let Some(path) = finish_on_exit(std::mem::replace(&mut self.rec, RecState::Idle)) {
@@ -6596,6 +6615,31 @@ mod tests {
         assert!(started && !still, "still there after the next check");
     }
 
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn a_recording_without_a_picture_is_not_repaired_at_the_next_start() {
+        let _settings = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
+        let ctx = test_context();
+        // Whether it is still to be repaired after `stop`, with `frames` pictures captured.
+        let left = |frames, replay, stop: &dyn Fn(&mut App)| {
+            let mut app = test_app();
+            let opts = SessionOptions { source: SourceId::Window(0), fps: 30, cursor: false, preview_fps: 5, record: None };
+            app.rec = RecState::Active { session: Session::start(opts, None).unwrap(), mixer: None, recording: None, replay };
+            app.record_into(&ctx, Ok(PathBuf::from("empty.mp4")));
+            app.active_session().unwrap().shared.frames.store(frames, Ordering::Relaxed);
+            let listed = |app: &App| app.config.unfinished.iter().any(|u| u.path == Path::new("empty.mp4"));
+            assert!(listed(&app));
+            stop(&mut app);
+            listed(&app)
+        };
+        for replay in [false, true] {
+            assert!(!left(0, replay, &|app| app.stop_recording(&ctx)));
+            assert!(!left(0, replay, &|app| eframe::App::on_exit(app, None)));
+            assert!(left(9, replay, &|app| app.stop_recording(&ctx)), "its file may not be whole yet");
+        }
+        let _ = std::fs::remove_dir_all(std::env::temp_dir().join(format!("tinycorder-test-{}", std::process::id())));
+    }
+
     #[test]
     fn a_failed_background_save_is_retried_without_another_edit() {
         let _settings = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
@@ -8543,6 +8587,25 @@ mod tests {
         app.rec = RecState::Idle;
         assert!(!close(&mut app) && !app.exit_dialog, "nothing left to ask");
         assert!(!app.quitting, "the close button hides the window in the tray again");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_recording_without_a_picture_yet_is_not_asked_about() {
+        let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut app = test_app();
+        let opts = SessionOptions { source: SourceId::Window(0), fps: 30, cursor: false, preview_fps: 5, record: None };
+        app.rec = RecState::Active { session: Session::start(opts, None).unwrap(), mixer: None, recording: Some(Recording), replay: false };
+        let mut asked = |frames| {
+            app.active_session().unwrap().shared.frames.store(frames, Ordering::Relaxed);
+            let mut input = egui::RawInput::default();
+            input.viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
+            let mut output = test_context().run_ui(input, |ui| app.ask_before_exit(ui.ctx()));
+            output.textures_delta.clear(); // no renderer
+            app.exit_dialog
+        };
+        assert!(!asked(0), "nothing would be saved");
+        assert!(asked(9));
     }
 
     /// What a dialog draws, once the first passes have sized it.

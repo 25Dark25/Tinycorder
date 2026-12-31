@@ -224,6 +224,11 @@ impl<M: Muxer> Outputs<M> {
         }
     }
 
+    /// The recording asked for, which may have no file yet.
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
     pub fn file_paused(&self) -> bool {
         self.paused
     }
