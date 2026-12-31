@@ -33,9 +33,13 @@ These are skipped by default, as they need a graphics card, the network or the k
 | `win::mf::a_still_picture_does_not_take_the_whole_bitrate` | A picture that does not change takes less than 70 % of the bitrate after two seconds. | `cargo test --release a_still_picture -- --ignored` |
 | `win::hotkeys::another_key_held_down_is_seen` | Another key held down with push-to-talk's is seen. It presses Left Shift and F24. | `cargo test another_key_held_down -- --ignored` |
 | `app::the_replay_buffer_keeps_what_the_closed_application_did` | An application closed and opened again: the replay buffer keeps its last seconds, and starts again with its sound once they are out of it. It opens a window. | `cargo test keeps_what_the_closed_application_did -- --ignored` |
+| `app::a_recording_has_the_sound_of_the_reopened_application_with_the_replay_buffer_on` | An application closed and opened again with the replay buffer on: a recording started then takes its new process. It opens a window. | `cargo test sound_of_the_reopened -- --ignored` |
+| `app::a_recording_waits_for_a_minimized_window` | A recording of a minimized window says that it waits, begins when the window is back and is saved. It opens a window. | `cargo test waits_for_a_minimized -- --ignored` |
+| `win::capture::the_capture_ends_with_each_window_closed` | One window after another closed for 30 seconds, with the processor busy: the capture ends each time. Without its fix it fails only now and then. | `cargo test each_window_closed -- --ignored` |
 | `linux::x11::a_window_is_read_behind_others_resized_minimized_and_until_closed` | A window on X11: behind another, resized, with a shadow of its own, minimized and closed. It needs an X server without a window manager. | `xvfb-run cargo test until_closed -- --ignored` |
 | `linux::audio::desktop_audio_follows_the_default_output_and_is_never_the_microphone` | Another default output, and one that is unplugged: desktop audio goes on with the new one. It needs a sound server and `pactl`, and changes the default devices. | `cargo test follows_the_default_output -- --ignored` |
 | `linux::audio::without_a_microphone_desktop_audio_does_not_take_its_place` | The only microphone unplugged and plugged in again: silence and an error meanwhile. It needs the same. | `cargo test does_not_take_its_place -- --ignored` |
+| `linux::audio::looking_for_devices_leaves_no_memory_mapped` | Ten looks for audio devices leave no more memory mapped than one. It needs a sound server. | `cargo test leaves_no_memory_mapped -- --ignored` |
 | `update::the_latest_installer_is_downloaded_and_checked` | The latest release's installer is downloaded and matches its SHA-256; with a wrong one it is refused. | `cargo test the_latest_installer -- --ignored` |
 | `camera::resize_speed`, `capture::preview_downscale_speed` | How long scaling the webcam and the preview takes. | `cargo test --release _speed -- --ignored --nocapture` |
 
@@ -43,6 +47,22 @@ These are skipped by default, as they need a graphics card, the network or the k
 
 Capture and encoding need a GPU and a desktop session, which CI runners do not have, so they were
 checked on real machines. What was checked, and what was not:
+
+2026-12-31, the picture made half as big for the encoder on Windows 11, at 60 fps: with Tinycorder's own
+shader, as it is done now, and with the driver's video processor, as before. Only that step, without a
+recording; share of the graphics card's time and memory taken:
+
+| | Video processor | Shader |
+|---|---|---|
+| Intel UHD, 4K to 1080p | 29.8 %; 94 MB | 17.6 %; 21 MB |
+| Intel UHD, 1440p to 720p | 20.6 %; 54 MB | 10.2 %; 13 MB |
+| GeForce RTX 4060 Laptop, both sizes | 1.2 % or less | Too little to measure |
+
+The same day, a window captured again right after its capture was stopped, 8 times: the first picture
+came after 38 to 59 ms, against 68 to 96 ms when the first capture was closed at once, with as many
+pictures and no gap. RNNoise's suppression of a soft, steady noise like a fan's, simulated: 15 dB in the
+first 100 ms and 40 dB after half a second when it starts afresh, and 56 dB once it knows the noise, as
+it now does when a recording starts. Not verified: a real microphone.
 
 2026-12-30, desktop audio with PulseAudio 16.1 instead of PipeWire, Linux Mint 22.3 in a virtual
 machine, with outputs that go nowhere, a tone as the music and another as the microphone, which was not
