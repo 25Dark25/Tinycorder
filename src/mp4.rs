@@ -362,12 +362,15 @@ fn read_fragment(moof: &[u8], start: u64, end: u64, tracks: &mut [Track]) -> io:
             None => data_end,
         };
         let d = track.defaults;
-        let defaults = Defaults {
+        let mut defaults = Defaults {
             description: field(flags & 0x2 != 0, false)?.map_or(d.description, |v| v as u32),
             duration: field(flags & 0x8 != 0, false)?.map_or(d.duration, |v| v as u32),
             size: field(flags & 0x10 != 0, false)?.map_or(d.size, |v| v as u32),
             flags: field(flags & 0x20 != 0, false)?.map_or(d.flags, |v| v as u32),
         };
+        let (size_missing, duration_missing) =
+            (flags & 0x10 == 0 && defaults.size == 0, flags & 0x8 == 0 && defaults.duration == 0);
+        let first = track.samples.len();
         let mut position = base;
         for node in &traf {
             let Node::Leaf(kind, trun) = node else { continue };
@@ -417,6 +420,16 @@ fn read_fragment(moof: &[u8], start: u64, end: u64, tracks: &mut [Track]) -> io:
                 let sample_flags = if i == 0 { first_flags.unwrap_or(sample_flags) } else { sample_flags };
                 let offset = if signed { i64::from(offset as i32) } else { i64::from(offset) };
                 track.samples.push(Sample { size, duration, sync: is_sync(sample_flags), offset });
+                // GStreamer 1.20 leaves out a size or duration that is the same as that of the fragment's
+                // first sample, and does not always say that it is the default.
+                if track.samples.len() == first + 1 {
+                    if size_missing {
+                        defaults.size = size;
+                    }
+                    if duration_missing {
+                        defaults.duration = duration;
+                    }
+                }
                 position = position.checked_add(u64::from(size)).filter(|&p| p <= end).ok_or_else(past_end)?;
             }
             if count > 0 {
@@ -1197,6 +1210,26 @@ pub(crate) mod tests {
         let wide = [&be(&[1])[..], &init[4..8], &(init.len() as u64 + 8).to_be_bytes(), &init[8..]].concat();
         let (file, video, audio) = fragmented_with(wide, &[]);
         assert_regular(&converted(file, false).unwrap(), &video, &audio);
+    }
+
+    #[test]
+    fn sizes_and_durations_gstreamer_1_20_left_out_are_those_of_the_first_sample() {
+        // As it writes them: a box per sample, and in the third one only what differs from the first.
+        let first = Sample { size: 40, duration: 1024, sync: true, offset: 0 };
+        let sound = [first, Sample { size: 50, duration: 1030, ..first }, first];
+        let trun = |s: &Sample, flags: u32, at: &[u32]| {
+            let given = [(0x100, s.duration), (0x200, s.size)].into_iter().filter(|(flag, _)| flags & flag != 0);
+            full(b"trun", 0, flags, &be(&[&[1][..], at, &given.map(|(_, value)| value).collect::<Vec<_>>()].concat()))
+        };
+        let moof = |data: u32| {
+            let truns = [trun(&sound[0], 0x301, &[data]), trun(&sound[1], 0x300, &[]), trun(&sound[2], 0, &[])].concat();
+            bx(b"moof", &[full(b"mfhd", 0, 0, &be(&[1])), bx(b"traf", &[full(b"tfhd", 0, 0, &be(&[2])), truns].concat())].concat())
+        };
+        let data: Vec<u8> = sound.iter().enumerate().flat_map(|(n, s)| content(2, n, s.size)).collect();
+        let mut file = [bx(b"ftyp", b"mp42\0\0\0\0mp41isom"), init_moov()].concat();
+        file.extend(moof(moof(0).len() as u32 + 8));
+        file.extend(bx(b"mdat", &data));
+        assert_regular(&converted(file, false).unwrap(), &[], &sound);
     }
 
     #[test]
