@@ -48,6 +48,47 @@ These are skipped by default, as they need a graphics card, the network or the k
 Capture and encoding need a GPU and a desktop session, which CI runners do not have, so they were
 checked on real machines. What was checked, and what was not:
 
+2026-12-31, a release build of version 1.5.1, Windows 11, Intel UHD with Quick Sync, 1920x1080 at
+144 Hz. Its installer run, with its windows, over the published 1.5.0; the 39 settings were the same
+afterwards, and the new version was open:
+
+| 1.5.0 was | Result |
+|---|---|
+| Open | Closed by itself, 1.5.1 installed 4 s after *Install* |
+| In the system tray | The same, 3.8 s |
+| Recording | It asked first. After *Exit* the video is whole, 16.7 s without gaps |
+
+Resource use against 1.5.0, portable copies with the settings of a new installation and a window
+changing colour on the screen, 7 runs each in turn. CPU in millions of cycles a second:
+
+| | 1.5.0 | 1.5.1 |
+|---|---|---|
+| Window open | 100 on average (82 to 118); 93-95 MB | 84 on average (80 to 88); 94-95 MB |
+| Recording at 60 fps | 459 on average (368 to 520); 215-221 MB | 394 on average (344 to 471); 213-221 MB |
+| Minimized | 8 to 19; 58-60 MB | 7 to 9; 59-61 MB |
+| `tinycorder.exe` | 8,548,352 bytes | 8,612,864 bytes |
+
+No recording had gaps, nor had the self-tests, one of them with a pause, the replay buffer and a region.
+The same done by hotkey in both versions:
+
+| What was tried | 1.5.0 | 1.5.1 |
+|---|---|---|
+| Starting with a damaged settings file | Not a word | It says so; the file is kept |
+| Starting with an interrupted recording that cannot be repaired | Not a word | It says which one and why |
+| A window with Korean, Chinese, Japanese, Thai and Hindi and an emoji in its name | Empty boxes | Its name |
+| Recording a minimized window, then shown, 4 times each | It does not say what it waits for. 3 whole videos, and one of 146x28 pixels, the size of the minimized window | It says that the window is minimized. 4 whole videos |
+| Closing the window being recorded | Saved | Saved |
+| A window smaller than the region chosen on it | It asks for another region | The same |
+| *Stretch to 16:9* at 720p, a window of odd size | 1280x720 | 1280x720 |
+
+The Flatpak of both versions on Linux Mint 22.3 with Cinnamon (X11) in a virtual machine: a screen and
+a window recorded. A recording renamed while it was made ended with an error in 1.5.0 and whole in
+1.5.1. Killed after 9 s with the screen still, 3 times each: 4.6 to 6.7 s of video are left with 1.5.0
+and 6.0 to 7.1 s with 1.5.1.
+
+Not verified: GNOME, KDE Plasma, Sway or any other Wayland desktop, an AMD encoder, a real graphics
+card of Direct3D 10, a real microphone with noise suppression, *Update now* to this version.
+
 2026-12-31, the picture made half as big for the encoder on Windows 11, at 60 fps: with Tinycorder's own
 shader, as it is done now, and with the driver's video processor, as before. Only that step, without a
 recording; share of the graphics card's time and memory taken:

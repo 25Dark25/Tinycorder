@@ -65,7 +65,7 @@ On Windows, recording 1080p60 with audio takes about 200 MB of memory and 1.5 % 
 
 ## Requirements
 
-> **Status: stable (1.5.0).** Tested on one Windows 11 laptop and three Linux desktops;
+> **Status: stable (1.5.1).** Tested on one Windows 11 laptop and three Linux desktops;
 > [docs/TESTING.md](docs/TESTING.md) says what was and was not verified. It has not had any security
 > audit or independent code review. Most of the code was written with an AI coding assistant (Claude
 > Code) and then built and tested as described there.
@@ -340,11 +340,10 @@ of the interface.
 ### Linux
 
 - With no network access, the Flatpak has no update notice of its own: `flatpak update`, or a
-  software centre that updates Flatpaks, does it. It also turns Obs Lite 1.2.0, this application's
-  former name, into Tinycorder, with Flatpak 1.16 or later. An older Flatpak, such as the one in Ubuntu
-  24.04 and Linux Mint 22, removes Obs Lite and does not install Tinycorder: install it yourself. An
-  older Obs Lite is not updated: uninstall it and install Tinycorder. In both cases, to keep the
-  settings, run this before you open Tinycorder:
+  software centre that updates Flatpaks, does it.
+- Obs Lite, this application's former name, is not updated to Tinycorder: `flatpak update` says so for
+  Obs Lite 1.2.0 and leaves it as it is. Uninstall it and install Tinycorder. To keep the settings, run
+  this before you open Tinycorder:
   `cp -r ~/.var/app/io.github._25Dark25.ObsLite ~/.var/app/io.github._25Dark25.Tinycorder`
 - A folder outside *Videos* can only be chosen with *Browse*, which grants access to it.
 - Cinnamon, MATE and Xfce (Linux Mint and others) have no portals for screen sharing or global
@@ -373,14 +372,14 @@ A7FC EDEA D7E6 C343 7312  284A 442D A687 E0FF 73EE
 2. Verify the signature of the zip (or, the same way, of the `.msi` or the `.flatpak`):
 
    ```sh
-   gpg --verify tinycorder-1.5.0-portable-windows-x64.zip.asc tinycorder-1.5.0-portable-windows-x64.zip
+   gpg --verify tinycorder-1.5.1-portable-windows-x64.zip.asc tinycorder-1.5.1-portable-windows-x64.zip
    ```
 
    The output must say `Good signature` and show the fingerprint above.
 
 3. Optionally, compare the file's SHA-256 with the one in the release notes:
-   `sha256sum tinycorder-1.5.0-portable-windows-x64.zip`, or on Windows
-   `Get-FileHash tinycorder-1.5.0-portable-windows-x64.zip -Algorithm SHA256`.
+   `sha256sum tinycorder-1.5.1-portable-windows-x64.zip`, or on Windows
+   `Get-FileHash tinycorder-1.5.1-portable-windows-x64.zip -Algorithm SHA256`.
 
 Releases after 0.8.0 also have a build provenance attestation from GitHub for each file. It shows
 that the file was built by this repository's *Release build* workflow, and from which commit. With

@@ -49,6 +49,11 @@
     <control>keyboard</control>
   </supports>
   <releases>
+    <release version="1.5.1" date="2026-12-31">
+      <description>
+        <p>A version of fixes. On GNOME a window is recorded at its own size, without a black area around it, and a recording ends when sharing is stopped or its window is closed. Names of windows and devices in Korean, Chinese, Japanese and other scripts can be read. A quick tap of a hotkey is no longer lost, nor are the last moments of sound of a recording.</p>
+      </description>
+    </release>
     <release version="1.5.0" date="2026-12-30">
       <description>
         <p>On X11 desktops, such as Cinnamon, MATE and Xfce, a single window can be recorded, also with others in front of it. The screen no longer turns off during a recording. On desktops with a recent xdg-desktop-portal, the chosen screen or window is remembered again. Nothing shown during a pause is left in the recording.</p>
