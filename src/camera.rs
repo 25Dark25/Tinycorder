@@ -475,6 +475,7 @@ mod tests {
                 allowed,
                 None,
             );
+            wait_for(|| camera.shared.ended());
             thread::sleep(RETRY * 3);
             assert!(camera.shared.ended() && times.load(Ordering::Relaxed) == 1, "opened again with nothing recording it");
             let drawn = Arc::new(AtomicU64::new(0));
