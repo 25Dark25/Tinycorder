@@ -1,0 +1,2 @@
+NSCameraUsageDescription = "Tinycorder zeigt deine Webcam in der Vorschau und in Aufnahmen, wenn du sie als Quelle hinzufügst.";
+NSMicrophoneUsageDescription = "Tinycorder nimmt dein Mikrofon zusammen mit dem Bildschirm auf.";
