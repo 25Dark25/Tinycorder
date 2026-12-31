@@ -1325,6 +1325,8 @@ impl App {
     /// The selected source cannot be captured (e.g. its window was closed): stop showing
     /// it as the source and drop its last frame from the preview.
     fn source_lost(&mut self, message: String) {
+        // Without the preview there is nowhere to finish the drag or press Escape.
+        (self.picking_region, self.region_drag) = (false, None);
         // The screen or window chosen stays, for when the camera goes over it again.
         if self.config.camera_only() {
             (self.preview, self.texture, self.texture_seq) = (None, None, None);
@@ -6056,6 +6058,19 @@ mod tests {
         // A click without a drag selects nothing.
         let click = Rect::from_min_max(pos2(150.0, 75.0), pos2(150.5, 75.5));
         assert_eq!(region_from_rect(click, canvas, (1920, 960)), None);
+    }
+
+    #[test]
+    fn losing_the_source_cancels_the_drag_but_keeps_the_region() {
+        let mut app = test_app();
+        let region = Some(Region { x: 10, y: 10, width: 640, height: 360 });
+        app.config.region = region;
+        app.selected = Some(SourceId::Window(0));
+        app.picking_region = true;
+        app.region_drag = Some((pos2(10.0, 20.0), pos2(80.0, 90.0)));
+        app.source_lost("closed".into());
+        assert!(!app.picking_region && app.region_drag.is_none(), "still picking without a preview");
+        assert_eq!(app.config.region, region);
     }
 
     #[test]
