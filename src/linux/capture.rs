@@ -5,6 +5,7 @@
 
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -27,6 +28,9 @@ type Size = (u32, u32);
 
 /// How long a capture taking frames on the GPU waits for the first before taking them in memory.
 const NO_GPU_FRAMES: Duration = Duration::from_secs(3);
+
+/// How long a capture may take to start before it is started again. It takes well under a second.
+const SLOW_START: Duration = Duration::from_secs(3);
 
 /// How long an X11 monitor may be missing: while its resolution changes it is for a moment.
 const MONITOR_GONE: Duration = Duration::from_secs(5);
@@ -667,7 +671,11 @@ fn take_frames(pipeline: &gst::Pipeline, handler: &mut Handler, stop: &AtomicBoo
             _ => gst::PadProbeReturn::Ok,
         });
     }
-    super::encoder::play(pipeline)?;
+    if !start(pipeline, stop, SLOW_START)? {
+        // The same stream again, so without the portal's dialog.
+        let _ = pipeline.set_state(gst::State::Null);
+        start(pipeline, stop, Duration::MAX)?;
+    }
     let bus = pipeline.bus().ok_or("no bus")?;
     let started = Instant::now();
     let shared = handler.shared.clone();
@@ -714,6 +722,52 @@ fn take_frames(pipeline: &gst::Pipeline, handler: &mut Handler, stop: &AtomicBoo
         }
     }
     Ok(())
+}
+
+/// Starts a capture pipeline; false if it was given up after `patience`. Now and then pipewiresrc misses
+/// that its stream has started and waits 30 seconds for it: stopping froze the window until then, and
+/// a recording lacked its beginning. A flush ends that wait.
+fn start(pipeline: &gst::Pipeline, stop: &AtomicBool, patience: Duration) -> Result<bool, String> {
+    let given_up = &AtomicBool::new(false);
+    let result = thread::scope(|s| {
+        let (starting, started) = mpsc::channel::<()>();
+        s.spawn(move || {
+            let since = Instant::now();
+            while started.recv_timeout(Duration::from_millis(50)) == Err(RecvTimeoutError::Timeout) {
+                if stop.load(Ordering::Acquire) || since.elapsed() > patience {
+                    given_up.store(true, Ordering::Release);
+                    flush(pipeline);
+                }
+            }
+        });
+        // Only as far as paused, where the source waits: flushed on its way on to playing, pipewiresrc
+        // 1.6 before 1.6.9 keeps its loop locked, and stopping it never ends.
+        let result = pipeline.set_state(gst::State::Paused);
+        drop(starting);
+        result
+    });
+    match result {
+        // Nothing failed, and the caller looks at `stop` next.
+        _ if stop.load(Ordering::Acquire) => Ok(true),
+        // Also when it started just then: flushed, it sends nothing.
+        _ if given_up.load(Ordering::Acquire) => Ok(false),
+        result => result
+            .and_then(|_| pipeline.set_state(gst::State::Playing))
+            .map(|_| true)
+            .map_err(|e| super::encoder::posted_error(pipeline).unwrap_or_else(|| e.to_string())),
+    }
+}
+
+/// Has the source of a pipeline that is starting stop waiting. Asked at its pad: the element itself is
+/// locked until it has started. Before its thread runs it is not waiting yet, and the flush would be
+/// forgotten.
+fn flush(pipeline: &gst::Pipeline) {
+    if let Ok(Some(source)) = pipeline.iterate_sources().next()
+        && let Some(pad) = source.static_pad("src")
+        && pad.task_state() == gst::TaskState::Started
+    {
+        pad.send_event(gst::event::FlushStart::new());
+    }
 }
 
 /// When the next frame may be taken, after one that was `due` was taken `now`: on the beat, so that
@@ -769,6 +823,64 @@ mod tests {
         // One that is empty, or not inside the frame, says nothing.
         for crop in [(0, 0, 0, 0), (6, 0, 3, 2), (0, 0, 8, 4)] {
             assert_eq!(visible(&sample(crop)), Some((0, 0, 8, 4)));
+        }
+    }
+
+    #[test]
+    fn a_capture_that_hangs_as_it_starts_is_stopped_or_started_again() {
+        gst::init().unwrap();
+        // Hanging at every start until it is stopped, or only at the first.
+        for (stopped, hangs) in [(true, usize::MAX), (false, 1)] {
+            let pipeline = gst::parse::launch("appsrc name=src is-live=true format=time do-timestamp=true ! appsink name=sink sync=false")
+                .unwrap()
+                .downcast::<gst::Pipeline>()
+                .unwrap();
+            let src = pipeline.by_name("src").unwrap().downcast::<gst_app::AppSrc>().unwrap();
+            src.set_caps(Some(&gst::Caps::builder("video/x-raw").field("format", "BGRx").field("width", 8i32).field("height", 8i32).build()));
+            // As pipewiresrc: it waits in its start for 30 seconds, or until it is flushed.
+            let (starts, flushes, waited) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)));
+            src.static_pad("src").unwrap().add_probe(gst::PadProbeType::EVENT_FLUSH, {
+                let flushes = flushes.clone();
+                move |_, _| {
+                    flushes.fetch_add(1, Ordering::SeqCst);
+                    gst::PadProbeReturn::Ok
+                }
+            });
+            pipeline.bus().unwrap().set_sync_handler({
+                let (starts, waited, src) = (starts.clone(), waited.clone(), src.clone());
+                move |_, message| {
+                    if let gst::MessageView::StateChanged(change) = message.view()
+                        && message.src() == Some(src.upcast_ref())
+                        && (change.old(), change.current()) == (gst::State::Ready, gst::State::Paused)
+                    {
+                        let (start, since) = (starts.fetch_add(1, Ordering::SeqCst), Instant::now());
+                        while start < hangs && flushes.load(Ordering::SeqCst) <= start && !waited.load(Ordering::SeqCst) {
+                            waited.store(since.elapsed() > Duration::from_secs(30), Ordering::SeqCst);
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                    }
+                    gst::BusSyncReply::Pass
+                }
+            });
+            let (shared, stop) = (Arc::new(Shared::new(None)), Arc::new(AtomicBool::new(false)));
+            let mut handler = Handler::new(shared.clone(), None, 30, 0);
+            let thread = thread::spawn({
+                let stop = stop.clone();
+                move || {
+                    let result = take_frames(&pipeline, &mut handler, &stop, false);
+                    let _ = pipeline.set_state(gst::State::Null);
+                    *handler.shared.error.lock().unwrap() = result.err();
+                }
+            });
+            let session = Session { shared: shared.clone(), thread: Some(thread), stop, asking: Arc::default() };
+            let (since, frames) = (Instant::now(), || shared.frames.load(Ordering::SeqCst));
+            while if stopped { starts.load(Ordering::SeqCst) == 0 } else { frames() == 0 } && since.elapsed() < Duration::from_secs(60) {
+                let _ = src.push_buffer(gst::Buffer::from_mut_slice(vec![0u8; 8 * 8 * 4]));
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(session.stop().1, None);
+            assert!(!waited.load(Ordering::SeqCst), "it was waited for until it gave up by itself");
+            assert!(stopped || frames() > 0, "no pictures after it was started again");
         }
     }
 
