@@ -324,15 +324,15 @@ struct Denoiser {
     pending: Vec<f32>,
     /// The volume of each mono sample not given back yet, in order.
     gains: VecDeque<f32>,
-    /// RNNoise's first frame contains artifacts; it is replaced by silence.
-    first: bool,
+    /// How many of the next frames are replaced by silence: RNNoise's first one contains artifacts.
+    silent: u8,
 }
 
 impl Denoiser {
     fn new() -> Self {
         // Its output is one frame behind its input: the first one is of no sample at all.
         let gains = std::iter::repeat_n(0.0, DenoiseState::FRAME_SIZE).collect();
-        Self { state: DenoiseState::new(), pending: Vec::new(), gains, first: true }
+        Self { state: DenoiseState::new(), pending: Vec::new(), gains, silent: 1 }
     }
 
     /// Interleaved stereo in, interleaved stereo out in whole frames, one to two frames late, with
@@ -355,7 +355,8 @@ impl Denoiser {
                 (true, false) => _ = self.state.clone().process_frame(&mut frame, input),
                 (false, false) => frame.fill(0.0),
             }
-            if std::mem::take(&mut self.first) {
+            if self.silent > 0 {
+                self.silent -= 1;
                 frame.fill(0.0);
             }
             out.extend(frame.iter().flat_map(|s| [s / 32768.0; 2]));
@@ -364,6 +365,12 @@ impl Denoiser {
         self.pending.drain(..done);
         let gains = self.gains.drain(..out.len() / CHANNELS).collect();
         (out, gains)
+    }
+
+    /// Leaves out the sound not given back yet, and its echo, in the next 30 ms. The noise it has
+    /// learned stays: starting afresh, the noise was heard again for a moment.
+    fn silence_held(&mut self) {
+        self.silent = 3;
     }
 }
 
@@ -402,10 +409,12 @@ impl Mixer {
                         }
                         thread::sleep(Duration::from_millis(2));
                     }
-                    // What noise suppression still holds is from before too, so it starts afresh.
+                    // What noise suppression still holds is from before too.
                     inputs.iter().for_each(|i| {
                         let mut denoiser = i.denoiser.lock().unwrap();
-                        *denoiser = None;
+                        if let Some(denoiser) = &mut *denoiser {
+                            denoiser.silence_held();
+                        }
                         i.buffer.lock().unwrap().clear();
                     });
                     let mut produced: u64 = 0;
@@ -929,10 +938,11 @@ mod tests {
     }
 
     #[test]
-    fn noise_suppression_still_knows_the_noise_after_a_mute() {
-        // A fan: with silence going in while muted, it was heard again for a moment after every mute.
+    fn noise_suppression_still_knows_the_noise_after_a_mute_and_in_a_new_recording() {
+        // A fan: with silence going in while muted, it was heard again for a moment after every mute,
+        // and starting afresh, at the start of every recording.
         let (mut d, mut random, mut fan) = (Denoiser::new(), 1u32, 0f32);
-        let mut loudest = |blocks: usize, gain: f32| {
+        let mut loudest = |d: &mut Denoiser, blocks: usize, gain: f32| {
             let mut peak = 0f32;
             for _ in 0..blocks {
                 let noise = (0..480).flat_map(|_| {
@@ -945,10 +955,13 @@ mod tests {
             }
             peak
         };
-        loudest(300, 1.0);
-        loudest(100, 0.0);
-        let after = loudest(50, 1.0);
-        assert!(after < 0.005, "the noise is back: {after}");
+        loudest(&mut d, 300, 1.0);
+        loudest(&mut d, 100, 0.0);
+        let after = loudest(&mut d, 50, 1.0);
+        assert!(after < 0.005, "the noise is back after a mute: {after}");
+        d.silence_held();
+        let after = loudest(&mut d, 50, 1.0);
+        assert!(after < 0.005, "the noise is back in a new recording: {after}");
     }
 
     #[test]
@@ -968,7 +981,8 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         let peak = heard.lock().unwrap().as_chunks::<2>().0.iter().map(|&b| i16::from_le_bytes(b).unsigned_abs()).max();
-        assert!(peak.is_some_and(|p| p < 33), "peak {peak:?}");
+        // It was heard at 80 %; what may be left of its echo is about 3 %.
+        assert!(peak.is_some_and(|p| p < 1311), "peak {peak:?}");
     }
 
     #[test]
