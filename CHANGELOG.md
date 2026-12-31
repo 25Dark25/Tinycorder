@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Deleting `settings.json` goes back to the default settings also for those who had used Obs Lite, this
+  application's former name: its old settings came back (#641). Thanks to @LoganHCDE.
+- *Maximum Replay Time* changes by a second with the arrow keys and with a screen reader, which did
+  nothing (#645). Thanks to @LoganHCDE.
+- macOS: a hotkey with Option is the key that was pressed also on keyboards where Option types other
+  signs, such as the German one (#650). One that did not work has to be set again. Thanks to @LoganHCDE.
+- macOS: sizes and free space are those the Finder shows (#642). Thanks to @LoganHCDE.
+
 ## [1.5.1] - 2026-12-31
 
 ### Changed
