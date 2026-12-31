@@ -23,15 +23,29 @@ pub struct Cast {
     pub fd: OwnedFd,
     pub node: u32,
     session: Session<Screencast>,
-    /// The session's `Closed` signal: the desktop ended it (sharing stopped from the desktop,
-    /// the screen or window went away). A portal that crashes ends the stream without it.
-    closed: MessageStream,
+    closed: Closed,
+}
+
+/// The session's `Closed` signal: the desktop ended it (sharing stopped from the desktop, the screen
+/// or window went away). A portal that crashes ends the stream without it.
+struct Closed {
+    signal: MessageStream,
+    /// It comes once, and is asked about again after that.
+    came: bool,
+}
+
+impl Closed {
+    fn came(&mut self) -> bool {
+        // Not an error, nor the end of the signals: that is the session bus gone, not the session.
+        self.came |= matches!(self.signal.next().now_or_never(), Some(Some(Ok(_))));
+        self.came
+    }
 }
 
 impl Cast {
     /// Whether the desktop has ended the session.
     pub fn was_closed(&mut self) -> bool {
-        self.closed.next().now_or_never().is_some()
+        self.closed.came()
     }
 }
 
@@ -113,7 +127,7 @@ pub fn start(cursor: bool) -> Result<Cast, String> {
         e => e.to_string(),
     })?;
     let node = node.ok_or_else(|| tr!("el portal no devolvió ninguna imagen", "the portal returned no stream").to_owned())?;
-    Ok(Cast { fd, node, session, closed })
+    Ok(Cast { fd, node, session, closed: Closed { signal: closed, came: false } })
 }
 
 /// Keeps the token of the choice just made, for the next session. Of another choice (`another`) the
@@ -279,6 +293,33 @@ mod tests {
             let awake = Awake::on(builder()).expect("a connection");
             let told = calls.next().await.unwrap();
             leaves(&told, awake).await;
+        });
+    }
+
+    #[test]
+    fn a_session_the_desktop_closed_stays_closed() {
+        let Some((bus, address)) = own_bus() else { return };
+        let builder = || zbus::connection::Builder::address(address.trim()).unwrap();
+        pollster::block_on(async {
+            let (portal, app) = (builder().build().await.unwrap(), builder().build().await.unwrap());
+            let signal = async || {
+                let rule = MatchRule::builder().msg_type(message::Type::Signal).member("Closed").unwrap().build();
+                Closed { signal: MessageStream::for_match_rule(rule, &app, Some(1)).await.unwrap(), came: false }
+            };
+            let mut closed = signal().await;
+            assert!(!closed.came());
+            portal.emit_signal(None::<&str>, "/session", "org.freedesktop.portal.Session", "Closed", &()).await.unwrap();
+            let sent = std::time::Instant::now();
+            while !closed.came() {
+                assert!(sent.elapsed().as_secs() < 5, "not seen");
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            assert!(closed.came(), "a new session would be started");
+            // The session bus went away: no reason to end a recording.
+            let mut lost = signal().await;
+            drop(bus);
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            assert!(!lost.came() && !lost.came());
         });
     }
 
