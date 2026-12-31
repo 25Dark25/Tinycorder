@@ -2280,7 +2280,6 @@ impl App {
             });
         }
 
-        self.repair_recordings();
         let (done, running) = std::mem::take(&mut self.jobs).into_iter().partition(JoinHandle::is_finished);
         self.jobs = running;
         // The recording above, one saved while the replay buffer goes on, a replay or a screenshot.
@@ -2294,6 +2293,8 @@ impl App {
             }
             self.announce(status);
         }
+        // Last: a repair that failed is told only once, and a file saved now must not hide it.
+        self.repair_recordings();
         // After the hotkeys and the tray, as a second press meant to start it would stop it, and after
         // the files saved, which must not hide why it did not start.
         self.start_waiting_recording(ctx);
@@ -7457,6 +7458,22 @@ mod tests {
         app.set_status("disk full", None, true);
         assert!(app.handle_hotkey(&ctx, Action::ToggleMicMute).is_none());
         assert_eq!(app.status.as_ref().unwrap().text, "disk full");
+    }
+
+    #[test]
+    fn a_file_saved_at_the_same_moment_does_not_hide_a_failed_repair() {
+        let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
+        let ctx = test_context();
+        let mut app = test_app();
+        app.config.notifications = false;
+        app.repairing = Some(thread::spawn(|| (PathBuf::from("cut.mp4"), Err(std::io::ErrorKind::InvalidData.into()))));
+        app.spawn_job(&ctx, || saved("shot.png".into(), PathBuf::from("shot.png")));
+        while !app.repairing.as_ref().is_some_and(JoinHandle::is_finished) || !app.jobs.iter().all(JoinHandle::is_finished) {
+            thread::sleep(Duration::from_millis(1));
+        }
+        app.poll(&ctx);
+        let status = app.status.as_ref().unwrap();
+        assert!(status.error, "hidden by: {}", status.text);
     }
 
     #[test]
