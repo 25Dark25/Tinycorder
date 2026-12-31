@@ -180,7 +180,7 @@ impl Processor {
 }
 
 /// Converts the BGRA canvas into NV12 textures at the output size, on the GPU: with our own
-/// shaders where the size stays the same (see `nv12`), else with the video processor, which also
+/// shaders at full or half size (see `nv12`), else with the video processor, which also
 /// scales, or with our shaders again if the driver has none that works. A card that can do neither,
 /// as an old one that knows no NV12, has its frames read back for Windows' software encoder. A
 /// texture is made the first time its slot is used: while the encoder keeps up only a few are, and
@@ -209,13 +209,18 @@ enum Target {
 impl Converter {
     pub fn new(device: &ID3D11Device, canvas: &ID3D11Texture2D, input: (u32, u32), output: (u32, u32), count: usize) -> Result<Self> {
         let with = |by| Self::with(device, canvas, input, output, count, by);
-        let made = if input != output {
+        let shaders = || {
+            let s = if input == output { Shaders::new(device, canvas, output) } else { Shaders::scaled(device, canvas, input, output) }?;
+            with(Some(By::Shaders(s))).ok()
+        };
+        // At half size some drivers take every other row, so a thin line disappears as it moves.
+        // Should the first texture not take the shaders' views, the video processor does it.
+        let made = if input == output || input == (2 * output.0, 2 * output.1) {
+            shaders().map_or_else(|| with(None), Ok)
+        } else {
             // The software device of a PC without a graphics driver has no video processor, and an
             // old driver's may fail.
-            with(None).or_else(|e| Shaders::scaled(device, canvas, input, output).and_then(|s| with(Some(By::Shaders(s))).ok()).ok_or(e))
-        } else {
-            // Should the first texture not take the shaders' views, the video processor does it.
-            Shaders::new(device, canvas, output).and_then(|s| with(Some(By::Shaders(s))).ok()).map_or_else(|| with(None), Ok)
+            with(None).or_else(|e| shaders().ok_or(e))
         };
         made.or_else(|e| Self::apart(device, canvas, input, output, count).map_err(|_| e))
     }
@@ -1283,6 +1288,34 @@ pub mod tests {
                 VideoEvent::Drained => return packets,
                 VideoEvent::Other => {}
             }
+        }
+    }
+
+    #[test]
+    fn a_thin_line_survives_at_half_size_on_either_row() {
+        let (input, output) = ((2560, 1440), (1280, 720));
+        unsafe {
+            let Some((device, canvas, _)) = gpu(input) else { return };
+            // A card without the shaders has only the driver's scaling.
+            let Some(shaders) = Shaders::scaled(&device, &canvas, input, output) else { return };
+            if Converter::with(&device, &canvas, input, output, 1, Some(By::Shaders(shaders))).is_err() {
+                return;
+            }
+            let converter = Converter::new(&device, &canvas, input, output, 1).unwrap();
+            // Not every card's own scaling loses lines, so the picture alone would not tell.
+            assert!(matches!(converter.by, By::Shaders(_)), "the video processor converts at half size");
+            let peak = |y: usize| {
+                let mut pixels = [0u8, 0, 0, 255].repeat(2560 * 1440);
+                let pitch = 2560 * 4;
+                pixels[y * pitch..(y + 1) * pitch].fill(255);
+                device.GetImmediateContext().unwrap().UpdateSubresource(&canvas, 0, None, pixels.as_ptr().cast(), pitch as u32, 0);
+                converter.convert(0).unwrap();
+                let (Target::Processor(t, _) | Target::Planes(t, _)) = converter.slot(0).unwrap() else { unreachable!() };
+                let nv12 = crate::win::nv12::read(&device, t, output).unwrap();
+                (359..=361).map(|row| nv12[1280 * row + 640]).max().unwrap()
+            };
+            let peaks = [peak(720), peak(721)];
+            assert!(peaks.iter().all(|&y| y > 40), "{peaks:?}");
         }
     }
 
