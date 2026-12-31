@@ -3463,7 +3463,8 @@ impl App {
     fn waits_for_window(&self) -> bool {
         self.active_session().is_some_and(|session| {
             let captured = session.shared.frames.load(Ordering::Relaxed) > 0;
-            session.shared.minimized.load(Ordering::Acquire) && self.status.as_ref().is_none_or(|s| !s.error && !(captured && s.file.is_some()))
+            let comes_first = |s: &Status| s.error || (captured && s.file.is_some());
+            session.shared.minimized.load(Ordering::Acquire) && !self.status.as_ref().is_some_and(comes_first)
         })
     }
 
