@@ -4624,12 +4624,13 @@ fn channel_gain(volume: f32, muted: bool) -> f32 {
 
 /// The saved source: the one with the saved name, or else the only window of the same
 /// application, as a window's title changes (Discord's shows the channel). With several, which
-/// one was meant is not known. Store apps (ApplicationFrameHost.exe) and folders (explorer.exe)
-/// share their executable with unrelated windows, so they need the same name.
+/// one was meant is not known. Store apps (ApplicationFrameHost.exe) and folders (explorer.exe, and
+/// the Finder, which has another name in Chinese) share their executable with unrelated windows, so
+/// they need the same name.
 fn saved_source<'a>(sources: &'a [Source], label: &str) -> Option<&'a Source> {
     let display = |s: &&Source| matches!(s.id, SourceId::Monitor(_)) && same_display(&s.label, label);
     sources.iter().find(|s| s.label == label).or_else(|| sources.iter().find(display)).or_else(|| {
-        let app = window_app(label).filter(|app| !["ApplicationFrameHost.exe", "explorer.exe"].iter().any(|h| app.eq_ignore_ascii_case(h)))?;
+        let app = window_app(label).filter(|app| !["ApplicationFrameHost.exe", "explorer.exe", "Finder", "访达"].iter().any(|h| app.eq_ignore_ascii_case(h)))?;
         let mut same = sources
             .iter()
             .filter(|s| matches!(s.id, SourceId::Window(_)) && window_app(&s.label).is_some_and(|a| a.eq_ignore_ascii_case(app)));
@@ -7217,6 +7218,8 @@ mod tests {
             window(5, "Settings — ApplicationFrameHost.exe"),
             window(6, "Downloads — explorer.exe"),
             window(7, "Untitled — "),
+            window(8, "Downloads — Finder"),
+            window(9, "下载 — 访达"),
         ];
         let found = |label| saved_source(&sources, label).map(|s| s.id);
         // The same name first, also with other windows of the application.
@@ -7231,6 +7234,9 @@ mod tests {
         assert_eq!(found("Other — Mozilla Firefox — firefox.exe"), None);
         assert_eq!(found("Calculator — ApplicationFrameHost.exe"), None);
         assert_eq!(found("Pictures — explorer.exe"), None);
+        assert_eq!(found("Pictures — Finder"), None);
+        assert_eq!(found("图片 — 访达"), None);
+        assert_eq!(found("Downloads — Finder"), Some(SourceId::Window(8)));
         // Not open, an application whose name could not be read, a display that is gone: none.
         assert_eq!(found("Chat — Slack.exe"), None);
         assert_eq!(found("Other — "), None);
