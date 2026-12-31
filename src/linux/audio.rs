@@ -15,7 +15,7 @@ use crate::audio::{CHANNELS, Device, InputKind, InputShared, SAMPLE_RATE};
 use crate::i18n::tr;
 
 /// How often the default output is looked for, as long as desktop audio is captured, also with nothing
-/// recorded. Each time starts a `DeviceMonitor`: some 35 ms of CPU on a slow PC.
+/// recorded. Each time connects to the sound server anew, for a few milliseconds.
 const LOOK: Duration = Duration::from_secs(3);
 
 /// Desktop audio comes from the monitor of an output; anything else is an input.
@@ -30,14 +30,19 @@ fn source_name(device: &gst::Device) -> Option<String> {
     element.property::<Option<String>>("device")
 }
 
-/// Watches the audio devices of a class ("Audio/Source" or "Audio/Sink"). With GStreamer's PipeWire
-/// plugin installed, its provider hides the PulseAudio one, whose devices are the ones pulsesrc
-/// records; its own ones are left out later, having no `device` to give pulsesrc (`source_name`).
-fn audio_monitor(class: &str) -> gst::DeviceMonitor {
-    let monitor = gst::DeviceMonitor::new();
-    monitor.add_filter(Some(class), None);
-    monitor.set_show_all_devices(true);
-    monitor
+/// The audio devices of a class ("Audio/Source" or "Audio/Sink") that GStreamer's PulseAudio provider
+/// knows: the ones pulsesrc records. It is asked only once it has started: before, it looks for them in
+/// another way, which never frees 64 MB of address space. A `DeviceMonitor` lets that happen: GStreamer
+/// 1.28.0 to 1.28.2 start its providers on another thread, and other versions too ask those that could
+/// not start, as with no sound server.
+fn devices(class: &str) -> Vec<gst::Device> {
+    let Some(provider) = gst::DeviceProviderFactory::by_name("pulsedeviceprovider") else { return Vec::new() };
+    if provider.start().is_err() {
+        return Vec::new();
+    }
+    let devices = provider.devices();
+    provider.stop();
+    devices.into_iter().filter(|d| d.has_classes(class)).collect()
 }
 
 /// Devices for an input kind.
@@ -45,54 +50,28 @@ pub fn list_devices(kind: InputKind) -> Vec<Device> {
     if gst::init().is_err() || matches!(kind, InputKind::Application(_)) {
         return Vec::new();
     }
-    #[cfg(test)]
-    let _provider = super::DEVICE_PROVIDER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let monitor = audio_monitor("Audio/Source");
-    if monitor.start().is_err() {
-        return Vec::new();
-    }
-    let devices = monitor.devices();
-    monitor.stop();
-    devices
+    devices("Audio/Source")
         .into_iter()
         .filter(|d| is_monitor(d) == (kind == InputKind::System))
         .filter_map(|d| Some(Device { id: source_name(&d)?, name: d.display_name().to_string() }))
         .collect()
 }
 
-/// Whether the sound server is PipeWire: its outputs have a `node.name`. Only those of GStreamer's
-/// PulseAudio provider count, as PipeWire can also run next to PulseAudio, for the screen.
+/// Whether the sound server is PipeWire: its outputs have a `node.name`.
 fn on_pipewire() -> bool {
-    #[cfg(test)]
-    let _provider = super::DEVICE_PROVIDER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let monitor = audio_monitor("Audio/Sink");
-    if monitor.start().is_err() {
-        return false;
-    }
-    let of_pulse = |output: &gst::Device| output.type_().name() == "GstPulseDevice";
-    let found = monitor.devices().iter().any(|output| of_pulse(output) && output.properties().is_some_and(|p| p.has_field("node.name")));
-    monitor.stop();
-    found
+    devices("Audio/Sink").iter().any(|output| output.properties().is_some_and(|p| p.has_field("node.name")))
 }
 
-/// Tells the monitor of the default output, again and again until `capture` ends. From GStreamer
-/// 1.28 on, a `DeviceMonitor` tells the default there was when the one before it ran, so each is left
-/// running until the next.
+/// Tells the monitor of the default output, again and again until `capture` ends. The provider is
+/// started for each look: one that is left running does not notice another default.
 fn tell_default(told: &mpsc::Sender<String>, ended: &mpsc::Receiver<()>) {
     let is_default = |output: &gst::Device| output.properties().and_then(|p| p.get::<bool>("is-default").ok()) == Some(true);
     let mut capturing = true;
     while capturing {
-        #[cfg(test)]
-        let _provider = super::DEVICE_PROVIDER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let monitor = audio_monitor("Audio/Sink");
-        let started = monitor.start().is_ok();
-        if let Some(output) = monitor.devices().iter().filter(|d| is_default(d)).find_map(source_name) {
+        if let Some(output) = devices("Audio/Sink").iter().filter(|d| is_default(d)).find_map(source_name) {
             let _ = told.send(format!("{output}.monitor"));
         }
         capturing = ended.recv_timeout(LOOK) == Err(mpsc::RecvTimeoutError::Timeout);
-        if started {
-            monitor.stop();
-        }
     }
 }
 
@@ -259,14 +238,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_device_list_shows_the_devices_pulsesrc_records() {
-        gst::init().unwrap();
-        // With GStreamer's PipeWire plugin installed, its provider hides the PulseAudio one,
-        // whose devices are the ones pulsesrc records: Settings listed only "Default".
-        assert!(audio_monitor("Audio/Source").shows_all_devices());
-    }
-
-    #[test]
     fn desktop_audio_goes_back_to_an_output_each_time_it_is_plugged_in() {
         let mut tried = None;
         let mut elsewhere = |default: &str, from: &str| elsewhere(default.to_owned(), from, &mut tried);
@@ -419,5 +390,26 @@ mod tests {
             pactl(&["unload-module", module]);
         }
         assert_eq!([plugged_in, unplugged, back], [[("a voice", false); 2], [("nothing", true); 2], [("a voice", false); 2]]);
+    }
+
+    #[test]
+    #[ignore = "needs a sound server; run it alone, as it counts what the process has mapped"]
+    fn looking_for_devices_leaves_no_memory_mapped() {
+        gst::init().unwrap();
+        // The 64 MB that PulseAudio's library maps for each look, and keeps if it is not freed.
+        let mapped = || std::fs::read_to_string("/proc/self/maps").unwrap().lines().filter(|l| l.contains("memfd:pulseaudio")).count();
+        let look = || {
+            let (told, defaults) = mpsc::channel();
+            // Its sender is gone: one look, and it ends.
+            let (_, ended) = mpsc::channel();
+            tell_default(&told, &ended);
+            on_pipewire();
+            (defaults.try_iter().count(), list_devices(InputKind::System).is_empty())
+        };
+        // The first one also loads what stays loaded.
+        look();
+        let before = mapped();
+        let looks: Vec<_> = (0..10).map(|_| look()).collect();
+        assert_eq!((looks, mapped()), (vec![(1, false); 10], before));
     }
 }
