@@ -1075,6 +1075,24 @@ impl App {
         }
     }
 
+    /// Goes on with the application's sound in the running session if it was closed and opened again:
+    /// `catch_up` waits until nothing of before is left in the replay buffer, and a recording started
+    /// meanwhile would have none of it.
+    fn follow_app(&mut self) {
+        let running = self.running_app();
+        if running == self.captured_app() {
+            return;
+        }
+        let (Some(pid), Some(app)) = (running, &mut self.app_audio) else { return };
+        app.switch(InputKind::Application(pid));
+        self.app_seen = Instant::now();
+        if let Some(system) = &mut self.system
+            && matches!(system.kind, InputKind::SystemExcept(_))
+        {
+            system.switch(InputKind::SystemExcept(pid));
+        }
+    }
+
     fn restart_input(&mut self, kind: InputKind) {
         let kind = match kind {
             InputKind::System | InputKind::SystemExcept(_) => {
@@ -1705,6 +1723,7 @@ impl App {
                 // What is not working is told again: the session goes on without it, and so does
                 // a recording started in it.
                 (self.camera_ended_shown, self.audio_ended_shown) = (false, [false; 3]);
+                self.follow_app();
                 return true;
             }
             RecState::Saving(_) => return false,
@@ -7531,6 +7550,35 @@ mod tests {
         second.wait().unwrap();
         assert_eq!(after, before, "its last seconds are lost");
         assert_eq!((app.is_replaying(), captured), (true, Some(second.id())), "its sound is not in the buffer");
+    }
+
+    /// Opens a window: `cargo test a_recording_has_the_sound_of_the_reopened -- --ignored`.
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn a_recording_has_the_sound_of_the_reopened_application_with_the_replay_buffer_on() {
+        let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut app = test_app();
+        app.config.app_audio = Some("powershell.exe".into());
+        let mut first = open_application();
+        app.app_audio = Some(Input::idle(InputKind::Application(first.id())));
+        app.system = Some(Input::idle(InputKind::SystemExcept(first.id())));
+        let read_by_the_mixer = |app: &App| [&app.app_audio, &app.system].map(|i| Arc::as_ptr(&i.as_ref().unwrap().shared));
+        let before = read_by_the_mixer(&app);
+        let opts = SessionOptions { source: SourceId::Window(0), fps: 30, cursor: false, preview_fps: 5, record: None };
+        app.rec = RecState::Active { session: Session::start(opts, None).unwrap(), mixer: None, recording: None, replay: true };
+        first.kill().unwrap();
+        first.wait().unwrap();
+        let mut second = open_application();
+        app.app_seen = Instant::now().checked_sub(Duration::from_secs(60)).unwrap();
+        let started = app.start_session(&test_context());
+        let captured = (app.captured_app(), app.system.as_ref().map(|s| s.kind));
+        second.kill().unwrap();
+        second.wait().unwrap();
+        assert!(started);
+        assert_eq!(captured, (Some(second.id()), Some(InputKind::SystemExcept(second.id()))), "none of its sound");
+        assert_eq!(read_by_the_mixer(&app), before, "not in the session");
+        assert!(app.app_seen.elapsed() < Duration::from_secs(30), "closed again now, the replay buffer would be lost");
     }
 
     #[cfg(windows)]
