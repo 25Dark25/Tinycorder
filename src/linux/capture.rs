@@ -88,6 +88,11 @@ pub fn choice_remembered() -> bool {
     portal::remembered().is_some()
 }
 
+/// Whether `error`, of a session, is that the user cancelled the portal's dialog.
+pub fn choice_cancelled(error: &str) -> bool {
+    error == portal::cancelled()
+}
+
 /// State shared between the capture thread, the audio mixer and the UI (as on Windows).
 pub struct Shared {
     pub preview: Mutex<Option<PreviewFrame>>,
@@ -428,6 +433,15 @@ impl Session {
             })
             .map_err(|e| e.to_string())?;
         Ok(Self { shared, thread: Some(thread), stop, asking })
+    }
+
+    /// One that has ended with `error`.
+    #[cfg(test)]
+    pub fn ended(error: &str) -> Self {
+        let shared = Arc::new(Shared::new(None));
+        shared.finished.store(true, Ordering::Release);
+        *shared.error.lock().unwrap() = Some(error.to_owned());
+        Self { shared, thread: None, stop: Arc::default(), asking: Arc::default() }
     }
 
     /// The capture ended: the source went away, sharing was stopped, or the portal failed.

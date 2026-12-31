@@ -82,8 +82,14 @@ async fn select_sources(proxy: &Screencast, session: &Session<Screencast>, curso
     match select(token).await {
         Err(ashpd::Error::Portal(PortalError::InvalidArgument(_))) if token.is_some() => select(None).await?,
         selected => selected?,
-    };
-    Ok(())
+    }
+    // Sway and Hyprland ask the user already here, not in `Start`.
+    .response()
+}
+
+/// The error of a session whose dialog the user cancelled.
+pub fn cancelled() -> &'static str {
+    tr!("se canceló la elección de pantalla o ventana", "choosing a screen or window was cancelled")
 }
 
 /// Another choice was asked for and not made yet: `start` shows the dialog, whatever is remembered.
@@ -113,9 +119,7 @@ pub fn start(cursor: bool) -> Result<Cast, String> {
         Ok::<_, ashpd::Error>((session, closed, fd, node))
     });
     let (session, closed, fd, node) = result.map_err(|e| match e {
-        ashpd::Error::Response(ashpd::desktop::ResponseError::Cancelled) => {
-            tr!("se canceló la elección de pantalla o ventana", "choosing a screen or window was cancelled").to_owned()
-        }
+        ashpd::Error::Response(ashpd::desktop::ResponseError::Cancelled) => cancelled().to_owned(),
         // Cinnamon, MATE and Xfce have none: say so instead of naming the D-Bus interface, and, on
         // X11, where their screens are listed, what works instead.
         ashpd::Error::PortalNotFound(_) if super::x11::session() => {
@@ -333,7 +337,8 @@ mod tests {
             let portal = builder().name("org.freedesktop.portal.Desktop").unwrap().build().await.unwrap();
             let mut calls = MessageStream::from(&portal).filter_map(async |m| m.ok().filter(|m| m.message_type() == message::Type::MethodCall)).boxed_local();
             let mut tokens = Vec::new();
-            // Takes one token and refuses all others; notes the ones it was given.
+            // Takes one token and refuses all others; notes the ones it was given. Its user cancels
+            // when asked for the pointer too.
             let pretend = async {
                 while let Some(call) = calls.next().await {
                     let header = call.header();
@@ -348,6 +353,7 @@ mod tests {
                     let text = |key: &str| options.get(key).map(|v| String::try_from(v.clone()).unwrap());
                     let sender = header.sender().unwrap();
                     let own = |kind: &str, token: String| format!("/org/freedesktop/portal/desktop/{kind}/{}/{token}", sender[1..].replace('.', "_"));
+                    let answer = u32::from(options.get("cursor_mode").map(|v| u32::try_from(v.clone()).unwrap()) == Some(CursorMode::Embedded as u32));
                     let mut results = HashMap::new();
                     if let Some(token) = text("session_handle_token") {
                         results.insert("session_handle", zvariant::Value::from(own("session", token)));
@@ -361,7 +367,7 @@ mod tests {
                     }
                     let request = OwnedObjectPath::try_from(own("request", text("handle_token").unwrap())).unwrap();
                     portal.reply(&header, &request).await.unwrap();
-                    portal.emit_signal(Some(sender.as_str()), &request, "org.freedesktop.portal.Request", "Response", &(0u32, results)).await.unwrap();
+                    portal.emit_signal(Some(sender.as_str()), &request, "org.freedesktop.portal.Request", "Response", &(answer, results)).await.unwrap();
                 }
             };
             let app = async {
@@ -370,11 +376,14 @@ mod tests {
                     let session = proxy.create_session(CreateSessionOptions::default()).await.unwrap();
                     select_sources(&proxy, &session, CursorMode::Hidden, token).await.unwrap();
                 }
+                let session = proxy.create_session(CreateSessionOptions::default()).await.unwrap();
+                let cancelled = select_sources(&proxy, &session, CursorMode::Embedded, None).await;
+                assert!(matches!(cancelled, Err(ashpd::Error::Response(ashpd::desktop::ResponseError::Cancelled))), "{cancelled:?}");
             };
             futures_util::future::select(std::pin::pin!(pretend), std::pin::pin!(app)).await;
             let given: Vec<_> = tokens.iter().map(Option::as_deref).collect();
             // The one it takes once, and each it refuses followed by none.
-            assert_eq!(given, [Some(new_token), Some("5f1c2b1e-0a4d"), None, Some(""), None, None]);
+            assert_eq!(given, [Some(new_token), Some("5f1c2b1e-0a4d"), None, Some(""), None, None, None]);
         });
     }
 

@@ -395,6 +395,10 @@ pub struct App {
     /// What to go back to if nothing is chosen in the portal's dialog, once it was opened.
     #[cfg(target_os = "linux")]
     chosen_before: Option<ChosenBefore>,
+    /// The portal's dialog was cancelled when a recording or the replay buffer opened it: the preview
+    /// does not open it again. The source stays, and the next start asks.
+    #[cfg(target_os = "linux")]
+    dialog_cancelled: bool,
     /// The process of the window last selected, to know its new one by.
     window_owner: Option<u32>,
     /// macOS lists sources in the background: the listing last read, and whether the saved
@@ -565,6 +569,8 @@ impl App {
             source_lost_said: None,
             #[cfg(target_os = "linux")]
             chosen_before: None,
+            #[cfg(target_os = "linux")]
+            dialog_cancelled: false,
             #[cfg(not(target_os = "linux"))]
             display_gone: None,
             #[cfg(not(target_os = "linux"))]
@@ -928,7 +934,8 @@ impl App {
             // Not when the dialog was open already: that is no source yet.
             if self.selected != Some(SourceId::Portal) || !capture::choosing() {
                 self.chosen_before = Some(ChosenBefore {
-                    source: self.selected,
+                    // One whose dialog was cancelled would only open it again.
+                    source: self.selected.filter(|&id| id != SourceId::Portal || !self.dialog_cancelled),
                     label: self.config.source_label.clone(),
                     region: self.config.region,
                     absent_region: self.config.absent_region,
@@ -936,6 +943,7 @@ impl App {
                 });
             }
             capture::ask_again(true);
+            self.dialog_cancelled = false;
         }
         self.selected = Some(id);
         (self.window_owner, self.window_gone) = (None, None);
@@ -1237,6 +1245,10 @@ impl App {
         }
         self.window_gone = None;
         let Some(source) = self.selected else { return };
+        #[cfg(target_os = "linux")]
+        if source == SourceId::Portal && self.dialog_cancelled {
+            return;
+        }
         if let SourceId::Window(w) = source {
             self.window_owner = capture::window_owner(w);
         }
@@ -1715,6 +1727,10 @@ impl App {
         // pictures are counted from 0 again, so the one on screen is not taken for its first.
         self.preview = None;
         self.texture_seq = None;
+        #[cfg(target_os = "linux")]
+        {
+            self.dialog_cancelled = false;
+        }
         // A menu left open (the session started from a hotkey) would still change the sources.
         egui::Popup::close_all(ctx);
         // So would a region still being drawn, which would show on the preview but not be in the
@@ -1873,8 +1889,16 @@ impl App {
         }
         // Its dialog was cancelled: not opened again for the preview.
         #[cfg(target_os = "linux")]
-        if stop_error.is_some() && self.selected == Some(SourceId::Portal) && capture::choosing() && !self.go_back(ctx) {
-            (self.selected, self.texture) = (None, None);
+        if let Some(error) = &stop_error
+            && self.selected == Some(SourceId::Portal)
+        {
+            if !capture::choosing() {
+                self.dialog_cancelled = capture::choice_cancelled(error);
+                // Not a last picture that looks like the preview going on.
+                self.texture.take_if(|_| self.dialog_cancelled);
+            } else if !self.go_back(ctx) {
+                (self.selected, self.texture) = (None, None);
+            }
         }
         // The window was closed: the one with its id now, if any, is another.
         #[cfg(target_os = "linux")]
@@ -6038,6 +6062,8 @@ mod tests {
             source_lost_said: None,
             #[cfg(target_os = "linux")]
             chosen_before: None,
+            #[cfg(target_os = "linux")]
+            dialog_cancelled: false,
             #[cfg(not(target_os = "linux"))]
             display_gone: None,
             #[cfg(not(target_os = "linux"))]
@@ -6948,6 +6974,29 @@ mod tests {
         assert!(!status.error && status.file.is_some_and(|file| file.is_file()), "{}", status.text);
         assert!(!app.can_save_replay(), "its memory is not given back");
         std::fs::remove_dir_all(&app.config.output_dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_cancelled_dialog_is_not_opened_again_for_the_preview() {
+        let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
+        let ctx = test_context();
+        for recording in [Some(Recording), None] {
+            let mut app = test_app();
+            app.selected = Some(SourceId::Portal);
+            let session = Session::ended("se canceló la elección de pantalla o ventana");
+            app.rec = RecState::Active { session, mixer: None, replay: recording.is_none(), recording };
+            let start = Instant::now();
+            while app.is_session_active() || matches!(app.rec, RecState::Saving(_)) {
+                assert!(start.elapsed() < Duration::from_secs(5));
+                app.poll(&ctx);
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(app.preview.is_none(), "asked again");
+            assert_eq!(app.selected, Some(SourceId::Portal), "nothing left to start again");
+            let status = app.status.take().expect("told").text;
+            assert!(status.contains("se canceló la elección"), "{status}");
+        }
     }
 
     #[test]
