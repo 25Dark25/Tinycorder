@@ -21,6 +21,7 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11Query, ID3D11RenderTargetView, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::{DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIAdapter1, IDXGIDevice};
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::core::{BOOL, Interface};
 
@@ -384,7 +385,7 @@ impl Encoder {
     }
 
     /// Draws a `size`-sized frame onto the canvas, placed by Stretch to 16:9 when on; false if
-    /// the GPU cannot. The scaler is made again only when the size changes.
+    /// it cannot. The scaler is made again only when the size changes.
     fn draw_scaled(&self, source: &ID3D11Texture2D, size: (u32, u32)) -> bool {
         let mut scaler = self.scaler.lock().unwrap();
         if scaler.as_ref().is_none_or(|(made_for, _)| *made_for != size) {
@@ -392,8 +393,36 @@ impl Encoder {
             let made = Scaler::new(&self.device.0, canvas, size, self.input, place(size, self.input, self.stretch_16_9, self.area)).ok().map(Com);
             *scaler = Some((size, made));
         }
-        let Some((_, Some(scaler))) = scaler.as_ref() else { return false };
+        let Some((_, Some(scaler))) = scaler.as_ref() else { return self.widen(source, size) };
         scaler.0.draw(&self.inner.canvas.context.0, source).is_ok()
+    }
+
+    /// Stretches a frame to 16:9 without a video processor, which Windows' software device (a
+    /// virtual machine, some remote sessions) does not have: some columns are repeated. Copied in
+    /// runs of columns, it takes that device an eighth of the time the preview's shader would. False
+    /// if the frame is not to be stretched, or not only in width, and on a graphics card, which would
+    /// take longer for the many copies than a frame lasts.
+    fn widen(&self, source: &ID3D11Texture2D, size: (u32, u32)) -> bool {
+        let ((from, height), (to, canvas_height)) = (self.area, self.input);
+        if !self.stretch_16_9 || (size.0 & !1, size.1 & !1) != self.area || height != canvas_height {
+            return false;
+        }
+        let adapter = unsafe { self.device.0.cast::<IDXGIDevice>().and_then(|d| d.GetAdapter()) };
+        let desc = adapter.and_then(|a| unsafe { a.cast::<IDXGIAdapter1>()?.GetDesc1() });
+        if !desc.is_ok_and(|d| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0) {
+            return false;
+        }
+        let canvas = &self.inner.canvas;
+        let mut x = 0;
+        while x < to {
+            let left = x * from / to;
+            // Up to the column that repeats the one before it.
+            let run = (1..to - x).find(|n| (x + n) * from / to != left + n).unwrap_or(to - x);
+            let columns = D3D11_BOX { left, top: 0, front: 0, right: left + run, bottom: height, back: 1 };
+            unsafe { canvas.context.0.CopySubresourceRegion(&canvas.texture.0, 0, x, 0, 0, source, 0, Some(&columns)) };
+            x += run;
+        }
+        true
     }
 
     /// Where a `camera`-sized webcam picture goes on the recording, if there is an overlay.
@@ -1120,5 +1149,36 @@ mod tests {
         // not blown up.
         assert_eq!(rect(place((1600, 1080), canvas, true, area)), (160, 0, 1760, 1080), "widened window fitted, centred");
         assert_eq!(rect(place((1000, 1080), canvas, true, area)), (460, 0, 1460, 1080), "shrunk window fitted, centred");
+    }
+
+    /// On the software device of a PC without a graphics driver, which has no video processor. It
+    /// runs on CI too.
+    #[test]
+    fn stretching_needs_no_video_processor() {
+        use crate::win::{nv12, preview::Shrinker};
+        use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP;
+        use windows::Win32::Graphics::Direct3D11::{D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice};
+        let mut device = None;
+        let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+        unsafe { D3D11CreateDevice(None, D3D_DRIVER_TYPE_WARP, Default::default(), flags, None, D3D11_SDK_VERSION, Some(&mut device), None, None) }.unwrap();
+        let device = device.unwrap();
+        let (area, input) = ((640, 480), (854, 480));
+        let settings = EncoderSettings {
+            area, input, output: input, fps: 30, bitrate: 1_000_000, audio_tracks: 0, overlay: None, stretch_16_9: true,
+        };
+        let encoder = Encoder::new(&device, settings, Arc::new(Clock::new()), Arc::default(), Arc::default()).unwrap();
+        // Each column has its number, in red and green.
+        let row: Vec<u8> = (0..640u32).flat_map(|x| [0, (x >> 8) as u8, x as u8, 255]).collect();
+        let source = nv12::texture(&device, area, DXGI_FORMAT_B8G8R8A8_UNORM, Some(&row.repeat(480))).unwrap();
+        encoder.push_frame(&source, area, None);
+        let canvas = &encoder.inner.canvas;
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { canvas.texture.0.GetDesc(&mut desc) };
+        let rgba = Shrinker::new(&device).unwrap().shrink(&canvas.context.0, &canvas.texture.0, &desc, input).unwrap();
+        for row in rgba.chunks(854 * 4) {
+            let columns: Vec<u32> = row.as_chunks::<4>().0.iter().map(|p| u32::from(p[0]) | u32::from(p[1]) << 8).collect();
+            assert_eq!(columns[850..], [637, 637, 638, 639], "the right side");
+            assert!(columns.iter().enumerate().all(|(x, &column)| column == x as u32 * 640 / 854), "{columns:?}");
+        }
     }
 }
