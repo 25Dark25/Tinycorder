@@ -14,6 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (#554). Thanks to @LoganHCDE.
 - Linux and macOS: with *Show notifications* on, a hotkey that cannot do its job says why in a
   notification (#556). Thanks to @LoganHCDE.
+- Windows: a recording or replay buffer started with its window minimized waits for the window and says
+  so, instead of failing once it is shown (#587). Thanks to @LoganHCDE.
 
 ### Fixed
 
@@ -55,6 +57,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   leaving it to go on without video (#562). Thanks to @LoganHCDE.
 - Linux: the preview no longer shows an old picture for up to a second when the screen goes still, except
   with frames on the GPU (#564). Thanks to @LoganHCDE.
+- With *Noise suppression* on, nothing said while muted or before pressing to talk is recorded any more,
+  and the last moment before a mute is no longer lost (#589). Thanks to @LoganHCDE.
+- With the replay buffer on, the sound of a recording reaches the press on *Stop Recording*: its last 45
+  to 70 ms were missing (#608). Thanks to @LoganHCDE.
+- After many pauses, the sound stays in step with the picture in Microsoft Edge too (#609). Thanks to
+  @LoganHCDE.
+- Linux: with a large webcam picture, the sound of a recording is no longer early (#611). Windows and
+  macOS have the same fix. Thanks to @LoganHCDE.
+- Windows and Linux: names of windows, programs, devices and files in Korean, Chinese, Japanese, Thai or
+  Hindi, or with emoji, are no longer empty boxes (#588). On Linux it depends on the fonts installed.
+  Thanks to @LoganHCDE.
+- A mute made just after closing *Settings* is remembered at the next start (#595). Thanks to @LoganHCDE.
+- Choosing a region ends when its screen or window goes away; it could not be cancelled then (#596).
+  Thanks to @LoganHCDE.
+- The *Add Source* menu closes after choosing with the keyboard or a screen reader, and so does *File*
+  after *Exit* (#612). Thanks to @LoganHCDE.
+- Windows: a recording ends each time its window closes, and *Stop* no longer freezes Tinycorder then, as
+  could happen on a busy PC (#599). Thanks to @LoganHCDE.
+- Windows: lines of one pixel no longer disappear or flash when recording at exactly half the size, such
+  as 1440p at 720p or 4K at 1080p (#594). Thanks to @LoganHCDE.
+- Windows: with *Stretch to 16:9*, a window with an odd size is as sharp as any other (#598), and without
+  a graphics driver, as in a virtual machine, the picture fills the video (#623). Thanks to @LoganHCDE.
+- Windows: with *Application Audio Capture* and the replay buffer on, a recording has the sound of an
+  application that was closed and opened again (#634), and the replay is kept when that happens just after
+  a recording (#592). Thanks to @LoganHCDE.
+- Windows: the replay buffer that waits for its window never starts on the whole screen instead, and its
+  message goes away once it starts (#593). Thanks to @LoganHCDE.
+- Windows: recording only the webcam works on graphics cards of Direct3D 10 (#622). Not tried on a real
+  one. Thanks to @LoganHCDE.
+- Linux: on GNOME, a single window is recorded at its own size, without a large black area around it
+  (#585). Recording also takes less CPU on screens that are not rotated. Thanks to @LoganHCDE.
+- Linux: a recording ends when sharing is stopped from the desktop or its window is closed, instead of
+  going on with a frozen picture (#586). Thanks to @LoganHCDE.
+- Linux: cancelling the choice of a screen or window no longer opens the dialog again (#590). Thanks to
+  @LoganHCDE.
+- Linux: on Sway, a screen on which nothing moves is recorded (#591). Thanks to @LoganHCDE.
+- Linux: *Stop* no longer freezes the window for up to 30 seconds while a capture is starting, and a
+  capture that hangs as it starts is started again after 3 seconds (#628). Thanks to @LoganHCDE.
+- Linux: a quick tap of a hotkey is no longer lost (#597). Thanks to @LoganHCDE.
+- Linux: thin lines are kept when recording at less than half the size, such as 4K at 720p (#610). Thanks
+  to @LoganHCDE.
+- Linux: with GStreamer 1.28.0 to 1.28.2, Tinycorder no longer crashes when there is no sound server
+  (#635), and looking for audio devices no longer takes more memory each time (#584). Thanks to
+  @LoganHCDE.
 
 ## [1.5.0] - 2026-12-30
 
