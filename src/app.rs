@@ -3457,6 +3457,17 @@ impl App {
         }
     }
 
+    /// Whether the status bar says that the window is minimized. Not over an error, nor over a file
+    /// saved from this session: Alt+Tab minimizes many full-screen games, just to save a replay.
+    #[cfg(windows)]
+    fn waits_for_window(&self) -> bool {
+        self.active_session().is_some_and(|session| {
+            let captured = session.shared.frames.load(Ordering::Relaxed) > 0;
+            let comes_first = |s: &Status| s.error || (captured && s.file.is_some());
+            session.shared.minimized.load(Ordering::Acquire) && !self.status.as_ref().is_some_and(comes_first)
+        })
+    }
+
     fn status_bar(&mut self, ui: &mut egui::Ui) {
         // Reserve the indicators first: a long message must not push them out of the window.
         ui.horizontal(|ui| {
@@ -3476,7 +3487,7 @@ impl App {
                 let place = egui::UiBuilder::new().scope_id(egui::Id::unique("status")).layout(Layout::left_to_right(Align::Center));
                 ui.scope_builder(place, |ui| {
                     #[cfg(windows)]
-                    if self.status.as_ref().is_none_or(|s| !s.error) && self.active_session().is_some_and(|s| s.shared.minimized.load(Ordering::Acquire)) {
+                    if self.waits_for_window() {
                         let text = tr!("La ventana está minimizada u oculta: muéstrala para grabarla", "The window is minimized or hidden: show it to record it");
                         announced(&ui.add(egui::Label::new(RichText::new(text).small().color(TEXT_MUTED)).truncate()));
                         return;
@@ -7313,6 +7324,32 @@ mod tests {
         assert!(app.status.as_ref().is_none_or(|s| s.text != replay_will_start()), "still says it will start");
         let Some(status) = &app.status else { return assert!(app.is_replaying(), "not started") };
         eprintln!("skipped, the screen cannot be recorded: {}", status.text);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_minimized_window_does_not_hide_the_file_just_saved() {
+        let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
+        i18n::set(Language::English);
+        let ctx = test_context();
+        let mut app = test_app();
+        let opts = SessionOptions { source: SourceId::Window(0), fps: 30, cursor: false, preview_fps: 5, record: None };
+        app.rec = RecState::Active { session: Session::start(opts, None).unwrap(), mixer: None, recording: None, replay: true };
+        let shared = app.active_session().unwrap().shared.clone();
+        shared.minimized.store(true, Ordering::Release);
+        let mut says = |frames, status| {
+            shared.frames.store(frames, Ordering::Relaxed);
+            app.status = status;
+            let read = read_out(&ctx, |ui| app.status_bar(ui));
+            ["minimized", "rec.mp4", "disk full"].map(|text| read.iter().any(|(_, name, _)| name.contains(text)))
+        };
+        let file = || Some(saved("Replay saved: rec.mp4".into(), PathBuf::from("rec.mp4")));
+        assert_eq!(says(9, None), [true, false, false]);
+        assert_eq!(says(9, file()), [false, true, false], "the replay just saved is not said");
+        // One from before the session, which has nothing yet.
+        assert_eq!(says(0, file()), [true, false, false]);
+        assert_eq!(says(0, Some(failed("disk full".into()))), [false, false, true]);
+        i18n::set(Language::Spanish);
     }
 
     #[cfg(windows)]
