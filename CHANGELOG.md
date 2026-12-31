@@ -15,6 +15,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   nothing (#645). Thanks to @LoganHCDE.
 - macOS: a hotkey with Option is the key that was pressed also on keyboards where Option types other
   signs, such as the German one (#650). One that did not work has to be set again. Thanks to @LoganHCDE.
+- macOS: with the replay buffer on, an application chosen in *Application Audio Capture* that is opened
+  later is heard in the replays: the buffer starts again with it, as on Windows (#653). Thanks to
+  @LoganHCDE.
+- macOS: desktop audio comes back after a few seconds when the system's sound service starts again,
+  instead of staying silent until Tinycorder was opened again (#654). Thanks to @LoganHCDE.
 - macOS: sizes and free space are those the Finder shows (#642). Thanks to @LoganHCDE.
 - macOS: when an update cannot be finished, for example with a full disk, the installer leaves the
   version that was there (#649). It also works when Cargo is set to build in another folder (#643).
