@@ -620,10 +620,10 @@ impl Ring {
         self.trim_audio();
     }
 
-    /// Audio from before the first video frame is of no use, nor is audio older than `length`.
+    /// Audio that ends before the first video frame is of no use, nor is audio older than `length`.
     fn trim_audio(&mut self) {
         let start = match (self.video.front(), self.audio.back()) {
-            (Some(video), _) => video.time,
+            (Some(video), _) => video.time - AAC_PACKET,
             (None, Some(audio)) => audio.time - self.length,
             (None, None) => return,
         };
@@ -768,8 +768,9 @@ mod tests {
         let covered = newest.time - first.time;
         assert!(covered >= 20 * TICKS_PER_SECOND, "only {covered} covered");
         assert!(covered < 22 * TICKS_PER_SECOND, "{covered} kept: more than one keyframe interval too many");
-        assert!(ring.audio[0].time >= first.time, "audio from before the first frame was kept");
-        assert!(ring.audio[0].time - first.time < TICKS_PER_SECOND / 40, "audio at the start is missing");
+        // From the packet that is playing at the first frame on.
+        assert!(ring.audio[0].time >= first.time - AAC_PACKET, "audio from before the first frame was kept");
+        assert!(ring.audio[0].time <= first.time, "audio at the start is missing");
     }
 
     #[test]
