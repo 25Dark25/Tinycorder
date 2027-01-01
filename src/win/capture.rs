@@ -142,7 +142,7 @@ pub fn list_audio_apps() -> Vec<AudioApp> {
             continue;
         }
         // Other windows are not asked: some have hundreds of children, and this runs twice a second
-        // while a recording waits for its application to be opened again.
+        // while a recording waits for its application to be opened.
         let children = if exe.eq_ignore_ascii_case(FRAME_HOST) { children(&w) } else { Vec::new() };
         let Some((pid, exe)) = app_process(pid, exe, &children) else { continue };
         if apps.iter().any(|a| a.exe.eq_ignore_ascii_case(&exe)) {
