@@ -210,6 +210,7 @@ seen at first sight:
   picture until it is shown again.
 - **Global hotkeys** go through the desktop, which keeps them: Tinycorder proposes its combinations
   and GNOME asks to confirm them; they can be changed in the system's keyboard settings.
+  A shortcut the desktop keeps cannot be typed into a hotkey field in Tinycorder.
   Push-to-talk needs a desktop that tells when a shortcut is let go; otherwise the
   microphone stays on after the first press.
 - **Webcam**: the desktop asks for permission the first time a camera is chosen.
@@ -313,8 +314,8 @@ of the interface.
 - A replay starts at a keyframe (one every 2 s), so it is up to 2 s longer than the maximum
   replay time.
 - Noise suppression downmixes the microphone to mono.
-- Hotkeys need Ctrl or Alt (F-keys excepted), and are off while Settings is open, except during a
-  recording or while the replay buffer runs.
+- Hotkeys need Ctrl or Alt (F-keys excepted). They pause while Settings waits for a new
+  combination and until you release the keys.
 
 ### Windows
 
@@ -329,12 +330,10 @@ of the interface.
   The key still does what it does in Windows, such as Caps Lock turning capitals on.
 - With desktop audio set to a specific output device (not *Default*), desktop audio still includes
   the application captured on its own, so that application is heard twice. The application is
-  chosen among applications with a window and found again by executable name. During
-  recording or replay, one opened later can take about a second to get its own channel. Until then its
-  sound can be in desktop audio, even if muted, and desktop audio pauses for about a tenth of a second
-  as it leaves it.
-- Minimize or close to tray keeps the window minimized and removes its taskbar button (a hidden window would
-  stop handling hotkeys); it still appears in Alt+Tab.
+  chosen among applications with a window and found again by executable name. During recording or
+  replay, one opened later can take about a second to get its own channel. Until then its sound can
+  be in desktop audio, even if muted, and desktop audio pauses for about a tenth of a second as it
+  leaves it.
 - The installer is per user: each Windows account that wants Tinycorder installs it. Uninstalling
   keeps the settings in `%APPDATA%\tinycorder`.
 

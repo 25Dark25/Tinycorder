@@ -324,6 +324,8 @@ struct Track {
     start: Option<u64>,
     samples: Vec<Sample>,
     chunks: Vec<Chunk>,
+    /// The header does not describe the `roll` group its samples are in: it is to be added.
+    add_roll_group: bool,
 }
 
 /// A sample is a sync sample unless its flags say "non-sync" (`sample_is_non_sync_sample`).
@@ -605,6 +607,26 @@ pub(crate) fn edit_list(wait: u64, length: u64, skipped: u64) -> Vec<u8> {
     body
 }
 
+/// The movie's timescale in the recordings GStreamer writes for this version: the mark that a first
+/// sound packet shorter than the 1024 samples of AAC is one the movie starts in the middle of. No
+/// earlier recording has it: GStreamer's own choice is 100 times the frame rate.
+pub(crate) const CUT_SOUND_TIMESCALE: u32 = 8192;
+
+/// Gives a sound track of such a recording the edit list of `fmp4`, for `full_index` to complete, and
+/// its roll group: GStreamer writes neither. The first packet gets its length back, and the list
+/// says how much of it to skip.
+fn add_edit_list(trak: &mut Node, track: &mut Track) {
+    let Node::Container(_, trak) = trak else { return };
+    let Some(first) = track.samples.first_mut().filter(|_| find(trak, b"edts").is_none()) else { return };
+    // Before the media, as the format asks.
+    let Some(media) = trak.iter().position(|n| matches!(n, Node::Container(kind, _) if kind == b"mdia")) else { return };
+    let skipped = 1024u32.saturating_sub(first.duration);
+    first.duration += skipped;
+    track.start.get_or_insert(0);
+    track.add_roll_group = true;
+    trak.insert(media, Node::Container(*b"edts", vec![Node::Leaf(*b"elst", edit_list(0, 0, skipped.into()))]));
+}
+
 /// Whether `node` is a sound track (`hdlr` of type `soun`).
 fn is_sound(node: &Node) -> bool {
     let Node::Container(kind, trak) = node else { return false };
@@ -668,6 +690,9 @@ fn rebuild_trak(trak: Vec<Node>, track: &Track, duration: u64, in_movie: u64) ->
                                     Node::Container(kind, stbl) if &kind == b"stbl" => {
                                         let mut stbl: Vec<Node> =
                                             stbl.into_iter().filter(|n| matches!(n, Node::Leaf(k, _) if k == b"stsd") || is_roll_group(n)).collect();
+                                        if track.add_roll_group {
+                                            stbl.push(full_box(b"sgpd", 1, &ROLL_GROUP));
+                                        }
                                         // The fragments' samples are all in the group the header describes.
                                         let grouped = stbl.iter().any(is_roll_group);
                                         stbl.extend(tables(track));
@@ -762,7 +787,7 @@ pub(crate) fn convert(file: &mut impl Storage, cut_short: bool) -> io::Result<bo
         return Ok(true);
     }
     let init_header = init_header.ok_or_else(|| invalid("no moov"))?;
-    let init = parse(&init_header.read_body(file)?)?;
+    let mut init = parse(&init_header.read_body(file)?)?;
 
     let mut tracks = Vec::new();
     for node in &init {
@@ -806,6 +831,12 @@ pub(crate) fn convert(file: &mut impl Storage, cut_short: bool) -> io::Result<bo
                 t.samples.truncate(samples);
                 t.chunks.truncate(chunks);
             }
+        }
+    }
+    if timescale(leaf(&init, b"mvhd")?)? == CUT_SOUND_TIMESCALE {
+        let traks = init.iter_mut().filter(|n| matches!(n, Node::Container(kind, _) if kind == b"trak"));
+        for (trak, track) in traks.zip(&mut tracks).filter(|(trak, _)| is_sound(trak)) {
+            add_edit_list(trak, track);
         }
     }
     let index = full_index(init, &tracks)?;
@@ -1129,6 +1160,39 @@ pub(crate) mod tests {
     fn a_fragmented_file_becomes_a_regular_one_with_every_sample_in_place() {
         let (original, video, audio) = fragmented();
         assert_regular(&converted(original, false).unwrap(), &video, &audio);
+    }
+
+    #[test]
+    fn sound_from_gstreamer_gets_an_edit_list_and_its_first_packet_whole() {
+        // The movie starts at the beginning of the first packet, or 600 samples into it, or the file is
+        // not one of this version's: its short packet is left as it is.
+        for (skipped, ours) in [(0, true), (600, true), (600, false)] {
+            let mut sound = audio(3);
+            sound[0].duration -= skipped;
+            let scale = if ours { CUT_SOUND_TIMESCALE } else { 6000 };
+            let init = init_with(&[b"mvhd"], |mvhd| mvhd[20..24].copy_from_slice(&scale.to_be_bytes()));
+            let mut file = [bx(b"ftyp", b"mp42\0\0\0\0mp41isom"), init].concat();
+            file.extend(fragment(file.len(), &video(&[300, 20], &[0, 0]), &sound, (0, 0), Style::Default));
+            for cut_short in [false, true] {
+                let file = converted(file.clone(), cut_short).unwrap();
+                let (at, _) = *top_level(&file).last().unwrap();
+                let moov = parse(&file[at as usize + 8..]).unwrap();
+                let traks: Vec<_> = moov.iter().filter_map(|n| if let Node::Container(_, trak) = n { Some(trak) } else { None }).collect();
+                assert!(find(traks[0], b"edts").is_none(), "the picture has none");
+                let durations: Vec<u32> = read_back(&file, traks[1]).iter().map(|s| s.1).collect();
+                if !ours {
+                    assert_eq!(durations, [424, 1024, 1024]);
+                    assert!(find(traks[1], b"edts").is_none());
+                    continue;
+                }
+                assert_eq!(durations, [1024; 3], "{skipped} skipped");
+                let played = (u64::from(3 * 1024 - skipped) * u64::from(scale)).div_ceil(48_000);
+                assert_eq!(leaf(children(traks[1], b"edts").unwrap(), b"elst").unwrap(), edit_list(0, played, skipped.into()));
+                let stbl = children(children(children(traks[1], b"mdia").unwrap(), b"minf").unwrap(), b"stbl").unwrap();
+                assert!(leaf(stbl, b"sgpd").unwrap().ends_with(&ROLL_GROUP));
+                assert!(leaf(stbl, b"sbgp").unwrap().ends_with(&all_in_roll_group(3)));
+            }
+        }
     }
 
     #[test]

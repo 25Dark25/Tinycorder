@@ -1640,10 +1640,6 @@ impl App {
             None
         };
         self.starting = None;
-        // As from the tray: Settings applies a copy of the config taken when it opened.
-        if !matches!(file, Some(Err(_))) && self.settings.is_some() && !self.is_session_active() {
-            return self.announce(failed(tr!("Cierra los ajustes para empezar.", "Close Settings to start.").into()));
-        }
         // One of a file saved meanwhile, which the start would clear.
         let error = self.status.take_if(|s| s.error);
         match file {
@@ -2324,11 +2320,26 @@ impl App {
                 Err(e) => Updating::Failed(tr!("No se pudo descargar la actualización: {}", "Could not download the update: {}", e)),
             };
         }
+        // Keep it minimized so eframe handles hotkeys and tray clicks. Do this before Show:
+        // until the next frame the window still reads as minimized and would go back to the tray.
+        let minimized = ctx.input(|i| i.viewport().minimized);
+        // If creating the tray icon failed, the taskbar must still offer a way back.
+        let to_tray = (self.config.minimize_to_tray || self.closed_to_tray) && self.tray.is_some();
+        if to_tray && !self.hidden && minimized == Some(true) {
+            self.set_taskbar_button(false);
+            self.hidden = true;
+        } else if self.hidden && (!to_tray || minimized == Some(false)) {
+            // Restored some other way, or no longer minimizing to the tray.
+            self.set_taskbar_button(true);
+            self.hidden = false;
+        }
+        if minimized == Some(false) {
+            self.closed_to_tray = false;
+        }
         let commands: Vec<TrayCommand> = self.tray_commands.lock().unwrap().drain(..).collect();
         for command in commands {
             match command {
-                // Settings applies a copy of the config taken when it opened, which a session started
-                // now would not be in; stopping is fine.
+                // The tray still asks to close Settings before starting a new session.
                 TrayCommand::ToggleRecording | TrayCommand::ToggleReplay if self.settings.is_some() && !self.is_session_active() => {
                     self.announce(failed(tr!("Cierra los ajustes para empezar.", "Close Settings to start.").into()));
                 }
@@ -2358,22 +2369,6 @@ impl App {
                 self.screen = screen;
                 self.apply_capture_visibility();
             }
-        }
-        // Minimize to tray: the window stays minimized (a hidden window would stop eframe from
-        // handling hotkeys and tray clicks) and only loses its taskbar button.
-        let minimized = ctx.input(|i| i.viewport().minimized);
-        // If creating the tray icon failed, the taskbar must still offer a way back.
-        let to_tray = (self.config.minimize_to_tray || self.closed_to_tray) && self.tray.is_some();
-        if to_tray && !self.hidden && minimized == Some(true) {
-            self.set_taskbar_button(false);
-            self.hidden = true;
-        } else if self.hidden && (!to_tray || minimized == Some(false)) {
-            // Restored some other way (e.g. Alt+Tab), or no longer minimizing to the tray.
-            self.set_taskbar_button(true);
-            self.hidden = false;
-        }
-        if minimized == Some(false) {
-            self.closed_to_tray = false;
         }
         let state = TrayState {
             recording: self.is_recording(),
@@ -2615,7 +2610,6 @@ impl App {
         if let Some(dialog) = &mut self.settings {
             dialog.draft.start_with_windows = crate::platform::sys::starts_with_windows();
         }
-        self.sync_hotkeys();
     }
 
     fn apply_settings(&mut self, new: Config) {
@@ -2758,7 +2752,10 @@ impl App {
         if let Some(hotkeys) = &mut self.hotkeys {
             hotkeys.unbind();
         }
-        self.set_push_to_talk(false);
+        // The release of a held talk key will not come. Keep the microphone gated.
+        self.talking = [false; 2];
+        self.apply_mic_gain();
+        self.actions.lock().unwrap().clear();
     }
 
     /// Turns push-to-talk on or off; either way it starts with its hotkey up, as a release
@@ -2770,17 +2767,25 @@ impl App {
         self.apply_mic_gain();
     }
 
-    /// While Settings is open the global hotkeys are let go: registered combinations never reach
-    /// the window, so they could not be typed again. But not while a recording or the replay
-    /// buffer runs, which locks every setting: Stop and Pause must still work from a game.
-    fn sync_hotkeys(&mut self) {
-        let wanted = hotkeys_wanted(self.settings.is_some(), self.is_session_active());
-        if wanted != self.hotkeys_bound {
-            if wanted {
-                self.bind_hotkeys();
-            } else {
+    /// The global hotkeys are let go while a field of Settings waits for a combination: a
+    /// registered one never reaches the window. They come back once its keys are up, or it would
+    /// act at once, and while another window has the focus, which gets the keys.
+    fn sync_hotkeys(&mut self, ctx: &egui::Context) {
+        // `raw`: the only focus eframe keeps up to date while the window is minimized.
+        let focused = ctx.input(|i| i.raw.focused);
+        if focused && self.settings.as_ref().is_some_and(|dialog| dialog.capturing.is_some()) {
+            if self.hotkeys_bound {
                 self.unbind_hotkeys();
             }
+        } else if !(self.hotkeys_bound || focused && keys_still_down(ctx)) {
+            // The desktop still has them: bound again, it may ask the user again.
+            #[cfg(target_os = "linux")]
+            if let Some(hotkeys) = &mut self.hotkeys {
+                hotkeys.resume();
+                self.hotkeys_bound = true;
+                return;
+            }
+            self.bind_hotkeys();
         }
     }
 
@@ -3688,13 +3693,11 @@ impl App {
     // ------------------------------------------------------------------ settings dialog
 
     fn settings_dialog(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
-        if self.settings.is_none() {
-            return;
-        }
-        // A recording may have started or stopped since the dialog opened.
-        self.sync_hotkeys();
         let Some(dialog) = &mut self.settings else { return };
         let recording = matches!(self.rec, RecState::Active { .. });
+        if recording {
+            dialog.capturing = None;
+        }
         // The size of what is recorded, for how much a minute of it takes.
         let source = self.preview.as_ref().and_then(Session::source_size);
         // Read before the dialog runs: Escape there ends the wait for a hotkey, and must not then
@@ -3750,7 +3753,7 @@ impl App {
                         decision = Some(false);
                     }
                     let ok = Button::new(RichText::new(tr!("Aceptar", "OK")).color(Color32::WHITE)).fill(PRIMARY);
-                    if ui.add(ok.min_size(vec2(92.0, 30.0))).clicked() {
+                    if ui.add_enabled(!recording, ok.min_size(vec2(92.0, 30.0))).clicked() {
                         decision = Some(true);
                     }
                     // The version, the same in every language, in the row's free space on the left,
@@ -3778,14 +3781,13 @@ impl App {
             Some(true) => {
                 let draft = self.settings.take().expect("dialog is open").draft;
                 self.apply_settings(draft);
-                self.sync_hotkeys();
+                // Also tries again those that failed.
+                self.bind_hotkeys();
             }
-            Some(false) => {
-                self.settings = None;
-                self.sync_hotkeys();
-            }
+            Some(false) => self.settings = None,
             None => {}
         }
+        self.sync_hotkeys(ctx);
     }
 
     /// Closing the window while recording asks first, however it was closed (its button, Exit, the
@@ -4300,6 +4302,10 @@ impl eframe::App for App {
     }
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Settings may have closed with a key down, or the window be out of sight.
+        if !self.hotkeys_bound {
+            self.sync_hotkeys(ctx);
+        }
         self.poll(ctx);
         #[cfg(windows)]
         self.update_region_border();
@@ -6129,9 +6135,9 @@ fn restart_on_ok(changed: bool, failed: bool, session_active: bool) -> bool {
     !session_active && (changed || failed)
 }
 
-/// Whether the global hotkeys should be registered (see `App::sync_hotkeys`).
-fn hotkeys_wanted(settings_open: bool, session_active: bool) -> bool {
-    !settings_open || session_active
+/// Whether a key that a hotkey can have is down, as far as the window was told.
+fn keys_still_down(ctx: &egui::Context) -> bool {
+    ctx.input(|i| i.keys_down.iter().any(|&key| crate::platform::hotkeys::supports(key) || crate::platform::hotkeys::alone(key)))
 }
 
 /// Whether the application's audio has to be captured again: the process captured is not the
@@ -6593,10 +6599,10 @@ mod tests {
         }
         assert!(said(&mut app).contains("no such server"));
 
-        // Settings would undo what a session started now changes in the config.
+        // A hotkey can start a recording in Settings even if the folder takes its time.
         app.open_settings();
         waiting(&mut app, &dir).send(file()).unwrap();
-        assert!(said(&mut app).starts_with("Cierra los ajustes"));
+        assert!(said(&mut app).starts_with("Añade una fuente"));
         waiting(&mut app, &dir).send(Err(std::io::Error::other("no such server"))).unwrap();
         assert!(said(&mut app).contains("no such server"));
         app.settings = None;
@@ -6936,6 +6942,7 @@ mod tests {
             assert_eq!(live, app.channel(InputKind::Microphone).2);
             live
         };
+        app.bind_hotkeys();
         app.apply_mic_gain();
         assert_eq!(mic_gain(&app), 0.25, "without push-to-talk the mic is heard");
         app.set_push_to_talk(true);
@@ -6955,11 +6962,13 @@ mod tests {
         app.config.mic_muted = true;
         app.handle(&ctx, Action::Talk(0, true));
         assert_eq!(mic_gain(&app), 0.0, "muted and held");
-        app.config.mic_muted = false;
-        // Hotkeys let go (Settings open) while held: the release never comes, so it is not
-        // waited for, and push-to-talk starts again with the hotkey up.
+        app.handle(&ctx, Action::ToggleMicMute);
+        app.settings = settings_on(SettingsPage::General);
+        settings_pass(&ctx, &mut app, Vec::new());
+        assert_eq!(mic_gain(&app), 0.25, "opening Settings keeps the held key");
+        // A field waiting for a new key will not hear the release.
         app.unbind_hotkeys();
-        assert_eq!(mic_gain(&app), 0.25, "push-to-talk off while its hotkey is not registered");
+        assert_eq!(mic_gain(&app), 0.0, "editing a hotkey must not open the microphone");
         app.set_push_to_talk(true);
         assert_eq!(mic_gain(&app), 0.0, "on again, not held");
         // Off because the desktop said it has no key, which its first press proves wrong.
@@ -7006,20 +7015,47 @@ mod tests {
     }
 
     #[test]
-    fn hotkeys_stay_registered_while_settings_are_locked() {
-        // Settings open while recording: everything there is locked, and Stop and Pause must
-        // still work from a game.
-        assert!(hotkeys_wanted(true, true));
-        // Settings open otherwise: let go, so a combination can be typed there.
-        assert!(!hotkeys_wanted(true, false));
-        assert!(hotkeys_wanted(false, false));
+    fn hotkeys_stay_registered_until_a_field_waits_for_a_key() {
+        let ctx = test_context();
         let mut app = test_app();
-        app.settings = Some(SettingsDialog { draft: Config::default(), page: SettingsPage::General, capturing: None });
-        app.sync_hotkeys();
+        app.bind_hotkeys();
+        app.settings = settings_on(SettingsPage::Hotkeys);
+        settings_pass(&ctx, &mut app, Vec::new());
+        assert!(app.hotkeys_bound, "opening Settings let the hotkeys go");
+        app.settings.as_mut().unwrap().capturing = Some(0);
+        settings_pass(&ctx, &mut app, Vec::new());
         assert!(!app.hotkeys_bound);
-        app.settings = None;
-        app.sync_hotkeys();
+        let key = |pressed| egui::Event::Key { key: egui::Key::F9, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+        settings_pass(&ctx, &mut app, vec![key(true)]);
+        assert!(!app.hotkeys_bound, "F9 is still down");
+        settings_pass(&ctx, &mut app, vec![key(false)]);
         assert!(app.hotkeys_bound);
+        assert_eq!(app.settings.as_ref().unwrap().draft.hotkeys.record.as_deref(), Some("F9"));
+        assert_eq!(app.config.hotkeys.record.as_deref(), Some("Ctrl+Alt+R"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn starting_a_session_locks_the_draft_until_it_stops() {
+        let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
+        i18n::set(Language::English);
+        let ctx = test_context();
+        let mut app = test_app();
+        app.settings = settings_on(SettingsPage::Hotkeys);
+        app.settings.as_mut().unwrap().draft.hotkeys.record = Some("F9".into());
+        let opts = SessionOptions { source: SourceId::Window(0), fps: 30, cursor: false, preview_fps: 5, record: None };
+        app.rec = RecState::Active { session: Session::start(opts, None).unwrap(), mixer: None, recording: None, replay: true };
+        let ok_enabled = |app: &mut App| {
+            let read = read_window(&ctx, app);
+            !read.iter().find(|(_, name, _)| name == "OK").unwrap().2.is_disabled()
+        };
+        assert!(!ok_enabled(&mut app));
+        assert!(app.hotkeys_bound);
+        app.rec = RecState::Idle;
+        assert!(ok_enabled(&mut app));
+        assert_eq!(app.settings.as_ref().unwrap().draft.hotkeys.record.as_deref(), Some("F9"));
+        assert_eq!(app.config.hotkeys.record.as_deref(), Some("Ctrl+Alt+R"));
+        i18n::set(Language::Spanish);
     }
 
     #[test]
@@ -9332,6 +9368,25 @@ mod tests {
     }
 
     #[test]
+    fn a_waiting_field_keeps_no_hotkey_off_while_the_window_is_left() {
+        let (ctx, mut app, mut frame) = (test_context(), test_app(), eframe::Frame::_new_kittest());
+        app.bind_hotkeys();
+        app.settings = settings_on(SettingsPage::Hotkeys);
+        app.settings.as_mut().unwrap().capturing = Some(0);
+        settings_pass(&ctx, &mut app, Vec::new());
+        let alt = egui::Event::Key { key: egui::Key::AltLeft, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+        settings_pass(&ctx, &mut app, vec![alt]);
+        assert!(!app.hotkeys_bound);
+        // Minimized, the window gets no pass of its own: only `logic` runs.
+        let mut input = egui::RawInput { focused: false, ..Default::default() };
+        input.viewports.entry(egui::ViewportId::ROOT).or_default().minimized = Some(true);
+        let _ = ctx.run_logic(&input, |ctx| eframe::App::logic(&mut app, ctx, &mut frame));
+        assert!(app.hotkeys_bound);
+        settings_pass(&ctx, &mut app, vec![egui::Event::WindowFocused(false), egui::Event::WindowFocused(true)]);
+        assert!(!app.hotkeys_bound && app.settings.as_ref().unwrap().capturing == Some(0), "back in the window");
+    }
+
+    #[test]
     fn a_key_alone_is_one_let_go_with_no_other_pressed_since_the_wait_began() {
         let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
         use egui::Key::{AltLeft, AltRight, C, ControlLeft, Exclamationmark, Num1, ShiftLeft, T, V};
@@ -10275,6 +10330,7 @@ mod tests {
         // Pressed by the screen reader, with the focus still on the page's button.
         let read = ask_window(&ctx, &mut app, vec![request(&read, Action::Click, "Add another combination: Start / Stop Recording", None)]);
         assert_eq!(app.settings.as_ref().unwrap().capturing, Some(HOTKEY_ACTIONS));
+        assert!(!app.hotkeys_bound);
         let focused = ctx.memory(|m| m.focused()).expect("a focus").accesskit_id();
         assert!(read.iter().any(|(id, name, _)| *id == focused && name == "Start / Stop Recording: Press a combination…"));
         i18n::set(Language::Spanish);
