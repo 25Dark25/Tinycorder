@@ -18,6 +18,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Hotkeys work while Settings is open. They pause only while a field waits for a new combination. During a
+  recording, *OK* in Settings is off until it ends (#686). Thanks to @LoganHCDE.
+- Windows: in the system tray, Tinycorder is no longer in Alt+Tab, nor back in the taskbar after Explorer
+  starts again (#685). Thanks to @LoganHCDE.
+- Windows: *Application Audio Capture* also lists applications that are playing sound without a window, such
+  as a music player closed to the system tray (#688). Thanks to @LoganHCDE.
 - macOS: windows in full screen and those without a title, such as System Settings and Photos, can be
   recorded (#666). Thanks to @LoganHCDE.
 - macOS: a window that is minimized or hidden while it is recorded no longer ends the recording, which goes
@@ -34,6 +40,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Windows and macOS: when the application of *Application Audio Capture* is closed and opened again during a
   recording, its sound goes on in its own channel. It moved to desktop audio, and was recorded even if the
   application was muted (#659). Thanks to @LoganHCDE.
+- Windows and macOS: an application chosen in *Application Audio Capture* that is opened during a recording
+  gets its own channel within about a second. Its sound stayed in desktop audio, even if the application was
+  muted. The replay buffer also goes on with it and keeps what it had: on Windows it started again, and on
+  macOS the application was not heard in the replays (#653, #687). Thanks to @LoganHCDE.
+- Linux: the sound of a recording is in time with the picture. It was up to 43 ms late (#684). Recordings made
+  before stay as they are. Thanks to @LoganHCDE.
 - Linux with GStreamer 1.20, as in Ubuntu 22.04: recordings with sound are finished and repaired; most ended
   with an error (#661). Thanks to @LoganHCDE.
 - Deleting `settings.json` goes back to the default settings also for those who had used Obs Lite, this
@@ -42,9 +54,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   nothing (#645). Thanks to @LoganHCDE.
 - macOS: a hotkey with Option is the key that was pressed also on keyboards where Option types other
   signs, such as the German one (#650). One that did not work has to be set again. Thanks to @LoganHCDE.
-- macOS: with the replay buffer on, an application chosen in *Application Audio Capture* that is opened
-  later is heard in the replays: the buffer starts again with it, as on Windows (#653). Thanks to
-  @LoganHCDE.
 - macOS: desktop audio comes back after a few seconds when the system's sound service starts again,
   instead of staying silent until Tinycorder was opened again (#654). Thanks to @LoganHCDE.
 - macOS: names in other alphabets and emoji are shown instead of empty boxes (#675). Thanks to @LoganHCDE.
