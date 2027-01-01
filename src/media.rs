@@ -224,6 +224,14 @@ impl<M: Muxer> Outputs<M> {
         }
     }
 
+    /// Withdraws a recording before its file exists. A first keyframe arriving while capture
+    /// stops must not create a file after its repair entry has been removed.
+    /// A failed recording keeps its path and repair entry so the failure is reported at Stop.
+    pub fn cancel_unstarted_file(&mut self) -> Option<PathBuf> {
+        if self.file.is_some() || self.error.is_some() { return None }
+        self.path.take()
+    }
+
     pub fn file_paused(&self) -> bool {
         self.paused
     }
@@ -717,6 +725,30 @@ mod tests {
         fn finish(self) -> Result<(), String> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn a_late_keyframe_cannot_start_a_cancelled_file() {
+        let mut outputs = Outputs::<Timing>::default();
+        outputs.set_replay(Some(20));
+        let path = PathBuf::from("rec.mp4");
+        outputs.start_file(path.clone());
+        outputs.audio(vec![packet(0, true)]);
+        assert_eq!(outputs.cancel_unstarted_file(), Some(path.clone()));
+        outputs.video(packet(0, true), || Ok(Arc::default()));
+        assert!(outputs.take_file().is_none());
+        assert!(outputs.replay().is_ok());
+
+        outputs.start_file(path.clone());
+        outputs.video(packet(TICKS_PER_SECOND, true), || unreachable!());
+        assert_eq!(outputs.cancel_unstarted_file(), None);
+        assert_eq!(outputs.take_file().unwrap().finish().unwrap(), path);
+
+        outputs.start_file(path);
+        outputs.record_error("encoder failed".into());
+        assert_eq!(outputs.cancel_unstarted_file(), None);
+        assert!(outputs.failed());
+        assert_eq!(outputs.take_file().unwrap().finish().unwrap_err(), "encoder failed");
     }
 
     #[test]

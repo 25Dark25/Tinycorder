@@ -332,6 +332,8 @@ const LOW_DISK: u64 = 5 << 30;
 pub struct App {
     config: Config,
     sources: Vec<Source>,
+    /// The selected window while it is minimized or hidden, so not among them (macOS): its row stays.
+    hidden_source: Option<Source>,
     selected: Option<SourceId>,
     system_devices: Vec<Device>,
     mic_devices: Vec<Device>,
@@ -547,6 +549,7 @@ impl App {
             capture_error: None,
             config,
             sources: Vec::new(),
+            hidden_source: None,
             selected: None,
             system_devices: Vec::new(),
             mic_devices: Vec::new(),
@@ -785,6 +788,23 @@ impl App {
         matches!(self.rec, RecState::Active { recording: Some(_), .. })
     }
 
+    /// No picture has come for the recording yet, as of a window hidden from the start (macOS): it has
+    /// no file, and stopped now it leaves none.
+    fn nothing_recorded(&self) -> bool {
+        self.is_recording() && self.active_session().is_some_and(|s| s.shared.frames.load(Ordering::Relaxed) == 0)
+    }
+
+    /// Before the recording is stopped: without a file there is none to repair at the next start.
+    fn forget_empty_recording(&mut self) {
+        let Some(session) = self.active_session().filter(|_| self.nothing_recorded()) else { return };
+        // A picture may have arrived while we waited for the encoder's output lock.
+        let mut outputs = session.shared.outputs.lock().unwrap();
+        if session.shared.frames.load(Ordering::Relaxed) == 0 && let Some(path) = outputs.cancel_unstarted_file() {
+            drop(outputs);
+            self.config.recording_finished(&path);
+        }
+    }
+
     fn is_replaying(&self) -> bool {
         matches!(self.rec, RecState::Active { replay: true, .. })
     }
@@ -818,7 +838,12 @@ impl App {
     /// Lists the sources again (windows come and go). The selection is left as it is: only the
     /// user changes it, and a source that went away is noticed when its capture ends.
     fn refresh_source_list(&mut self) {
-        self.sources = capture::list_sources();
+        self.set_sources(capture::list_sources());
+    }
+
+    fn set_sources(&mut self, sources: Vec<Source>) {
+        self.hidden_source = self.selected_source().filter(|s| cfg!(target_os = "macos") && out_of_sight(s, &sources, capture::window_open)).cloned();
+        self.sources = sources;
     }
 
     /// At start-up: selects the saved source, or else the first one.
@@ -940,7 +965,7 @@ impl App {
     }
 
     fn selected_source(&self) -> Option<&Source> {
-        self.selected.and_then(|id| self.sources.iter().find(|s| s.id == id))
+        self.selected.and_then(|id| self.sources.iter().chain(&self.hidden_source).find(|s| s.id == id))
     }
 
     fn select_source(&mut self, ctx: &egui::Context, id: SourceId) {
@@ -1860,6 +1885,7 @@ impl App {
     }
 
     fn stop_recording(&mut self, ctx: &egui::Context) {
+        self.forget_empty_recording();
         let RecState::Active { session, recording, replay, .. } = &mut self.rec else { return };
         if recording.is_none() {
             return;
@@ -1889,6 +1915,7 @@ impl App {
 
     /// Ends capture and encoding, writing out the recording if there is one.
     fn stop_session(&mut self, ctx: &egui::Context, why: StopReason) {
+        self.forget_empty_recording();
         let RecState::Active { session, mixer, recording, replay } = std::mem::replace(&mut self.rec, RecState::Idle) else {
             return;
         };
@@ -2141,7 +2168,7 @@ impl App {
         let again = self.pick_pending && !first;
         self.listing = generation;
         let saved = self.on_saved_source();
-        self.sources = capture::listed_sources();
+        self.set_sources(capture::listed_sources());
         self.audio_apps = capture::listed_audio_apps();
         if self.pick_pending && error.is_some() {
             const AFTER: Duration = Duration::from_secs(5);
@@ -3484,7 +3511,7 @@ impl App {
 
     /// Whether the status bar says that the window is minimized. Not over an error, nor over a file
     /// saved from this session: Alt+Tab minimizes many full-screen games, just to save a replay.
-    #[cfg(windows)]
+    #[cfg(not(target_os = "linux"))]
     fn waits_for_window(&self) -> bool {
         self.active_session().is_some_and(|session| {
             let captured = session.shared.frames.load(Ordering::Relaxed) > 0;
@@ -3511,7 +3538,7 @@ impl App {
                 // new one each time that changes.
                 let place = egui::UiBuilder::new().scope_id(egui::Id::unique("status")).layout(Layout::left_to_right(Align::Center));
                 ui.scope_builder(place, |ui| {
-                    #[cfg(windows)]
+                    #[cfg(not(target_os = "linux"))]
                     if self.waits_for_window() {
                         let text = tr!("La ventana está minimizada u oculta: muéstrala para grabarla", "The window is minimized or hidden: show it to record it");
                         announced(&ui.add(egui::Label::new(RichText::new(text).small().color(TEXT_MUTED)).truncate()));
@@ -3744,7 +3771,9 @@ impl App {
             self.hide_to_tray(ctx);
             return;
         }
-        if self.is_recording() {
+        // The question says that the recording will be saved.
+        let nothing_to_save = cfg!(target_os = "macos") && self.nothing_recorded();
+        if self.is_recording() && !nothing_to_save {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.exit_dialog = true;
             // Minimized or in the tray, the question would not be seen.
@@ -4332,6 +4361,7 @@ impl eframe::App for App {
         if self.window_place.is_some() {
             self.config.window = self.window_place;
         }
+        self.forget_empty_recording();
         // Saved first, in case finishing the recording hangs.
         let _ = self.save_settings();
         if let Some(path) = finish_on_exit(std::mem::replace(&mut self.rec, RecState::Idle)) {
@@ -5982,6 +6012,11 @@ fn new_window(sources: &[Source], known: &[SourceId], label: Option<&str>, owner
         .map(|s| s.id)
 }
 
+/// Whether `source` is a window that is open but not among the `listed`: minimized or hidden.
+fn out_of_sight(source: &Source, listed: &[Source], open: impl Fn(isize) -> bool) -> bool {
+    matches!(source.id, SourceId::Window(w) if listed.iter().all(|s| s.id != source.id) && open(w))
+}
+
 /// What the status bar says while push-to-talk is off for want of a key (see `App::talk_keyless`).
 fn talk_without_a_key() -> &'static str {
     tr!("Pulsar para hablar no tiene tecla en el escritorio: el micrófono se oye siempre", "Push-to-Talk has no key on the desktop: the microphone is always heard")
@@ -6112,6 +6147,7 @@ mod tests {
         let mut app = App {
             config: Config::default(),
             sources: Vec::new(),
+            hidden_source: None,
             selected: None,
             system_devices: Vec::new(),
             mic_devices: Vec::new(),
@@ -6635,6 +6671,31 @@ mod tests {
         let still = listed();
         let _ = std::fs::remove_dir_all(std::env::temp_dir().join(format!("tinycorder-test-{}", std::process::id())));
         assert!(started && !still, "still there after the next check");
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn a_recording_without_a_picture_is_not_repaired_at_the_next_start() {
+        let _settings = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
+        let ctx = test_context();
+        // Whether it is still to be repaired after `stop`, with `frames` pictures captured.
+        let left = |frames, replay, stop: &dyn Fn(&mut App)| {
+            let mut app = test_app();
+            let opts = SessionOptions { source: SourceId::Window(0), fps: 30, cursor: false, preview_fps: 5, record: None };
+            app.rec = RecState::Active { session: Session::start(opts, None).unwrap(), mixer: None, recording: None, replay };
+            app.record_into(&ctx, Ok(PathBuf::from("empty.mp4")));
+            app.active_session().unwrap().shared.frames.store(frames, Ordering::Relaxed);
+            let listed = |app: &App| app.config.unfinished.iter().any(|u| u.path == Path::new("empty.mp4"));
+            assert!(listed(&app));
+            stop(&mut app);
+            listed(&app)
+        };
+        for replay in [false, true] {
+            assert!(!left(0, replay, &|app| app.stop_recording(&ctx)));
+            assert!(!left(0, replay, &|app| eframe::App::on_exit(app, None)));
+            assert!(left(9, replay, &|app| app.stop_recording(&ctx)), "its file may not be whole yet");
+        }
+        let _ = std::fs::remove_dir_all(std::env::temp_dir().join(format!("tinycorder-test-{}", std::process::id())));
     }
 
     #[test]
@@ -8647,6 +8708,25 @@ mod tests {
         assert!(!app.quitting, "the close button hides the window in the tray again");
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_recording_without_a_picture_yet_is_not_asked_about() {
+        let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut app = test_app();
+        let opts = SessionOptions { source: SourceId::Window(0), fps: 30, cursor: false, preview_fps: 5, record: None };
+        app.rec = RecState::Active { session: Session::start(opts, None).unwrap(), mixer: None, recording: Some(Recording), replay: false };
+        let mut asked = |frames| {
+            app.active_session().unwrap().shared.frames.store(frames, Ordering::Relaxed);
+            let mut input = egui::RawInput::default();
+            input.viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
+            let mut output = test_context().run_ui(input, |ui| app.ask_before_exit(ui.ctx()));
+            output.textures_delta.clear(); // no renderer
+            app.exit_dialog
+        };
+        assert!(!asked(0), "nothing would be saved");
+        assert!(asked(9));
+    }
+
     /// What a dialog draws, once the first passes have sized it.
     fn dialog_shapes(ctx: &egui::Context, mut dialog: impl FnMut(&egui::Context)) -> Vec<egui::Shape> {
         drawn(ctx, vec2(1280.0, 720.0), |ui| dialog(ui.ctx()))
@@ -8906,6 +8986,28 @@ mod tests {
         app.config.camera = Some(CameraConfig { device: "cam".into(), name: "Cam".into(), place: Place::default(), only: false });
         assert!(listed(&mut app, "Cam"), "the camera cannot be removed");
         assert!(!listed(&mut app, "No hay ninguna fuente"));
+    }
+
+    #[test]
+    fn a_hidden_window_keeps_its_row() {
+        let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
+        let window = |id, label: &str| Source { id: SourceId::Window(id), label: label.into() };
+        let (notes, others) = (window(1, "Notes"), [window(2, "Other")]);
+        assert!(out_of_sight(&notes, &others, |_| true));
+        assert!(!out_of_sight(&notes, &others, |_| false), "it was closed");
+        assert!(!out_of_sight(&notes, std::slice::from_ref(&notes), |_| true), "it is listed");
+        assert!(!out_of_sight(&Source { id: SourceId::Monitor(1), label: "Display 1".into() }, &others, |_| true));
+
+        let mut app = test_app();
+        (app.sources, app.hidden_source, app.selected) = (others.into(), Some(notes), Some(SourceId::Window(1)));
+        let mut row = |id| {
+            app.selected = Some(SourceId::Window(id));
+            let ctx = test_context();
+            sources_pass(&ctx, &mut app, Vec::new());
+            sources_pass(&ctx, &mut app, Vec::new()).iter().any(|(text, _)| text == "Notes")
+        };
+        assert!(row(1));
+        assert!(!row(2), "another one was chosen since");
     }
 
     #[test]

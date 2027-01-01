@@ -226,9 +226,49 @@ fn windows(content: &Objc<objc2_screen_capture_kit::SCShareableContent>) -> Vec<
     out
 }
 
-/// Whether the window is still open.
+/// Whether the window is still open, minimized or hidden too.
 pub fn window_open(id: isize) -> bool {
-    window_info(id, |_| ()).is_some()
+    window_on_screen(id) || window_info(id, |_| ()).is_some() && window_has_space(id).unwrap_or_else(|| window_listed(id))
+}
+
+/// Whether macOS lists the window: a minimized or hidden one it does not, nor one closed but kept.
+fn window_listed(id: isize) -> bool {
+    let Ok(id) = u32::try_from(id) else { return false };
+    // kCGWindowListOptionIncludingWindow: the window itself, if it exists.
+    let list = unsafe { CGWindowListCopyWindowInfo(1 << 3, id) };
+    if list.is_null() {
+        return false;
+    }
+    let count = unsafe { CFArrayGetCount(list) };
+    unsafe { CFRelease(list) };
+    count > 0
+}
+
+/// Whether a window that is not on the screen is on a Space. Some programs keep a window that was
+/// closed, to show it again later: Safari on macOS 26, Notes on macOS 15. macOS describes it exactly
+/// as a minimized or hidden one, but it is on no Space, and those stay on theirs. No public function
+/// tells that: these two are Apple's own. They are looked up when needed. None where they are missing
+/// or answer something else: a minimized or hidden window counts as closed then.
+fn window_has_space(id: isize) -> Option<bool> {
+    type Connection = unsafe extern "C" fn() -> i32;
+    type Spaces = unsafe extern "C" fn(connection: i32, kinds: i32, windows: *const std::ffi::c_void) -> *const std::ffi::c_void;
+    let Ok(id) = u32::try_from(id) else { return Some(false) };
+    let find = |name: &std::ffi::CStr| unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) };
+    let (connection, spaces) = (find(c"CGSMainConnectionID"), find(c"CGSCopySpacesForWindows"));
+    if connection.is_null() || spaces.is_null() {
+        return None;
+    }
+    let connection = unsafe { std::mem::transmute::<*mut libc::c_void, Connection>(connection) };
+    let spaces = unsafe { std::mem::transmute::<*mut libc::c_void, Spaces>(spaces) };
+    let windows = NSArray::from_retained_slice(&[objc2_foundation::NSNumber::new_u32(id)]);
+    // 7: Spaces of every kind, the current one and the others.
+    let list = unsafe { spaces(connection(), 7, (&raw const *windows).cast()) };
+    if list.is_null() {
+        return None;
+    }
+    let count = unsafe { (CFGetTypeID(list) == CFArrayGetTypeID()).then(|| CFArrayGetCount(list)) };
+    unsafe { CFRelease(list) };
+    Some(count? > 0)
 }
 
 /// The process a window belongs to.
@@ -281,11 +321,20 @@ fn shape(source: SourceId) -> Option<[usize; 4]> {
     Some([size.width.round() as usize, size.height.round() as usize, pixels, points])
 }
 
-/// What `read` takes from the system's description of the window, if it is open.
+/// What `read` takes from the system's description of the window, if it exists: asked by its number,
+/// as `CGWindowListCopyWindowInfo` leaves out one that is minimized or hidden.
 fn window_info<T>(id: isize, read: impl FnOnce(*const std::ffi::c_void) -> T) -> Option<T> {
-    let id = u32::try_from(id).ok()?;
-    // kCGWindowListOptionIncludingWindow: the window itself, if it exists.
-    let list = unsafe { CGWindowListCopyWindowInfo(1 << 3, id) };
+    let id = [u32::try_from(id).ok()? as usize as *const std::ffi::c_void];
+    let list = unsafe {
+        // The numbers themselves, not objects.
+        let ids = CFArrayCreate(std::ptr::null(), id.as_ptr(), 1, std::ptr::null());
+        if ids.is_null() {
+            return None;
+        }
+        let list = CGWindowListCreateDescriptionFromArray(ids);
+        CFRelease(ids);
+        list
+    };
     if list.is_null() {
         return None;
     }
@@ -319,6 +368,7 @@ unsafe extern "C" {
     fn CGDisplayBounds(display: u32) -> CGRect;
     fn CGRectMakeWithDictionaryRepresentation(dictionary: *const std::ffi::c_void, rect: *mut CGRect) -> bool;
     fn CGWindowListCopyWindowInfo(option: u32, relative_to: u32) -> *const std::ffi::c_void;
+    fn CGWindowListCreateDescriptionFromArray(windows: *const std::ffi::c_void) -> *const std::ffi::c_void;
     fn CGDisplayCopyDisplayMode(display: u32) -> *const std::ffi::c_void;
     fn CGDisplayModeGetPixelWidth(mode: *const std::ffi::c_void) -> usize;
     fn CGDisplayModeGetPixelHeight(mode: *const std::ffi::c_void) -> usize;
@@ -333,6 +383,9 @@ unsafe extern "C" {
 
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
+    fn CFArrayCreate(allocator: *const std::ffi::c_void, values: *const *const std::ffi::c_void, count: isize, callbacks: *const std::ffi::c_void) -> *const std::ffi::c_void;
+    fn CFArrayGetTypeID() -> usize;
+    fn CFGetTypeID(object: *const std::ffi::c_void) -> usize;
     fn CFArrayGetCount(array: *const std::ffi::c_void) -> isize;
     fn CFArrayGetValueAtIndex(array: *const std::ffi::c_void, index: isize) -> *const std::ffi::c_void;
     fn CFDictionaryGetValue(dictionary: *const std::ffi::c_void, key: *const std::ffi::c_void) -> *const std::ffi::c_void;
@@ -377,6 +430,8 @@ pub struct Shared {
     /// are made.
     pub preview_hidden: AtomicBool,
     pub frames: AtomicU64,
+    /// A recording waits for its first picture, as the window is minimized or hidden.
+    pub minimized: AtomicBool,
     /// Drives video and audio timestamps. A pause leaves it running: only the file leaves it out.
     pub clock: Arc<Clock>,
     /// Set once the encoder is running and the clock has started.
@@ -406,6 +461,7 @@ impl Shared {
             preview_width: AtomicUsize::new(PREVIEW_DEFAULT_WIDTH),
             preview_hidden: AtomicBool::new(false),
             frames: AtomicU64::new(0),
+            minimized: AtomicBool::new(false),
             clock: Arc::new(Clock::new()),
             encoder_ready: Arc::new(AtomicBool::new(false)),
             encoder: Mutex::new(None),
@@ -725,7 +781,6 @@ fn run(opts: SessionOptions, shared: &Arc<Shared>, stop: &AtomicBool) -> Result<
         }
     };
     let stream = sck::Stream::start(&filter.0, &config, &[SCStreamOutputType::Screen], on_sample, on_stop, || !stop.load(Ordering::Acquire))?;
-    let started = Instant::now();
     let mut looked = Instant::now();
     let (mut seen, mut frames, mut missed) = (configured, 0, 0);
     while !stop.load(Ordering::Acquire) && !shared.finished.load(Ordering::Acquire) {
@@ -746,10 +801,11 @@ fn run(opts: SessionOptions, shared: &Arc<Shared>, stop: &AtomicBool) -> Result<
             if missed == 2 {
                 shared.finish(None);
             }
-            // macOS sends nothing of a window out of sight, and the recording never began. One on
-            // another Space does send its frames.
-            if recording && count == 0 && started.elapsed() > Duration::from_secs(2) && !window_on_screen(window) {
-                return Err(tr!("La ventana está minimizada u oculta: muéstrala para grabarla", "The window is minimized or hidden: show it to record it").to_owned());
+            // macOS sends nothing of a window out of sight: the recording begins once it is shown.
+            // One on another Space does send its frames.
+            let minimized = recording && count == 0 && !window_on_screen(window);
+            if shared.minimized.swap(minimized, Ordering::Release) != minimized && let Some(ctx) = &shared.repaint {
+                ctx.request_repaint();
             }
         }
         // Frames keep the size asked for when the source gets another one: a region drawn on the
@@ -817,6 +873,33 @@ mod tests {
         // Any window: the desktop itself has some.
         if let Some(window) = (1..5000).find(|&id| window_open(id)) {
             assert!(window_owner(window).is_some(), "window {window}");
+        }
+    }
+
+    #[test]
+    fn a_window_out_of_sight_is_still_described() {
+        unsafe extern "C" {
+            static kCGWindowNumber: *const std::ffi::c_void;
+        }
+        // kCGWindowListOptionAll: those that are not on the screen too.
+        let list = unsafe { CGWindowListCopyWindowInfo(0, 0) };
+        if list.is_null() {
+            return eprintln!("skipped, no desktop");
+        }
+        let windows: Vec<isize> = (0..unsafe { CFArrayGetCount(list) })
+            .map(|i| {
+                let mut id = 0i32;
+                unsafe { CFNumberGetValue(CFDictionaryGetValue(CFArrayGetValueAtIndex(list, i), kCGWindowNumber), 3, (&raw mut id).cast()) };
+                id as isize
+            })
+            .collect();
+        unsafe { CFRelease(list) };
+        let (shown, hidden): (Vec<_>, Vec<_>) = windows.into_iter().partition(|&id| window_on_screen(id));
+        eprintln!("{} windows on the screen, {} not", shown.len(), hidden.len());
+        // Some may have closed since they were listed.
+        for (windows, open) in [(&shown, window_open as fn(isize) -> bool), (&shown, window_listed), (&hidden, |id| window_owner(id).is_some())] {
+            let found = windows.iter().filter(|&&id| open(id)).count();
+            assert!(found + 3 >= windows.len(), "{found} of {}", windows.len());
         }
     }
 
