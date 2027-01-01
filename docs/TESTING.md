@@ -57,14 +57,14 @@ Quick Sync. A window that flashes and beeps each second was recorded; times read
 | A muted application closed and opened again while recording | Heard until the end (1 of 1) | Heard for less than 0.5 s in one recording, not at all in the other |
 | The same not muted, with *Separate audio tracks*, 1 each | On the desktop's track until the end | Less than 0.5 s there, then on its own |
 | A recording killed after 6 s | Repaired | Repaired |
-| *Ctrl+Alt+Numpad5* and *Ctrl+Alt+5* set for two actions, each pressed | Not tried | Each does its own |
+| *Ctrl+Alt+Numpad5* and *Ctrl+Alt+5* chosen in Settings for two actions | Not tried | Each is shown and saved with its own name |
+| The two, each pressed | Not tried | Each does its own |
 | CPU recording at 60 fps, 7 runs each in turn, in millions of cycles a second | 471 on average (449 to 505) | 472 on average (446 to 489) |
 | Peak memory | 147-158 MB | 147-159 MB |
 | `tinycorder.exe` | 8,634,880 bytes | 8,642,048 bytes |
 
 Recordings with a pause, at 720p, with three audio tracks and from the replay buffer were read whole. Not
-verified: the keys pressed in Settings, GStreamer 1.20 and macOS here; the pull requests say what was tried on
-virtual Macs.
+verified here: GStreamer 1.20 and macOS; the pull requests say what was tried on virtual Macs.
 
 2026-12-31, a release build of version 1.5.1, Windows 11, Intel UHD with Quick Sync, 1920x1080 at
 144 Hz. Its installer run, with its windows, over the published 1.5.0; the 39 settings were the same
