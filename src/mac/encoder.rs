@@ -630,6 +630,8 @@ struct Aac {
     converter: AudioConverterRef,
     /// PCM not yet encoded (less than a packet's worth, between calls).
     pending: Vec<u8>,
+    /// The PCM given last: the converter may read it until it asks for more.
+    given: Vec<u8>,
     /// Packets made so far, and the samples of silence the encoder puts first.
     packets: u64,
     leading: u64,
@@ -711,7 +713,7 @@ impl Aac {
         let mut size = std::mem::size_of::<AudioConverterPrimeInfo>() as u32;
         let status = unsafe { AudioConverterGetProperty(converter, kAudioConverterPrimeInfo, NonNull::from(&mut size), NonNull::from(&mut prime).cast()) };
         let leading = if status == 0 { u64::from(prime.leadingFrames) } else { 2112 };
-        Ok(Self { converter, pending: Vec::new(), packets: 0, leading })
+        Ok(Self { converter, pending: Vec::new(), given: Vec::new(), packets: 0, leading })
     }
 
     /// Encodes `pcm` with what was left over; the packets this completes, timed from the
@@ -722,9 +724,12 @@ impl Aac {
         let mut packets = Vec::new();
         let mut done = 0;
         while self.pending.len() - done >= chunk {
-            let pcm = std::mem::take(&mut self.pending);
-            let packet = self.convert(Input { pcm: &pcm[done..done + chunk], given: false, end: false });
-            self.pending = pcm;
+            let pcm = self.pending[done..done + chunk].to_vec();
+            let mut input = Input { pcm: &pcm, given: false, end: false };
+            let packet = self.convert(&mut input);
+            if input.given {
+                self.given = pcm;
+            }
             done += chunk;
             packets.extend(packet?);
         }
@@ -744,7 +749,7 @@ impl Aac {
         }
         // Bounded: the encoder holds a few packets, not more.
         for _ in 0..8 {
-            match self.convert(Input { pcm: &[], given: true, end: true })? {
+            match self.convert(&mut Input { pcm: &[], given: true, end: true })? {
                 Some(packet) => packets.push(packet),
                 None => break,
             }
@@ -753,7 +758,7 @@ impl Aac {
     }
 
     /// Runs the converter once on `input`: the packet it makes, if it makes one yet.
-    fn convert(&mut self, mut input: Input) -> Result<Option<Packet>, String> {
+    fn convert(&mut self, input: &mut Input) -> Result<Option<Packet>, String> {
         let mut out = vec![0u8; 8192];
         let mut list = AudioBufferList {
             mNumberBuffers: 1,
@@ -765,7 +770,7 @@ impl Aac {
             AudioConverterFillComplexBuffer(
                 self.converter,
                 Some(feed),
-                (&raw mut input).cast(),
+                (&raw mut *input).cast(),
                 NonNull::from(&mut count),
                 NonNull::from(&mut list),
                 &mut description,

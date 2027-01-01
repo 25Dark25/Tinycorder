@@ -1,8 +1,8 @@
 #!/bin/sh
-# Builds "Tinycorder.app" (in target/release/) from a release build: the executable, its Info.plist
-# and its icon, signed ad hoc so that macOS keeps the Screen Recording, Camera and Microphone
-# permissions given to it from one launch to the next (not after another build, which macOS asks
-# for them again).
+# Builds "Tinycorder.app" (in target/release/) from a release build: the executable, its Info.plist,
+# its icon and a font's license, signed ad hoc so that macOS keeps the Screen Recording, Camera and
+# Microphone permissions given to it from one launch to the next (not after another build, which
+# macOS asks for them again).
 #
 # Usage: packaging/macos/bundle.sh [--universal]
 #   --universal  builds for Apple silicon and Intel and joins both into one executable (needs
@@ -32,8 +32,12 @@ fi
 app="$out/Tinycorder.app"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+# Why it wants the microphone and the camera, in the languages other than English.
+cp -R packaging/macos/*.lproj "$app/Contents/Resources/"
 cp "$out/tinycorder" "$app/Contents/MacOS/tinycorder"
 sed "s/@VERSION@/$version/g" packaging/macos/Info.plist > "$app/Contents/Info.plist"
+# The font for emoji in the executable has to come with its license.
+cp packaging/macos/noto-emoji-license.txt "$app/Contents/Resources/"
 
 # The icon, drawn by build.rs at 256 px, at every size the system asks of an .icns. It is in
 # build/tinycorder/<hash>/out since Rust 1.100, in build/tinycorder-<hash>/out before.

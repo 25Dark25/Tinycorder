@@ -1,6 +1,8 @@
 //! Global hotkeys through the system's hot keys (the global-hotkey crate, which uses Carbon's
 //! RegisterEventHotKey: no Accessibility permission is needed). A key alone cannot be one.
 
+use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
 
@@ -8,9 +10,49 @@ use eframe::egui::{Key, Modifiers};
 use global_hotkey::hotkey::{self, Code, HotKey};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use objc2::MainThreadMarker;
+use objc2::rc::Retained;
+use objc2::runtime::AnyObject;
+use objc2_app_kit::{NSEvent, NSEventMask};
 use objc2_core_foundation::CFData;
 
 use crate::hotkeys::Binding;
+
+// AppKit delivers the presses on the UI thread before egui combines the two sets of digits.
+// A quick tap can already be over by the time Settings reads the frame.
+thread_local! {
+    static MONITOR: RefCell<Option<Retained<AnyObject>>> = const { RefCell::new(None) };
+    static DIGITS: RefCell<VecDeque<u16>> = const { RefCell::new(VecDeque::new()) };
+}
+
+const KEYPAD: [u16; 10] = [0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5b, 0x5c];
+const ROW: [u16; 10] = [0x1d, 0x12, 0x13, 0x14, 0x15, 0x17, 0x16, 0x1a, 0x1c, 0x19];
+
+/// After Settings has read this frame, watch only while a field waits for a combination.
+pub fn watch_digits(waiting: bool) {
+    DIGITS.with_borrow_mut(VecDeque::clear);
+    MONITOR.with_borrow_mut(|monitor| {
+        if !waiting {
+            if let Some(token) = monitor.take() {
+                // The token came from addLocalMonitor and is removed exactly once.
+                unsafe { NSEvent::removeMonitor(&token) };
+            }
+        } else if monitor.is_none() {
+            let handler = block2::RcBlock::new(|event: std::ptr::NonNull<NSEvent>| {
+                // AppKit lends us the key-down event for this call. Return it unchanged.
+                let code = unsafe { event.as_ref() }.keyCode();
+                if KEYPAD.contains(&code) || ROW.contains(&code) {
+                    DIGITS.with_borrow_mut(|digits| digits.push_back(code));
+                }
+                event.as_ptr()
+            });
+            *monitor = unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::KeyDown, &handler) };
+        }
+    });
+}
+
+pub fn keypad_pressed(digit: u8) -> bool {
+    DIGITS.with_borrow_mut(|digits| digits.pop_front() == Some(KEYPAD[digit as usize]))
+}
 
 /// Whether `key` can be part of a global hotkey.
 pub fn supports(key: Key) -> bool {
@@ -31,7 +73,7 @@ pub fn other_key_down() -> bool {
 /// gives the key that types a character, with Shift or without, on the user's keyboard.
 fn parse(text: &str, key_typing: impl Fn(char, bool) -> Option<Code>) -> Option<HotKey> {
     let mut parts: Vec<&str> = text.split('+').collect();
-    let key = Key::from_name(parts.pop()?)?;
+    let name = parts.pop()?;
     let mut mods = hotkey::Modifiers::empty();
     for part in parts {
         mods |= match part {
@@ -42,6 +84,10 @@ fn parse(text: &str, key_typing: impl Fn(char, bool) -> Option<Code>) -> Option<
             _ => return None,
         };
     }
+    if let Some(code) = crate::hotkeys::keypad_code(name) {
+        return Some(HotKey::new((!mods.is_empty()).then_some(mods), code));
+    }
+    let key = Key::from_name(name)?;
     let at_us_place = code(key)?;
     // Hotkeys are keys by their place, and with Ctrl or Command the letter or sign stored is the
     // one on the key pressed: on a French keyboard A was taken for the key where a US one has it,
@@ -254,6 +300,28 @@ impl GlobalHotkeys {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn digit_presses_keep_their_order_only_for_one_frame() {
+        DIGITS.with_borrow_mut(|digits| digits.extend([0x17, 0x57, 0x5b, 0x52]));
+        assert!(!keypad_pressed(5));
+        assert!(keypad_pressed(5));
+        assert!(keypad_pressed(8));
+        watch_digits(false);
+        assert!(!keypad_pressed(0));
+    }
+
+    #[test]
+    fn keypad_digits_register_separately() {
+        let parse = |text: &str| parse(text, |_, _| Some(Code::Digit5));
+        let mods = Some(hotkey::Modifiers::CONTROL | hotkey::Modifiers::ALT);
+        for digit in 0..=9 {
+            let name = format!("Numpad{digit}");
+            assert_eq!(parse(&format!("Ctrl+Alt+{name}")), Some(HotKey::new(mods, name.parse().unwrap())));
+        }
+        assert_eq!(parse("Ctrl+Alt+5"), Some(HotKey::new(mods, Code::Digit5)));
+        assert_eq!(parse("Ctrl+Alt+Numpad10"), None);
+    }
 
     #[test]
     fn stored_combinations_become_hotkeys() {

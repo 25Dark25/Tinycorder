@@ -199,6 +199,11 @@ impl Stream {
         Ok(this)
     }
 
+    /// Goes on capturing what `filter` shows, not waiting any longer once `stopped`.
+    pub fn show(&self, filter: &SCContentFilter, stopped: impl Fn() -> bool) -> Result<(), String> {
+        call(stopped, |done| unsafe { self.stream.0.updateContentFilter_completionHandler(filter, Some(done)) })
+    }
+
     /// Goes on capturing as `config` says, not waiting any longer once `stopped`.
     pub fn update(&self, config: &SCStreamConfiguration, stopped: impl Fn() -> bool) -> Result<(), String> {
         call(stopped, |done| unsafe { self.stream.0.updateConfiguration_completionHandler(config, Some(done)) })

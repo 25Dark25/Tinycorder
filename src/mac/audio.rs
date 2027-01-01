@@ -6,9 +6,11 @@ use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Once};
+use std::thread::ScopedJoinHandle;
 use std::time::{Duration, Instant};
 
 use objc2::AllocAnyThread;
+use objc2::rc::Retained;
 use objc2_audio_toolbox::{
     AudioQueueAllocateBuffer, AudioQueueBufferRef, AudioQueueDispose, AudioQueueEnqueueBuffer, AudioQueueNewInput, AudioQueueRef,
     AudioQueueSetProperty, AudioQueueStart, AudioQueueStop, kAudioQueueProperty_CurrentDevice,
@@ -37,6 +39,9 @@ const SILENT_AFTER: Duration = Duration::from_millis(100);
 /// How often a microphone in use is checked to still be the one to record, and for how long it has
 /// to send nothing before it is looked for.
 const CHECK_EVERY: Duration = Duration::from_secs(1);
+
+/// How often a process that has just started is looked for among those ScreenCaptureKit lists.
+const LOOK_EVERY: Duration = Duration::from_millis(250);
 
 /// Microphones (and other inputs); desktop audio has no devices to choose from.
 pub fn list_devices(kind: InputKind) -> Vec<Device> {
@@ -319,15 +324,14 @@ fn service_restarts() -> u64 {
     SERVICE_RESTARTS.load(Ordering::Acquire)
 }
 
-/// Desktop audio through ScreenCaptureKit, which captures it by display: the main display's,
-/// as a picture too small to cost anything. Returns whether to open it again: once the system's
-/// sound service has started again, a stream from before sends silence and no error.
-fn desktop(kind: InputKind, shared: &InputShared) -> Result<bool, Box<dyn Error>> {
-    let restarts = service_restarts();
+/// What ScreenCaptureKit has to capture for `kind`, and whether it lists the process to leave out of
+/// desktop audio: one that has just started may not be there yet.
+fn filter_for(kind: InputKind, shared: &InputShared) -> Result<(Retained<SCContentFilter>, bool), String> {
     // An application without a window on screen plays on.
     let content = sck::content(|| shared.stopped())?;
     let display = unsafe { content.0.displays() }.firstObject().ok_or_else(|| tr!("no hay ninguna pantalla", "there is no display").to_owned())?;
     let app = |pid: u32| unsafe { content.0.applications() }.iter().find(|a| unsafe { a.processID() } as u32 == pid);
+    let mut listed = true;
     let filter = unsafe {
         match kind {
             InputKind::Application(pid) => {
@@ -341,11 +345,22 @@ fn desktop(kind: InputKind, shared: &InputShared) -> Result<bool, Box<dyn Error>
             }
             InputKind::SystemExcept(pid) => {
                 let apps = app(pid).map_or_else(NSArray::new, |a| NSArray::from_retained_slice(&[a]));
+                listed = apps.firstObject().is_some();
                 SCContentFilter::initWithDisplay_excludingApplications_exceptingWindows(SCContentFilter::alloc(), &display, &apps, &NSArray::new())
             }
             _ => SCContentFilter::initWithDisplay_excludingWindows(SCContentFilter::alloc(), &display, &NSArray::new()),
         }
     };
+    Ok((filter, listed))
+}
+
+/// Desktop audio through ScreenCaptureKit, which captures it by display: the main display's,
+/// as a picture too small to cost anything. Returns whether to open it again: once the system's
+/// sound service has started again, a stream from before sends silence and no error.
+fn desktop(kind: InputKind, shared: &InputShared) -> Result<bool, Box<dyn Error>> {
+    let restarts = service_restarts();
+    let mut captured = shared.wanted(kind);
+    let (filter, mut listed) = filter_for(captured, shared)?;
     let config = unsafe { SCStreamConfiguration::new() };
     unsafe {
         config.setCapturesAudio(true);
@@ -380,22 +395,61 @@ fn desktop(kind: InputKind, shared: &InputShared) -> Result<bool, Box<dyn Error>
     // The picture is asked for too: a stream with no output for it complains at every frame.
     let stream = sck::Stream::start(&filter, &config, &[SCStreamOutputType::Screen, SCStreamOutputType::Audio], on_sample, on_stop, || !shared.stopped())?;
     shared.opened();
-    while !shared.stopped() {
-        if let Some((why, by_user)) = stopped.lock().unwrap().take() {
-            // Not an error when the user stopped it: it must not be started again.
-            return if by_user { Ok(false) } else { Err(why.into()) };
+    std::thread::scope(|scope| {
+        // The change to an application closed and opened again, on a thread of its own: sound still
+        // arrives while ScreenCaptureKit is asked.
+        let mut change: Option<(InputKind, ScopedJoinHandle<Result<bool, String>>)> = None;
+        let mut looked = Instant::now();
+        while !shared.stopped() {
+            if let Some((to, done)) = change.take_if(|(_, done)| done.is_finished())
+                && changed(done, &stopped)
+            {
+                (captured, listed) = (to, true);
+            }
+            if let Some((why, by_user)) = stopped.lock().unwrap().take() {
+                // Not an error when the user stopped it: it must not be started again.
+                return if by_user { Ok(false) } else { Err(why.into()) };
+            }
+            if service_restarts() != restarts {
+                return Ok(true);
+            }
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(samples) => shared.deliver(samples),
+                Err(_) if quiet_for(start, &last) > SILENT_AFTER => shared.silent(),
+                Err(_) => {}
+            }
+            let wanted = shared.wanted(kind);
+            if change.is_none() && (wanted != captured || !listed) && process_runs(wanted) && looked.elapsed() >= LOOK_EVERY {
+                looked = Instant::now();
+                let stream = &stream;
+                let show = move || match filter_for(wanted, shared) {
+                    Ok((filter, true)) => stream.show(&filter, || shared.stopped()).map(|()| true),
+                    // Not listed yet.
+                    _ => Ok(false),
+                };
+                change = Some((wanted, scope.spawn(show)));
+            }
         }
-        if service_restarts() != restarts {
-            return Ok(true);
-        }
-        match rx.recv_timeout(Duration::from_millis(50)) {
-            Ok(samples) => shared.deliver(samples),
-            Err(_) if quiet_for(start, &last) > SILENT_AFTER => shared.silent(),
-            Err(_) => {}
-        }
+        Ok(false)
+    })
+}
+
+/// Whether the change `done` made was made. Why it failed ends the stream like a stop of its own,
+/// unless it has one already: the user's stop makes the change fail too, and must not be taken for
+/// a failure to try again.
+fn changed(done: ScopedJoinHandle<Result<bool, String>>, stopped: &Mutex<Option<(String, bool)>>) -> bool {
+    done.join().unwrap_or(Ok(false)).unwrap_or_else(|why| {
+        stopped.lock().unwrap().get_or_insert((why, false));
+        false
+    })
+}
+
+/// Whether the process `kind` is about still runs.
+fn process_runs(kind: InputKind) -> bool {
+    match kind {
+        InputKind::Application(pid) | InputKind::SystemExcept(pid) => super::capture::app_running(pid, ""),
+        _ => true,
     }
-    drop(stream);
-    Ok(false)
 }
 
 #[cfg(test)]
@@ -417,6 +471,20 @@ mod tests {
         let mut address = address(kAudioHardwarePropertyServiceRestarted, kAudioObjectPropertyScopeGlobal);
         unsafe { service_restarted(kAudioObjectSystemObject as u32, 1, NonNull::from(&mut address), std::ptr::null_mut()) };
         assert!(service_restarts() > before);
+    }
+
+    #[test]
+    fn a_stop_by_the_user_goes_before_the_change_that_failed_with_it() {
+        let after = |stop: Option<(String, bool)>, change: Result<bool, String>| {
+            let stopped = Mutex::new(stop);
+            let changed = std::thread::scope(|scope| changed(scope.spawn(|| change), &stopped));
+            (changed, stopped.into_inner().unwrap())
+        };
+        let by_user = Some(("stopped by the user".to_owned(), true));
+        assert_eq!(after(by_user.clone(), Err("not running".into())), (false, by_user));
+        // Without one, why the change failed is why the capture ends.
+        assert_eq!(after(None, Err("no answer".into())), (false, Some(("no answer".into(), false))));
+        assert_eq!(after(None, Ok(true)), (true, None));
     }
 
     #[test]

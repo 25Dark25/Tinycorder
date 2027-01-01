@@ -141,7 +141,10 @@ pub fn list_audio_apps() -> Vec<AudioApp> {
         if title.trim().is_empty() || pid == own_pid || cloaked(&w) {
             continue;
         }
-        let Some((pid, exe)) = app_process(pid, exe, &children(&w)) else { continue };
+        // Other windows are not asked: some have hundreds of children, and this runs twice a second
+        // while a recording waits for its application to be opened again.
+        let children = if exe.eq_ignore_ascii_case(FRAME_HOST) { children(&w) } else { Vec::new() };
+        let Some((pid, exe)) = app_process(pid, exe, &children) else { continue };
         if apps.iter().any(|a| a.exe.eq_ignore_ascii_case(&exe)) {
             continue;
         }
@@ -1377,6 +1380,9 @@ fn frame_interval(fps: u32, refresh: Option<u32>) -> Duration {
     Duration::from_secs_f64((f64::from(every) - 0.5) / f64::from(refresh))
 }
 
+/// The process that has the frames of Store apps.
+const FRAME_HOST: &str = "ApplicationFrameHost.exe";
+
 /// A child window, as (class, process id, executable).
 type Child = (String, u32, String);
 
@@ -1384,7 +1390,7 @@ type Child = (String, u32, String);
 /// top-level window is a frame of ApplicationFrameHost.exe, whose process plays nothing: the app
 /// is the process of the frame's CoreWindow child, which is there while the app is shown.
 fn app_process(pid: u32, exe: String, children: &[Child]) -> Option<(u32, String)> {
-    if !exe.eq_ignore_ascii_case("ApplicationFrameHost.exe") {
+    if !exe.eq_ignore_ascii_case(FRAME_HOST) {
         return Some((pid, exe));
     }
     children.iter().find(|(class, ..)| class == "Windows.UI.Core.CoreWindow").map(|(_, pid, exe)| (*pid, exe.clone()))
