@@ -2773,7 +2773,7 @@ impl App {
             if self.hotkeys_bound {
                 self.unbind_hotkeys();
             }
-        } else if !self.hotkeys_bound && !(focused && keys_still_down(ctx)) {
+        } else if !(self.hotkeys_bound || focused && keys_still_down(ctx)) {
             // The desktop still has them: bound again, it may ask the user again.
             #[cfg(target_os = "linux")]
             if let Some(hotkeys) = &mut self.hotkeys {
