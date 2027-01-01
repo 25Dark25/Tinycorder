@@ -17,7 +17,7 @@ use objc2_core_video::{
     CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress, kCVPixelFormatType_32BGRA,
 };
 use objc2_foundation::{NSActivityOptions, NSArray, NSObjectProtocol, NSProcessInfo, ns_string};
-use objc2_screen_capture_kit::{SCContentFilter, SCFrameStatus, SCStreamConfiguration, SCStreamFrameInfoStatus, SCStreamOutputType};
+use objc2_screen_capture_kit::{SCContentFilter, SCFrameStatus, SCStreamConfiguration, SCStreamFrameInfoScaleFactor, SCStreamFrameInfoStatus, SCStreamOutputType};
 
 use super::encoder::{Encoder, EncoderSettings, FrameRef, Outputs};
 use super::sck::{self, Shared as Objc};
@@ -607,6 +607,12 @@ fn picture(sample: &CMSampleBuffer) -> Option<CFRetained<CVPixelBuffer>> {
     unsafe { sample.image_buffer() }
 }
 
+/// The scale of the display a frame's window was on: 2 on a Retina display.
+fn display_scale(sample: &CMSampleBuffer) -> Option<f64> {
+    let key: &CFString = unsafe { &*(SCStreamFrameInfoScaleFactor as *const objc2_foundation::NSString as *const CFString) };
+    super::attachment(sample, key)?.downcast::<CFNumber>().ok()?.as_f64()
+}
+
 pub struct Session {
     pub shared: Arc<Shared>,
     /// Starts the stream (ScreenCaptureKit may ask the user for permission first), then waits.
@@ -735,6 +741,7 @@ fn run(opts: SessionOptions, shared: &Arc<Shared>, stop: &AtomicBool) -> Result<
         return Ok(());
     }
     let recording = opts.record.is_some();
+    let scale = f64::from(unsafe { filter.0.pointPixelScale() });
     let fps = opts.fps.max(1);
     let config = unsafe { SCStreamConfiguration::new() };
     unsafe {
@@ -760,13 +767,18 @@ fn run(opts: SessionOptions, shared: &Arc<Shared>, stop: &AtomicBool) -> Result<
         SourceId::Window(id) => Some(id),
         SourceId::Monitor(_) => None,
     };
+    // Whether the newest frame has fewer pixels a point than the recording was set up for.
+    let coarser = Arc::new(AtomicBool::new(false));
     let on_sample = {
-        let (handler, shared) = (handler.clone(), shared.clone());
+        let (handler, shared, coarser) = (handler.clone(), shared.clone(), coarser.clone());
         move |sample: &CMSampleBuffer, kind: SCStreamOutputType| {
             if kind != SCStreamOutputType::Screen || shared.finished.load(Ordering::Acquire) {
                 return;
             }
             let Some(frame) = picture(sample) else { return };
+            if let Some(now) = display_scale(sample) {
+                coarser.store(now < scale, Ordering::Relaxed);
+            }
             if let Err(e) = handler.lock().unwrap().on_frame(&frame) {
                 shared.finish(Some(e));
             }
@@ -783,10 +795,23 @@ fn run(opts: SessionOptions, shared: &Arc<Shared>, stop: &AtomicBool) -> Result<
     let stream = sck::Stream::start(&filter.0, &config, &[SCStreamOutputType::Screen], on_sample, on_stop, || !stop.load(Ordering::Acquire))?;
     let mut looked = Instant::now();
     let (mut seen, mut frames, mut missed) = (configured, 0, 0);
+    // Whether macOS enlarges the window now, if that is known, and when to ask it again after it refused.
+    let (mut enlarged, mut retry) = (Some(false), Instant::now());
     while !stop.load(Ordering::Acquire) && !shared.finished.load(Ordering::Acquire) {
         thread::sleep(Duration::from_millis(50));
         if opts.preview_fps > 0 && shared.preview_behind.load(Ordering::Relaxed) && !shared.preview_hidden.load(Ordering::Relaxed) {
             handler.lock().unwrap().catch_up();
+        }
+        // A window dragged from a Retina display to another has half as many pixels each way there, and
+        // macOS puts it in a corner of the frame. It fills the frame as before if macOS enlarges it. Not
+        // always asked for: a window made smaller would be enlarged too.
+        let enlarge = coarser.load(Ordering::Relaxed);
+        if recording && window.is_some() && enlarged != Some(enlarge) && Instant::now() >= retry {
+            unsafe { config.setScalesToFit(enlarge) };
+            enlarged = stream.update(&config, || stop.load(Ordering::Acquire)).ok().map(|()| enlarge);
+            if enlarged.is_none() {
+                retry = Instant::now() + Duration::from_secs(5);
+            }
         }
         if looked.elapsed() < Duration::from_secs(1) {
             continue;
