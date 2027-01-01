@@ -55,11 +55,11 @@ fn error_text(error: &NSError) -> String {
     text
 }
 
-/// What can be captured now: displays, windows (only those `on_screen`, or all) and their
+/// What can be captured now: displays, windows (also those that are not on the screen) and their
 /// applications. The first time, macOS asks the user for the Screen Recording permission. The wait
 /// ends early once `stopped` says the answer is no longer wanted: the window waits for the threads
 /// it stops.
-pub fn content(on_screen: bool, stopped: impl Fn() -> bool) -> Result<Shared<SCShareableContent>, String> {
+pub fn content(stopped: impl Fn() -> bool) -> Result<Shared<SCShareableContent>, String> {
     let (tx, rx) = mpsc::channel();
     let tx = Mutex::new(Some(tx));
     let block = RcBlock::new(move |content: *mut SCShareableContent, error: *mut NSError| {
@@ -72,7 +72,7 @@ pub fn content(on_screen: bool, stopped: impl Fn() -> bool) -> Result<Shared<SCS
             let _ = tx.send(answer);
         }
     });
-    unsafe { SCShareableContent::getShareableContentExcludingDesktopWindows_onScreenWindowsOnly_completionHandler(true, on_screen, &block) };
+    unsafe { SCShareableContent::getShareableContentExcludingDesktopWindows_onScreenWindowsOnly_completionHandler(true, false, &block) };
     answer(&rx, stopped)
 }
 
@@ -197,6 +197,11 @@ impl Stream {
             return Err(e);
         }
         Ok(this)
+    }
+
+    /// Goes on capturing what `filter` shows, not waiting any longer once `stopped`.
+    pub fn show(&self, filter: &SCContentFilter, stopped: impl Fn() -> bool) -> Result<(), String> {
+        call(stopped, |done| unsafe { self.stream.0.updateContentFilter_completionHandler(filter, Some(done)) })
     }
 
     /// Goes on capturing as `config` says, not waiting any longer once `stopped`.

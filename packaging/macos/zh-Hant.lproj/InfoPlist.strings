@@ -1,0 +1,2 @@
+NSCameraUsageDescription = "將攝影機新增為來源後，Tinycorder 會在預覽和錄製內容中顯示它。";
+NSMicrophoneUsageDescription = "Tinycorder 會將麥克風的聲音與螢幕一起錄製。";

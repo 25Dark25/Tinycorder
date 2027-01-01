@@ -304,7 +304,7 @@ struct WindowGone {
     until: Instant,
     /// When it is looked for next.
     next: Instant,
-    /// The sources listed when it was first missed: a new window is one not among them.
+    /// The sources listed and windows shown when it was first missed: a new window is one not among them.
     known: Vec<SourceId>,
     /// The error shown then, if any.
     error: Option<String>,
@@ -332,6 +332,8 @@ const LOW_DISK: u64 = 5 << 30;
 pub struct App {
     config: Config,
     sources: Vec<Source>,
+    /// The selected window while it is minimized or hidden, so not among them (macOS): its row stays.
+    hidden_source: Option<Source>,
     selected: Option<SourceId>,
     system_devices: Vec<Device>,
     mic_devices: Vec<Device>,
@@ -407,6 +409,9 @@ pub struct App {
     listing: u64,
     #[cfg(target_os = "macos")]
     pick_pending: bool,
+    /// Why the listing last read failed: the Screen Recording permission is missing, usually.
+    #[cfg(target_os = "macos")]
+    listing_error: Option<String>,
     /// A listing that failed is asked for again then, this many times more at most.
     #[cfg(target_os = "macos")]
     list_again: (Option<Instant>, u32),
@@ -476,8 +481,8 @@ pub struct App {
     replay_waits: bool,
     /// When `catch_up` last looked.
     looked: Instant,
-    /// When it last saw the captured application running.
-    app_seen: Instant,
+    /// When `follow_app` last looked.
+    app_looked: Instant,
     /// Exit was asked for (File › Exit, the tray's Exit, an update): the window really closes.
     quitting: bool,
     /// A newer release, once an update check has answered.
@@ -549,6 +554,7 @@ impl App {
             capture_error: None,
             config,
             sources: Vec::new(),
+            hidden_source: None,
             selected: None,
             system_devices: Vec::new(),
             mic_devices: Vec::new(),
@@ -582,6 +588,8 @@ impl App {
             listing: 0,
             #[cfg(target_os = "macos")]
             pick_pending: false,
+            #[cfg(target_os = "macos")]
+            listing_error: None,
             #[cfg(target_os = "macos")]
             list_again: (None, 3),
             display_retried: None,
@@ -622,7 +630,7 @@ impl App {
             awaits_source: false,
             replay_waits: false,
             looked: Instant::now(),
-            app_seen: Instant::now(),
+            app_looked: Instant::now(),
             quitting: false,
             update: None,
             update_check: None,
@@ -787,6 +795,23 @@ impl App {
         matches!(self.rec, RecState::Active { recording: Some(_), .. })
     }
 
+    /// No picture has come for the recording yet, as of a window hidden from the start (macOS): it has
+    /// no file, and stopped now it leaves none.
+    fn nothing_recorded(&self) -> bool {
+        self.is_recording() && self.active_session().is_some_and(|s| s.shared.frames.load(Ordering::Relaxed) == 0)
+    }
+
+    /// Before the recording is stopped: without a file there is none to repair at the next start.
+    fn forget_empty_recording(&mut self) {
+        let Some(session) = self.active_session().filter(|_| self.nothing_recorded()) else { return };
+        // A picture may have arrived while we waited for the encoder's output lock.
+        let mut outputs = session.shared.outputs.lock().unwrap();
+        if session.shared.frames.load(Ordering::Relaxed) == 0 && let Some(path) = outputs.cancel_unstarted_file() {
+            drop(outputs);
+            self.config.recording_finished(&path);
+        }
+    }
+
     fn is_replaying(&self) -> bool {
         matches!(self.rec, RecState::Active { replay: true, .. })
     }
@@ -820,7 +845,12 @@ impl App {
     /// Lists the sources again (windows come and go). The selection is left as it is: only the
     /// user changes it, and a source that went away is noticed when its capture ends.
     fn refresh_source_list(&mut self) {
-        self.sources = capture::list_sources();
+        self.set_sources(capture::list_sources());
+    }
+
+    fn set_sources(&mut self, sources: Vec<Source>) {
+        self.hidden_source = self.selected_source().filter(|s| cfg!(target_os = "macos") && out_of_sight(s, &sources, capture::window_open)).cloned();
+        self.sources = sources;
     }
 
     /// At start-up: selects the saved source, or else the first one.
@@ -854,14 +884,28 @@ impl App {
     }
 
     fn try_saved_source(&mut self) -> bool {
-        let Some(label) = self.config.source_label.as_deref() else { return false };
-        let Some(source) = saved_source(&self.sources, label) else { return false };
+        let Some(source) = self.saved_in(&self.sources).cloned() else { return false };
         self.selected = Some(source.id);
         // A window found by its application has another title now: follow_window looks
         // for that one if the window closes and opens again.
-        self.config.source_label = Some(source.label.clone());
+        self.config.source_label = Some(source.label);
+        // For settings of a version that saved only the name.
+        #[cfg(target_os = "macos")]
+        {
+            self.config.source_display = display_id_of(source.id);
+        }
         self.config.region = self.config.region.or(self.config.absent_region.take());
         true
+    }
+
+    /// The saved source, if it is one of `sources`. A display with a saved id is only looked for by it:
+    /// another one may have its number while it is not there, and would be recorded with its region.
+    fn saved_in<'a>(&self, sources: &'a [Source]) -> Option<&'a Source> {
+        #[cfg(target_os = "macos")]
+        if let Some(id) = self.config.source_display.as_deref() {
+            return saved_display(sources, id, display_id_of);
+        }
+        saved_source(sources, self.config.source_label.as_deref()?)
     }
 
     /// Selects the saved source, in place of the one that stands in for it, if it is there by now.
@@ -889,11 +933,15 @@ impl App {
 
     /// Started by itself at sign-in, Tinycorder is there before what it records: every few seconds it
     /// looks for the saved source, and for the application whose audio the replay buffer lacks. The
-    /// buffer starts again with it, as what a session captures is settled when it starts. If it was
-    /// closed and opened again, once nothing of before is left in the buffer: a game that crashed is
-    /// just when it is wanted.
+    /// buffer starts again with it, as what a session captures is settled when it starts. With one
+    /// closed and opened again the session goes on. That is looked for more often: until then its
+    /// sound is in desktop audio, also when it is muted.
     fn catch_up(&mut self, ctx: &egui::Context) {
         const EVERY: Duration = Duration::from_secs(5);
+        if self.is_session_active() && self.app_looked.elapsed() >= Duration::from_millis(500) {
+            self.app_looked = Instant::now();
+            self.follow_app();
+        }
         // Settings applies a copy of the config taken when it opened, and an update waits for no session.
         let busy = self.settings.is_some() || self.picking_region || matches!(self.updating, Updating::Downloading(_));
         if busy || self.looked.elapsed() < EVERY {
@@ -906,28 +954,25 @@ impl App {
             if (found || self.config.camera_only()) && std::mem::take(&mut self.replay_waits) {
                 self.handle_tray(ctx, Action::ToggleReplay);
             }
-        } else if self.config.app_audio.is_some() && self.is_replaying() {
-            let (captured, running) = (self.captured_app(), self.running_app());
-            if captured.is_some() && running == captured {
-                self.app_seen = self.looked;
-            } else if !self.is_recording() && running.is_some()
-                // It may have closed just before this look, up to one interval after the last sighting.
-                && (captured.is_none() || self.app_seen.elapsed() >= EVERY + Duration::from_secs(self.config.replay_seconds.into()))
-            {
-                self.stop_replay(ctx);
-                self.handle_tray(ctx, Action::ToggleReplay);
-            }
+        } else if self.is_replaying() && !self.is_recording() && self.captured_app().is_none() && self.running_app().is_some() {
+            self.stop_replay(ctx);
+            self.handle_tray(ctx, Action::ToggleReplay);
         }
     }
 
     /// Whether the selected source is the saved one, and not one that stands in for it while it is
     /// not there: the saved name is what finds it once it is back. Asked before listing again.
     fn on_saved_source(&self) -> bool {
+        // The name may be another display's by now.
+        #[cfg(target_os = "macos")]
+        if let Some(id) = self.config.source_display.as_deref() {
+            return saved_display(&self.sources, id, display_id_of).is_some_and(|s| self.selected == Some(s.id));
+        }
         self.config.source_label.is_none() || self.selected_source().map(|s| &s.label) == self.config.source_label.as_ref()
     }
 
     fn selected_source(&self) -> Option<&Source> {
-        self.selected.and_then(|id| self.sources.iter().find(|s| s.id == id))
+        self.selected.and_then(|id| self.sources.iter().chain(&self.hidden_source).find(|s| s.id == id))
     }
 
     fn select_source(&mut self, ctx: &egui::Context, id: SourceId) {
@@ -961,6 +1006,10 @@ impl App {
         // A region belongs to the source it was drawn on.
         (self.config.region, self.config.absent_region) = (None, None);
         self.config.source_label = self.selected_source().map(|s| s.label.clone());
+        #[cfg(target_os = "macos")]
+        {
+            self.config.source_display = display_id_of(id);
+        }
         // A camera recorded by itself goes over the screen or window chosen now.
         if self.config.camera_only() {
             if let Some(camera) = &mut self.config.camera {
@@ -1059,7 +1108,6 @@ impl App {
         self.app_audio = None; // release the capture before starting it again
         let Some(kind) = running.map(InputKind::Application) else { return };
         let (_, _, gain) = self.channel(kind);
-        self.app_seen = Instant::now();
         self.app_audio = Some(Input::start(kind, None, gain, Some(self.ctx.clone())));
     }
 
@@ -1077,17 +1125,12 @@ impl App {
         }
     }
 
-    /// Goes on with the application's sound in the running session if it was closed and opened again:
-    /// `catch_up` waits until nothing of before is left in the replay buffer, and a recording started
-    /// meanwhile would have none of it.
+    /// Goes on with the application's sound in the running session if it was closed and opened again.
     fn follow_app(&mut self) {
-        let running = self.running_app();
-        if running == self.captured_app() {
-            return;
-        }
-        let (Some(pid), Some(app)) = (running, &mut self.app_audio) else { return };
+        let Some(captured) = self.captured_app() else { return };
+        let Some(pid) = self.running_app().filter(|&pid| pid != captured) else { return };
+        let Some(app) = &mut self.app_audio else { return };
         app.switch(InputKind::Application(pid));
-        self.app_seen = Instant::now();
         if let Some(system) = &mut self.system
             && matches!(system.kind, InputKind::SystemExcept(_))
         {
@@ -1325,11 +1368,15 @@ impl App {
         // background (macOS) may already hold the new window.
         let now = Instant::now();
         let (sources, selected) = (&self.sources, self.selected);
+        #[cfg(target_os = "macos")]
+        let shown = capture::shown_when_listed();
+        #[cfg(not(target_os = "macos"))]
+        let shown = Vec::new();
         let gone = self.window_gone.get_or_insert_with(|| WindowGone {
             until: now + Duration::from_secs(2),
             next: now,
             // On X11 the new one may have the closed one's id.
-            known: sources.iter().map(|s| s.id).filter(|&id| cfg!(not(target_os = "linux")) || Some(id) != selected).collect(),
+            known: known_windows(sources, shown).into_iter().filter(|&id| cfg!(not(target_os = "linux")) || Some(id) != selected).collect(),
             error: self.status.as_ref().filter(|s| s.error).map(|s| s.text.clone()),
         });
         let known = std::mem::take(&mut gone.known);
@@ -1395,8 +1442,7 @@ impl App {
         let is_it = |s: &Source| matches!(s.id, SourceId::Monitor(m) if display_id(m).as_ref() == Some(&gone.id));
         let (back, others): (Vec<Source>, Vec<Source>) = list_displays().into_iter().partition(is_it);
         // The saved source it stood in for goes first, with its region.
-        let label = self.config.source_label.as_deref().filter(|_| !gone.saved);
-        let saved = label.and_then(|label| saved_source(&others, label)).cloned();
+        let saved = if gone.saved { None } else { self.saved_in(&others).cloned() };
         if saved.is_some() {
             self.config.region = self.config.region.or(self.config.absent_region.take());
         }
@@ -1717,6 +1763,18 @@ impl App {
         }));
     }
 
+    /// Says that there is no source to record.
+    fn say_no_source(&mut self) {
+        // Nor one to add while macOS lists none, as without the Screen Recording permission: says why
+        // again, and asks for a new listing, as the permission may have been given since.
+        #[cfg(target_os = "macos")]
+        if let Some(why) = self.listing_error.clone() {
+            self.refresh_source_list();
+            return self.set_status(why, None, true);
+        }
+        self.set_status(tr!("Añade una fuente con el botón + del panel Fuentes.", "Add a source with the + button in the Sources dock."), None, true);
+    }
+
     /// Starts capturing and encoding for a recording or the replay buffer, unless already
     /// doing so. Returns whether the session is running.
     fn start_session(&mut self, ctx: &egui::Context) -> bool {
@@ -1738,7 +1796,7 @@ impl App {
             self.find_saved_source(ctx);
         }
         if !self.has_source() {
-            self.set_status(tr!("Añade una fuente con el botón + del panel Fuentes.", "Add a source with the + button in the Sources dock."), None, true);
+            self.say_no_source();
             return false;
         }
         // None: the camera by itself.
@@ -1850,6 +1908,7 @@ impl App {
     }
 
     fn stop_recording(&mut self, ctx: &egui::Context) {
+        self.forget_empty_recording();
         let RecState::Active { session, recording, replay, .. } = &mut self.rec else { return };
         if recording.is_none() {
             return;
@@ -1879,6 +1938,7 @@ impl App {
 
     /// Ends capture and encoding, writing out the recording if there is one.
     fn stop_session(&mut self, ctx: &egui::Context, why: StopReason) {
+        self.forget_empty_recording();
         let RecState::Active { session, mixer, recording, replay } = std::mem::replace(&mut self.rec, RecState::Idle) else {
             return;
         };
@@ -1891,6 +1951,8 @@ impl App {
         let shared = session.shared.clone();
         // A file that cannot be written is stopped as the user would stop it.
         let by_itself = !matches!(why, StopReason::User) || outputs.lock().unwrap().failed();
+        #[cfg(target_os = "macos")]
+        let by_user = session.stopped_by_user();
         let (encoder, stop_error) = session.stop();
         let ended = Some(self.errors.open_for());
         self.last_session = Some(SessionReport { ended, by_itself, ..self.session_report(&shared, encoder.as_ref()) });
@@ -1906,6 +1968,11 @@ impl App {
         // or be given it back without asking.
         #[cfg(target_os = "linux")]
         if matches!(why, StopReason::Ended) && stop_error.is_none() && self.selected == Some(SourceId::Portal) {
+            (self.selected, self.texture) = (None, None);
+        }
+        // Stopped in macOS' own menu: a preview started now would capture the screen again.
+        #[cfg(target_os = "macos")]
+        if by_user {
             (self.selected, self.texture) = (None, None);
         }
         // Its dialog was cancelled: not opened again for the preview.
@@ -1958,6 +2025,9 @@ impl App {
             self.set_taskbar_button(true);
         }
         self.closed_to_tray = false;
+        // `Focus` does nothing for a window that is hidden with the whole application.
+        #[cfg(target_os = "macos")]
+        crate::platform::sys::unhide();
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         // Wayland lets no app bring its own window back: the desktop points it out instead.
@@ -2030,7 +2100,7 @@ impl App {
             }
         }
         let Some(session) = self.active_session().or(self.preview.as_ref()) else {
-            return self.set_status(tr!("Añade una fuente con el botón + del panel Fuentes.", "Add a source with the + button in the Sources dock."), None, true);
+            return self.say_no_source();
         };
         if let Some(problem) = self.output_dir_problem() {
             return self.set_status(problem, None, true);
@@ -2107,6 +2177,15 @@ impl App {
         self.update_check = Some(UpdateCheck { result: rx, manual });
     }
 
+    /// Keeps why macOS listed nothing, and takes that off the status bar once it lists again.
+    #[cfg(target_os = "macos")]
+    fn keep_listing_error(&mut self, error: Option<String>) {
+        let before = std::mem::replace(&mut self.listing_error, error);
+        if self.listing_error.is_none() {
+            self.status.take_if(|s| Some(&s.text) == before.as_ref());
+        }
+    }
+
     /// Takes a listing of sources and applications that finished since the last frame. The
     /// first one picks the saved source and starts what needed the lists; a failed one (the
     /// Screen Recording permission) is said in the status bar, and asked for again a few times while
@@ -2124,8 +2203,9 @@ impl App {
         let again = self.pick_pending && !first;
         self.listing = generation;
         let saved = self.on_saved_source();
-        self.sources = capture::listed_sources();
+        self.set_sources(capture::listed_sources());
         self.audio_apps = capture::listed_audio_apps();
+        self.keep_listing_error(error.clone());
         if self.pick_pending && error.is_some() {
             const AFTER: Duration = Duration::from_secs(5);
             if self.list_again.1 > 0 {
@@ -2527,7 +2607,7 @@ impl App {
     fn open_settings(&mut self) {
         self.refresh_devices();
         self.settings = Some(SettingsDialog { draft: self.config.clone(), page: SettingsPage::General, capturing: None });
-        #[cfg(windows)]
+        #[cfg(not(target_os = "linux"))]
         if let Some(dialog) = &mut self.settings {
             dialog.draft.start_with_windows = crate::platform::sys::starts_with_windows();
         }
@@ -2597,8 +2677,8 @@ impl App {
             mic.shared.set_denoise(self.config.mic_denoise);
         }
         self.apply_capture_visibility();
-        // A recording keeps its preview rate until it stops.
-        if old.preview_fps != self.config.preview_fps {
+        // A recording keeps its preview rate until it stops. macOS asks what to leave out at the start.
+        if old.preview_fps != self.config.preview_fps || (cfg!(target_os = "macos") && old.hide_from_capture != self.config.hide_from_capture) {
             let ctx = self.ctx.clone();
             self.restart_preview(&ctx);
         }
@@ -2607,7 +2687,7 @@ impl App {
             self.settings_error = Some(text.clone());
             self.set_status(text, None, true);
         }
-        #[cfg(windows)]
+        #[cfg(not(target_os = "linux"))]
         if new.start_with_windows != crate::platform::sys::starts_with_windows()
             && let Err(e) = crate::platform::sys::start_with_windows(new.start_with_windows)
         {
@@ -2704,6 +2784,8 @@ impl App {
         if let Some(window) = self.native_window {
             crate::platform::sys::exclude_from_capture(window, self.config.hide_from_capture);
         }
+        #[cfg(target_os = "macos")]
+        crate::platform::capture::hide_tinycorder(self.config.hide_from_capture);
     }
 
     // ------------------------------------------------------------------ main window
@@ -2998,6 +3080,10 @@ impl App {
             && let Some(label) = self.selected_source().map(|s| s.label.clone())
         {
             (self.config.source_label, self.config.absent_region) = (Some(label), None);
+            #[cfg(target_os = "macos")]
+            {
+                self.config.source_display = self.selected.and_then(display_id_of);
+            }
         }
         (self.picking_region, self.region_drag) = (false, None);
     }
@@ -3461,7 +3547,7 @@ impl App {
 
     /// Whether the status bar says that the window is minimized. Not over an error, nor over a file
     /// saved from this session: Alt+Tab minimizes many full-screen games, just to save a replay.
-    #[cfg(windows)]
+    #[cfg(not(target_os = "linux"))]
     fn waits_for_window(&self) -> bool {
         self.active_session().is_some_and(|session| {
             let captured = session.shared.frames.load(Ordering::Relaxed) > 0;
@@ -3488,7 +3574,7 @@ impl App {
                 // new one each time that changes.
                 let place = egui::UiBuilder::new().scope_id(egui::Id::unique("status")).layout(Layout::left_to_right(Align::Center));
                 ui.scope_builder(place, |ui| {
-                    #[cfg(windows)]
+                    #[cfg(not(target_os = "linux"))]
                     if self.waits_for_window() {
                         let text = tr!("La ventana está minimizada u oculta: muéstrala para grabarla", "The window is minimized or hidden: show it to record it");
                         announced(&ui.add(egui::Label::new(RichText::new(text).small().color(TEXT_MUTED)).truncate()));
@@ -3723,7 +3809,9 @@ impl App {
             self.hide_to_tray(ctx);
             return;
         }
-        if self.is_recording() {
+        // The question says that the recording will be saved.
+        let nothing_to_save = cfg!(target_os = "macos") && self.nothing_recorded();
+        if self.is_recording() && !nothing_to_save {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.exit_dialog = true;
             // Minimized or in the tray, the question would not be seen.
@@ -4030,6 +4118,9 @@ fn settings_page(ui: &mut egui::Ui, dialog: &mut SettingsDialog, system: &[Devic
                     };
                     combo(ui, "language", row, &mut c.language, &options, name, 250.0);
                 });
+                if cfg!(target_os = "macos") {
+                    setting_switch(ui, tr!("Abrir al iniciar sesión", "Open at login"), "", &mut c.start_with_windows);
+                }
                 // The taskbar button can be taken away only there.
                 if cfg!(windows) {
                     setting_switch(ui, tr!("Iniciar con Windows", "Start with Windows"), tr!("En la bandeja del sistema", "In the system tray"), &mut c.start_with_windows);
@@ -4048,7 +4139,7 @@ fn settings_page(ui: &mut egui::Ui, dialog: &mut SettingsDialog, system: &[Devic
                     setting_switch(ui, copy, tr!("Además de guardarlas", "Besides saving them"), &mut c.copy_screenshots);
                 }
                 // Wayland cannot keep a window out of screen captures.
-                if cfg!(windows) {
+                if !cfg!(target_os = "linux") {
                     setting_switch(ui, tr!("Ocultar Tinycorder de la captura de pantalla", "Hide Tinycorder from screen capture"), "", &mut c.hide_from_capture);
                 }
                 let cost = tr!("Más FPS gastan más CPU. La grabación no cambia.", "More FPS use more CPU. The recording does not change.");
@@ -4293,6 +4384,8 @@ impl eframe::App for App {
             .frame(egui::Frame::new().fill(GREY8).inner_margin(Margin::same(6)))
             .show(ui, |ui| self.preview_area(ui));
         self.settings_dialog(&ctx, frame);
+        #[cfg(target_os = "macos")]
+        crate::platform::hotkeys::watch_digits(self.settings.as_ref().is_some_and(|dialog| dialog.capturing.is_some()));
         self.diagnostics_dialog(&ctx);
         self.update_dialog(&ctx);
         self.exit_dialog(&ctx);
@@ -4312,6 +4405,7 @@ impl eframe::App for App {
         if self.window_place.is_some() {
             self.config.window = self.window_place;
         }
+        self.forget_empty_recording();
         // Saved first, in case finishing the recording hangs.
         let _ = self.save_settings();
         if let Some(path) = finish_on_exit(std::mem::replace(&mut self.rec, RecState::Idle)) {
@@ -4631,18 +4725,34 @@ fn channel_gain(volume: f32, muted: bool) -> f32 {
 
 /// The saved source: the one with the saved name, or else the only window of the same
 /// application, as a window's title changes (Discord's shows the channel). With several, which
-/// one was meant is not known. Store apps (ApplicationFrameHost.exe) and folders (explorer.exe)
-/// share their executable with unrelated windows, so they need the same name.
+/// one was meant is not known. Store apps (ApplicationFrameHost.exe) and folders (explorer.exe, and
+/// the Finder, which has another name in Chinese) share their executable with unrelated windows, so
+/// they need the same name.
 fn saved_source<'a>(sources: &'a [Source], label: &str) -> Option<&'a Source> {
     let display = |s: &&Source| matches!(s.id, SourceId::Monitor(_)) && same_display(&s.label, label);
     sources.iter().find(|s| s.label == label).or_else(|| sources.iter().find(display)).or_else(|| {
-        let app = window_app(label).filter(|app| !["ApplicationFrameHost.exe", "explorer.exe"].iter().any(|h| app.eq_ignore_ascii_case(h)))?;
+        let app = window_app(label).filter(|app| !["ApplicationFrameHost.exe", "explorer.exe", "Finder", "访达"].iter().any(|h| app.eq_ignore_ascii_case(h)))?;
         let mut same = sources
             .iter()
             .filter(|s| matches!(s.id, SourceId::Window(_)) && window_app(&s.label).is_some_and(|a| a.eq_ignore_ascii_case(app)));
         let only = same.next()?;
         same.next().is_none().then_some(only)
     })
+}
+
+/// The display with that `display_id`, whatever its number is now.
+#[cfg(any(target_os = "macos", test))]
+fn saved_display<'a>(sources: &'a [Source], id: &str, display_id: impl Fn(SourceId) -> Option<String>) -> Option<&'a Source> {
+    sources.iter().find(|s| display_id(s.id).as_deref() == Some(id))
+}
+
+/// The `display_id` of a source, if it is a display.
+#[cfg(target_os = "macos")]
+fn display_id_of(source: SourceId) -> Option<String> {
+    match source {
+        SourceId::Monitor(display) => crate::platform::capture::display_id(display),
+        SourceId::Window(_) => None,
+    }
 }
 
 /// Whether two names are of the same display.
@@ -5566,6 +5676,8 @@ fn apply_language(
     ctx.set_fonts(fonts);
     ctx.set_font_providers(name_providers(crate::platform::sys::name_fonts()));
     i18n::set(if found { language } else { Language::English });
+    #[cfg(target_os = "macos")]
+    crate::platform::sys::set_edit_menu();
     (!found).then(|| format!("No font with {} characters was found, so Tinycorder shows in English.", language.english_name()))
 }
 
@@ -5800,6 +5912,9 @@ impl KeyWait {
             egui::Event::Key { key: egui::Key::Escape, pressed: true, .. } => Some(None),
             egui::Event::Key { key, physical_key, pressed: true, repeat, modifiers } => {
                 let place = physical_key.unwrap_or(*key);
+                // Consume a matching Mac press even for repeats that we ignore below.
+                #[cfg(any(windows, target_os = "macos"))]
+                let keypad = hotkeys::keypad(*modifiers, place, crate::platform::hotkeys::keypad_pressed);
                 if self.down.contains(&place) || self.before.contains(&place) {
                     return None; // held down, repeating
                 }
@@ -5810,6 +5925,10 @@ impl KeyWait {
                 }
                 self.down.push(place);
                 self.pressed.push(*key);
+                #[cfg(any(windows, target_os = "macos"))]
+                if let Some(text) = keypad {
+                    return Some(Some(text));
+                }
                 #[cfg(target_os = "macos")]
                 if crate::platform::hotkeys::named_after_another(*modifiers, *key, *physical_key) {
                     return None;
@@ -5929,6 +6048,13 @@ fn repair_given_up(e: &std::io::Error, path: &Path) -> bool {
     }
 }
 
+/// What was there before a window closed: `sources`, and the windows `shown` but not listed. On macOS
+/// a program's windows without a title are listed only as the largest of them, under the program's
+/// name: when that one closes, the next takes its place in the list and is no new window.
+fn known_windows(sources: &[Source], shown: Vec<isize>) -> Vec<SourceId> {
+    sources.iter().map(|s| s.id).chain(shown.into_iter().map(SourceId::Window)).collect()
+}
+
 /// The window that takes the place of one that closed: with the same name, not there before
 /// (`known`) and, when it is known, of the same process: another program's may have that name too.
 fn new_window(sources: &[Source], known: &[SourceId], label: Option<&str>, owner: Option<u32>, owner_of: impl Fn(isize) -> Option<u32>) -> Option<SourceId> {
@@ -5937,6 +6063,11 @@ fn new_window(sources: &[Source], known: &[SourceId], label: Option<&str>, owner
         .iter()
         .find(|s| matches!(s.id, SourceId::Window(w) if !known.contains(&s.id) && Some(s.label.as_str()) == label && same_owner(w)))
         .map(|s| s.id)
+}
+
+/// Whether `source` is a window that is open but not among the `listed`: minimized or hidden.
+fn out_of_sight(source: &Source, listed: &[Source], open: impl Fn(isize) -> bool) -> bool {
+    matches!(source.id, SourceId::Window(w) if listed.iter().all(|s| s.id != source.id) && open(w))
 }
 
 /// What the status bar says while push-to-talk is off for want of a key (see `App::talk_keyless`).
@@ -6069,6 +6200,7 @@ mod tests {
         let mut app = App {
             config: Config::default(),
             sources: Vec::new(),
+            hidden_source: None,
             selected: None,
             system_devices: Vec::new(),
             mic_devices: Vec::new(),
@@ -6119,6 +6251,8 @@ mod tests {
             #[cfg(target_os = "macos")]
             pick_pending: false,
             #[cfg(target_os = "macos")]
+            listing_error: None,
+            #[cfg(target_os = "macos")]
             list_again: (None, 3),
             display_retried: None,
             picking_region: false,
@@ -6158,7 +6292,7 @@ mod tests {
             awaits_source: false,
             replay_waits: false,
             looked: Instant::now(),
-            app_seen: Instant::now(),
+            app_looked: Instant::now(),
             quitting: false,
             update: None,
             update_check: None,
@@ -6179,7 +6313,7 @@ mod tests {
     }
 
     /// Window titles and device names are in any script, whatever the interface language.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn names_in_other_scripts_are_not_boxes() {
         let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
@@ -6188,8 +6322,13 @@ mod tests {
         ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
         for family in [egui::FontFamily::Proportional, egui::FontFamily::Name(TITLE_FONT.into())] {
             let font = FontId::new(14.0, family);
-            let missing: String = "마메记ไह🎮🔴".chars().filter(|&c| !ctx.fonts_mut(|f| f.has_glyph(&font, c))).collect();
+            let names = if cfg!(windows) { "마메记ไह🎮🔴" } else { "마메记錄あカไहعשខতગతਪಕଓമத🎮🔴" };
+            let missing: String = names.chars().filter(|&c| !ctx.fonts_mut(|f| f.has_glyph(&font, c))).collect();
             assert_eq!(missing, "", "drawn as boxes");
+            // A font may list a character whose shape egui cannot read, and draws nothing.
+            let galley = ctx.fonts_mut(|f| f.layout_no_wrap(names.into(), font.clone(), Color32::WHITE));
+            let empty: Vec<_> = galley.rows[0].glyphs.iter().filter(|g| g.uv_rect.is_nothing()).map(|g| g.chr).collect();
+            assert!(empty.is_empty(), "drawn as nothing: {empty:?}");
         }
         i18n::set(Language::Spanish);
     }
@@ -6587,6 +6726,31 @@ mod tests {
         let still = listed();
         let _ = std::fs::remove_dir_all(std::env::temp_dir().join(format!("tinycorder-test-{}", std::process::id())));
         assert!(started && !still, "still there after the next check");
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn a_recording_without_a_picture_is_not_repaired_at_the_next_start() {
+        let _settings = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
+        let ctx = test_context();
+        // Whether it is still to be repaired after `stop`, with `frames` pictures captured.
+        let left = |frames, replay, stop: &dyn Fn(&mut App)| {
+            let mut app = test_app();
+            let opts = SessionOptions { source: SourceId::Window(0), fps: 30, cursor: false, preview_fps: 5, record: None };
+            app.rec = RecState::Active { session: Session::start(opts, None).unwrap(), mixer: None, recording: None, replay };
+            app.record_into(&ctx, Ok(PathBuf::from("empty.mp4")));
+            app.active_session().unwrap().shared.frames.store(frames, Ordering::Relaxed);
+            let listed = |app: &App| app.config.unfinished.iter().any(|u| u.path == Path::new("empty.mp4"));
+            assert!(listed(&app));
+            stop(&mut app);
+            listed(&app)
+        };
+        for replay in [false, true] {
+            assert!(!left(0, replay, &|app| app.stop_recording(&ctx)));
+            assert!(!left(0, replay, &|app| eframe::App::on_exit(app, None)));
+            assert!(left(9, replay, &|app| app.stop_recording(&ctx)), "its file may not be whole yet");
+        }
+        let _ = std::fs::remove_dir_all(std::env::temp_dir().join(format!("tinycorder-test-{}", std::process::id())));
     }
 
     #[test]
@@ -7224,6 +7388,8 @@ mod tests {
             window(5, "Settings — ApplicationFrameHost.exe"),
             window(6, "Downloads — explorer.exe"),
             window(7, "Untitled — "),
+            window(8, "Downloads — Finder"),
+            window(9, "下载 — 访达"),
         ];
         let found = |label| saved_source(&sources, label).map(|s| s.id);
         // The same name first, also with other windows of the application.
@@ -7238,6 +7404,9 @@ mod tests {
         assert_eq!(found("Other — Mozilla Firefox — firefox.exe"), None);
         assert_eq!(found("Calculator — ApplicationFrameHost.exe"), None);
         assert_eq!(found("Pictures — explorer.exe"), None);
+        assert_eq!(found("Pictures — Finder"), None);
+        assert_eq!(found("图片 — 访达"), None);
+        assert_eq!(found("Downloads — Finder"), Some(SourceId::Window(8)));
         // Not open, an application whose name could not be read, a display that is gone: none.
         assert_eq!(found("Chat — Slack.exe"), None);
         assert_eq!(found("Other — "), None);
@@ -7257,6 +7426,16 @@ mod tests {
         assert_eq!(found(&[1], Some(10)), Some(SourceId::Window(3)), "not the other process's");
         assert_eq!(found(&[1, 3], Some(10)), None);
         assert_eq!(found(&[1], None), Some(SourceId::Window(2)), "its process could not be read");
+    }
+
+    #[test]
+    fn a_closed_window_is_not_followed_to_one_that_was_shown_but_not_listed() {
+        let untitled = |id| Source { id: SourceId::Window(id), label: "Notes — Notes".into() };
+        // The larger one was listed, both were shown.
+        let known = known_windows(&[untitled(1)], vec![1, 2]);
+        let found = |id| new_window(&[untitled(id)], &known, Some("Notes — Notes"), Some(10), |_| Some(10));
+        assert_eq!(found(2), None, "it takes the closed one's place in the list");
+        assert_eq!(found(3), Some(SourceId::Window(3)), "opened since");
     }
 
     #[cfg(windows)]
@@ -7287,6 +7466,7 @@ mod tests {
     #[cfg(not(target_os = "linux"))]
     fn look_now(app: &mut App) {
         app.looked = Instant::now().checked_sub(Duration::from_secs(5)).unwrap();
+        app.app_looked = app.looked;
         app.catch_up(&test_context());
     }
 
@@ -7304,6 +7484,25 @@ mod tests {
             assert_eq!(app.status.as_ref().map(|s| s.text.as_str()), Some(text));
             app.stop_replay(&test_context());
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn without_a_source_the_reason_macos_gave_for_listing_none_is_said() {
+        let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut app = test_app();
+        for screenshot in [false, true] {
+            app.keep_listing_error(Some("no permission".into()));
+            if screenshot { app.take_screenshot(&test_context()) } else { assert!(!app.start_session(&test_context())) }
+            assert_eq!(app.status.as_ref().map(|s| s.text.as_str()), Some("no permission"), "screenshot: {screenshot}");
+            // The permission was given meanwhile.
+            app.keep_listing_error(None);
+            assert!(app.status.is_none(), "it stays beside the sources there are");
+        }
+        app.keep_listing_error(Some("no permission".into()));
+        app.set_status("Saved", None, false);
+        app.keep_listing_error(None);
+        assert_eq!(app.status.map(|s| s.text).as_deref(), Some("Saved"));
     }
 
     #[test]
@@ -7565,30 +7764,35 @@ mod tests {
         child
     }
 
-    #[cfg(windows)]
+    #[cfg(not(target_os = "linux"))]
     #[test]
-    fn the_replay_buffer_tracks_the_application_while_recording() {
-        let mut app = test_app();
-        app.config.app_audio = Some(std::env::current_exe().unwrap().file_name().unwrap().to_string_lossy().into_owned());
-        app.app_audio = Some(Input::idle(InputKind::Application(std::process::id())));
-        let opts = SessionOptions { source: SourceId::Window(0), fps: 30, cursor: false, preview_fps: 5, record: None };
-        app.rec = RecState::Active { session: Session::start(opts, None).unwrap(), mixer: None, recording: Some(Recording), replay: true };
-        app.app_seen = Instant::now().checked_sub(Duration::from_secs(60)).unwrap();
-        look_now(&mut app);
-        assert_eq!(app.app_seen, app.looked);
-        let Some(opened) = capture::list_audio_apps().into_iter().next() else { return };
-        app.config.app_audio = Some(opened.exe);
-        app.config.replay_seconds = 5;
-        let seen = app.app_seen;
-        app.app_seen -= Duration::from_secs(60);
-        look_now(&mut app);
-        assert!(app.is_recording() && app.is_replaying(), "restarted during the recording");
-        app.app_seen = seen - Duration::from_secs(5);
-        if let RecState::Active { recording, .. } = &mut app.rec {
-            *recording = None;
+    fn a_session_goes_on_with_the_application_opened_again() {
+        // The Finder is always open on a Mac; on Windows, any application with a window.
+        let listed = || capture::list_audio_apps().into_iter().next().map(|a| a.exe);
+        let name = if cfg!(target_os = "macos") { Some("Finder".to_owned()) } else { listed() };
+        let Some(name) = name.filter(|name| capture::audio_app(name).is_some()) else {
+            return eprintln!("skipped, no application open");
+        };
+        for (recording, replay) in [(Some(Recording), false), (None, true), (Some(Recording), true)] {
+            let mut app = test_app();
+            app.config.app_audio = Some(name.clone());
+            // No process has this id: the one captured has closed. An input that has ended opens no
+            // device for the new one.
+            (app.app_audio, app.system) = (Some(Input::ended(InputKind::Application(u32::MAX))), Some(Input::ended(InputKind::SystemExcept(u32::MAX))));
+            let opts = SessionOptions { source: SourceId::Window(0), fps: 30, cursor: false, preview_fps: 5, record: None };
+            app.rec = RecState::Active { session: Session::start(opts, None).unwrap(), mixer: None, recording, replay };
+            let session = |app: &App| app.active_session().map(|s| Arc::as_ptr(&s.shared));
+            let before = (session(&app), app.is_recording(), app.is_replaying(), Arc::as_ptr(&app.app_audio.as_ref().unwrap().shared));
+            look_now(&mut app);
+            if capture::audio_app(&name).is_none() {
+                return eprintln!("skipped, the application has closed");
+            }
+            let running = app.captured_app().unwrap();
+            assert!(capture::app_running(running, &name), "none of its sound (replay buffer: {replay})");
+            assert_eq!(app.system.as_ref().map(|s| s.kind), Some(InputKind::SystemExcept(running)), "in desktop audio too");
+            let after = (session(&app), app.is_recording(), app.is_replaying(), Arc::as_ptr(&app.app_audio.as_ref().unwrap().shared));
+            assert_eq!(after, before, "what was recorded is lost, or the mixer reads another input");
         }
-        look_now(&mut app);
-        assert!(app.is_replaying(), "lost the last seconds between looks");
     }
 
     /// Opens a window: `cargo test keeps_what_the_closed_application_did -- --ignored`.
@@ -7615,9 +7819,6 @@ mod tests {
         let mut second = open_application();
         look_now(&mut app);
         let after = session(&app);
-        // Nothing of the first one is left in the buffer.
-        app.app_seen = Instant::now().checked_sub(Duration::from_secs(u64::from(app.config.replay_seconds) + 5)).unwrap();
-        look_now(&mut app);
         let captured = app.captured_app();
         second.kill().unwrap();
         second.wait().unwrap();
@@ -7643,7 +7844,6 @@ mod tests {
         first.kill().unwrap();
         first.wait().unwrap();
         let mut second = open_application();
-        app.app_seen = Instant::now().checked_sub(Duration::from_secs(60)).unwrap();
         let started = app.start_session(&test_context());
         let captured = (app.captured_app(), app.system.as_ref().map(|s| s.kind));
         second.kill().unwrap();
@@ -7651,7 +7851,6 @@ mod tests {
         assert!(started);
         assert_eq!(captured, (Some(second.id()), Some(InputKind::SystemExcept(second.id()))), "none of its sound");
         assert_eq!(read_by_the_mixer(&app), before, "not in the session");
-        assert!(app.app_seen.elapsed() < Duration::from_secs(30), "closed again now, the replay buffer would be lost");
     }
 
     #[cfg(windows)]
@@ -7791,6 +7990,61 @@ mod tests {
         app.wake(&ctx, false);
         assert_eq!(app.selected, Some(screen.id), "a recording would not start");
         assert!(app.status.is_none(), "said to be gone");
+    }
+
+    #[test]
+    fn a_saved_display_is_found_by_its_id_under_another_number() {
+        // The second one was made the main display, which is number 1.
+        let source = |id, label: &str| Source { id: SourceId::Monitor(id), label: label.into() };
+        let sources = [source(2, "Display 1 (1920×1080)"), source(1, "Display 2 (1920×1080)")];
+        let id = |source| matches!(source, SourceId::Monitor(1 | 2)).then(|| format!("{source:?}"));
+        let of = |display| id(SourceId::Monitor(display)).unwrap();
+        assert_eq!(saved_display(&sources, &of(1), id).map(|s| s.id), Some(SourceId::Monitor(1)));
+        assert_eq!(saved_display(&sources, &of(2), id).map(|s| s.id), Some(SourceId::Monitor(2)));
+        assert!(saved_display(&sources, "of one that is gone", id).is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_saved_display_is_the_one_with_its_id_or_else_with_its_name() {
+        use crate::platform::capture::list_displays;
+        const NO_DISPLAY: isize = 0x7fff_fff0;
+        let mut app = test_app();
+        let Some(screen) = list_displays().into_iter().next() else { return eprintln!("skipped, no screen") };
+        let Some(id) = display_id_of(screen.id) else { return eprintln!("skipped, a screen with no monitor") };
+        let source = |id, label: &str| Source { id, label: label.into() };
+        let other = SourceId::Monitor(NO_DISPLAY);
+        let start = |app: &mut App, label: &str, id: Option<&str>| {
+            (app.selected, app.config.source_label, app.config.source_display) = (None, Some(label.into()), id.map(Into::into));
+            app.try_saved_source().then_some(app.selected).flatten()
+        };
+        // It was number 1; the other one is now.
+        app.sources = vec![source(other, "Display 1 (800×600)"), source(screen.id, "Display 2 (800×600)")];
+        assert_eq!(start(&mut app, "Display 1 (800×600)", Some(&id)), Some(screen.id));
+        assert!(app.on_saved_source() && app.config.source_label.as_deref() == Some("Display 2 (800×600)"));
+        app.selected = Some(other);
+        assert!(!app.on_saved_source());
+        // Saved by an older version, without an id: by its name, and with its id from now on.
+        assert_eq!(start(&mut app, "Display 2 (800×600)", None), Some(screen.id));
+        assert_eq!(app.config.source_display.as_ref(), Some(&id));
+        // Not connected: another one with its name only stands in for it, and its region waits.
+        let region = Some(Region { x: 10, y: 10, width: 100, height: 100 });
+        (app.config.region, app.config.absent_region) = (None, region);
+        assert_eq!(start(&mut app, "Display 1 (800×600)", Some("gone")), None);
+        app.selected = Some(other);
+        assert!(!app.on_saved_source() && app.config.source_display.as_deref() == Some("gone"));
+        assert_eq!((app.config.region, app.config.absent_region), (None, region));
+        assert_eq!(start(&mut app, "Display 1 (800×600)", Some(&id)), Some(screen.id), "it is back");
+        assert_eq!((app.config.region, app.config.absent_region), (region, None));
+        // A window has none.
+        app.sources.push(source(SourceId::Window(5), "Notes — TextEdit"));
+        assert_eq!(start(&mut app, "Notes — TextEdit", None), Some(SourceId::Window(5)));
+        assert_eq!(app.config.source_display, None);
+        // Another source chosen.
+        app.select_source(&test_context(), screen.id);
+        assert_eq!(app.config.source_display.as_ref(), Some(&id));
+        app.select_source(&test_context(), SourceId::Window(5));
+        assert_eq!(app.config.source_display, None);
     }
 
     #[test]
@@ -8538,6 +8792,25 @@ mod tests {
         assert!(!app.quitting, "the close button hides the window in the tray again");
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_recording_without_a_picture_yet_is_not_asked_about() {
+        let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut app = test_app();
+        let opts = SessionOptions { source: SourceId::Window(0), fps: 30, cursor: false, preview_fps: 5, record: None };
+        app.rec = RecState::Active { session: Session::start(opts, None).unwrap(), mixer: None, recording: Some(Recording), replay: false };
+        let mut asked = |frames| {
+            app.active_session().unwrap().shared.frames.store(frames, Ordering::Relaxed);
+            let mut input = egui::RawInput::default();
+            input.viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
+            let mut output = test_context().run_ui(input, |ui| app.ask_before_exit(ui.ctx()));
+            output.textures_delta.clear(); // no renderer
+            app.exit_dialog
+        };
+        assert!(!asked(0), "nothing would be saved");
+        assert!(asked(9));
+    }
+
     /// What a dialog draws, once the first passes have sized it.
     fn dialog_shapes(ctx: &egui::Context, mut dialog: impl FnMut(&egui::Context)) -> Vec<egui::Shape> {
         drawn(ctx, vec2(1280.0, 720.0), |ui| dialog(ui.ctx()))
@@ -8797,6 +9070,28 @@ mod tests {
         app.config.camera = Some(CameraConfig { device: "cam".into(), name: "Cam".into(), place: Place::default(), only: false });
         assert!(listed(&mut app, "Cam"), "the camera cannot be removed");
         assert!(!listed(&mut app, "No hay ninguna fuente"));
+    }
+
+    #[test]
+    fn a_hidden_window_keeps_its_row() {
+        let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
+        let window = |id, label: &str| Source { id: SourceId::Window(id), label: label.into() };
+        let (notes, others) = (window(1, "Notes"), [window(2, "Other")]);
+        assert!(out_of_sight(&notes, &others, |_| true));
+        assert!(!out_of_sight(&notes, &others, |_| false), "it was closed");
+        assert!(!out_of_sight(&notes, std::slice::from_ref(&notes), |_| true), "it is listed");
+        assert!(!out_of_sight(&Source { id: SourceId::Monitor(1), label: "Display 1".into() }, &others, |_| true));
+
+        let mut app = test_app();
+        (app.sources, app.hidden_source, app.selected) = (others.into(), Some(notes), Some(SourceId::Window(1)));
+        let mut row = |id| {
+            app.selected = Some(SourceId::Window(id));
+            let ctx = test_context();
+            sources_pass(&ctx, &mut app, Vec::new());
+            sources_pass(&ctx, &mut app, Vec::new()).iter().any(|(text, _)| text == "Notes")
+        };
+        assert!(row(1));
+        assert!(!row(2), "another one was chosen since");
     }
 
     #[test]

@@ -177,7 +177,7 @@ enum Node {
     Container([u8; 4], Vec<Node>),
 }
 
-const CONTAINERS: [&[u8; 4]; 5] = [b"moov", b"trak", b"mdia", b"minf", b"stbl"];
+const CONTAINERS: [&[u8; 4]; 6] = [b"moov", b"trak", b"edts", b"mdia", b"minf", b"stbl"];
 
 fn parse(data: &[u8]) -> io::Result<Vec<Node>> {
     parse_within(data, CONTAINERS.len())
@@ -320,6 +320,8 @@ struct Chunk {
 struct Track {
     id: u32,
     defaults: Defaults,
+    /// When its first sample starts (`tfdt`), in its own timescale.
+    start: Option<u64>,
     samples: Vec<Sample>,
     chunks: Vec<Chunk>,
 }
@@ -361,13 +363,21 @@ fn read_fragment(moof: &[u8], start: u64, end: u64, tracks: &mut [Track]) -> io:
             None if flags & 0x2_0000 != 0 => start,
             None => data_end,
         };
+        if track.start.is_none()
+            && let Ok(tfdt) = leaf(&traf, b"tfdt")
+        {
+            track.start = Some(if tfdt.first() == Some(&1) { u64_at(tfdt, 4)? } else { u64::from(u32_at(tfdt, 4)?) });
+        }
         let d = track.defaults;
-        let defaults = Defaults {
+        let mut defaults = Defaults {
             description: field(flags & 0x2 != 0, false)?.map_or(d.description, |v| v as u32),
             duration: field(flags & 0x8 != 0, false)?.map_or(d.duration, |v| v as u32),
             size: field(flags & 0x10 != 0, false)?.map_or(d.size, |v| v as u32),
             flags: field(flags & 0x20 != 0, false)?.map_or(d.flags, |v| v as u32),
         };
+        let (size_missing, duration_missing) =
+            (flags & 0x10 == 0 && defaults.size == 0, flags & 0x8 == 0 && defaults.duration == 0);
+        let first = track.samples.len();
         let mut position = base;
         for node in &traf {
             let Node::Leaf(kind, trun) = node else { continue };
@@ -417,6 +427,16 @@ fn read_fragment(moof: &[u8], start: u64, end: u64, tracks: &mut [Track]) -> io:
                 let sample_flags = if i == 0 { first_flags.unwrap_or(sample_flags) } else { sample_flags };
                 let offset = if signed { i64::from(offset as i32) } else { i64::from(offset) };
                 track.samples.push(Sample { size, duration, sync: is_sync(sample_flags), offset });
+                // GStreamer 1.20 leaves out a size or duration that is the same as that of the fragment's
+                // first sample, and does not always say that it is the default.
+                if track.samples.len() == first + 1 {
+                    if size_missing {
+                        defaults.size = size;
+                    }
+                    if duration_missing {
+                        defaults.duration = duration;
+                    }
+                }
                 position = position.checked_add(u64::from(size)).filter(|&p| p <= end).ok_or_else(past_end)?;
             }
             if count > 0 {
@@ -531,7 +551,27 @@ fn full_index(init: Vec<Node>, tracks: &[Track]) -> io::Result<Vec<u8>> {
                 let track = traks.next().ok_or_else(|| invalid("track count"))?;
                 let media_scale = u64::from(timescale(leaf(children(&trak, b"mdia")?, b"mdhd")?)?.max(1));
                 let duration: u64 = track.samples.iter().map(|s| u64::from(s.duration)).sum();
-                let in_movie = duration.checked_mul(movie_scale).ok_or_else(|| invalid("duration too long"))?.div_ceil(media_scale);
+                let to_movie =
+                    |media: u64| media.checked_mul(movie_scale).map(|t| t.div_ceil(media_scale)).ok_or_else(|| invalid("duration too long"));
+                let mut in_movie = to_movie(duration)?;
+                // Sound with the edit list of `fmp4`, whose last entry says where in the track's times
+                // the movie starts. The samples have no times of their own from now on: those of the
+                // first one go into the list.
+                for node in trak.iter_mut().filter(|_| sound.contains(&i)) {
+                    if let Node::Container(kind, edts) = node
+                        && kind == b"edts"
+                        && let Some(Node::Leaf(kind, list)) = edts.first_mut()
+                        && kind == b"elst"
+                        && let Ok(lead) = u32_at(list, 24).map(u64::from)
+                        && *list == edit_list(0, 0, lead)
+                    {
+                        let start = track.start.unwrap_or(lead);
+                        let skipped = lead.saturating_sub(start).min(duration);
+                        let (wait, played) = (to_movie(start.saturating_sub(lead))?, to_movie(duration - skipped)?);
+                        in_movie = wait.saturating_add(played);
+                        *list = edit_list(wait, played, skipped);
+                    }
+                }
                 movie_duration = movie_duration.max(in_movie);
                 moov.push(Node::Container(kind, rebuild_trak(trak, track, duration, in_movie)?));
             }
@@ -548,6 +588,21 @@ fn full_index(init: Vec<Node>, tracks: &[Track]) -> io::Result<Vec<u8>> {
     let mut out = Vec::new();
     serialize(&[Node::Container(*b"moov", moov)], &mut out);
     Ok(out)
+}
+
+/// The body of the `elst` of a track that starts `wait` into the movie and plays for `length`, both in
+/// the movie's timescale, from `skipped` on, in its own. A wait of 0 is written too: without that
+/// entry Windows' player leaves the list out. Version 1, of 64 bits, for more than 49 days.
+pub(crate) fn edit_list(wait: u64, length: u64, skipped: u64) -> Vec<u8> {
+    let wide = wait.max(length) > u64::from(u32::MAX);
+    let mut body = vec![u8::from(wide), 0, 0, 0, 0, 0, 0, 2];
+    for (length, from) in [(wait, u64::MAX), (length, skipped)] {
+        let from_byte = if wide { 0 } else { 4 };
+        body.extend_from_slice(&length.to_be_bytes()[from_byte..]);
+        body.extend_from_slice(&from.to_be_bytes()[from_byte..]);
+        body.extend_from_slice(&0x0001_0000u32.to_be_bytes()); // speed 1
+    }
+    body
 }
 
 /// Whether `node` is a sound track (`hdlr` of type `soun`).
@@ -576,6 +631,21 @@ fn set_alternative(trak: &mut [Node], enabled: bool) -> io::Result<()> {
     Ok(())
 }
 
+/// The body of the `sgpd` (version 1) that says each packet of the sound needs the one before it to be
+/// decoded right: groups of type `roll`, 2 bytes each, one of them, of -1 packet. Apple's players go
+/// by a sound track's edit list only with it. Without it they skip 2112 samples more, the lead of
+/// their own encoder, and play the sound 44 ms early.
+pub(crate) const ROLL_GROUP: [u8; 14] = *b"roll\0\0\0\x02\0\0\0\x01\xFF\xFF";
+
+fn is_roll_group(node: &Node) -> bool {
+    matches!(node, Node::Leaf(kind, body) if kind == b"sgpd" && body.ends_with(&ROLL_GROUP))
+}
+
+/// The body of the `sbgp` that puts `samples` samples, all there are, in that group.
+pub(crate) fn all_in_roll_group(samples: u32) -> Vec<u8> {
+    [&b"roll"[..], &1u32.to_be_bytes(), &samples.to_be_bytes(), &1u32.to_be_bytes()].concat()
+}
+
 fn rebuild_trak(trak: Vec<Node>, track: &Track, duration: u64, in_movie: u64) -> io::Result<Vec<Node>> {
     trak.into_iter()
         .map(|node| match node {
@@ -597,8 +667,13 @@ fn rebuild_trak(trak: Vec<Node>, track: &Track, duration: u64, in_movie: u64) ->
                                 .map(|node| match node {
                                     Node::Container(kind, stbl) if &kind == b"stbl" => {
                                         let mut stbl: Vec<Node> =
-                                            stbl.into_iter().filter(|n| matches!(n, Node::Leaf(k, _) if k == b"stsd")).collect();
+                                            stbl.into_iter().filter(|n| matches!(n, Node::Leaf(k, _) if k == b"stsd") || is_roll_group(n)).collect();
+                                        // The fragments' samples are all in the group the header describes.
+                                        let grouped = stbl.iter().any(is_roll_group);
                                         stbl.extend(tables(track));
+                                        if grouped {
+                                            stbl.push(full_box(b"sbgp", 0, &all_in_roll_group(track.samples.len() as u32)));
+                                        }
                                         Node::Container(kind, stbl)
                                     }
                                     other => other,
@@ -718,7 +793,7 @@ pub(crate) fn convert(file: &mut impl Storage, cut_short: bool) -> io::Result<bo
     let at = indexed.or(top.last().filter(|h| &h.kind == b"mfra")).map_or(end, |h| h.start);
     let moofs: Vec<&Header> = top.iter().filter(|h| &h.kind == b"moof").collect();
     for (n, header) in moofs.iter().enumerate() {
-        let before: Vec<(usize, usize)> = tracks.iter().map(|t| (t.samples.len(), t.chunks.len())).collect();
+        let before: Vec<_> = tracks.iter().map(|t| (t.start, t.samples.len(), t.chunks.len())).collect();
         // The whole box is there: not to read it is the disk's failure, to be tried again.
         let moof = header.read_body(file)?;
         if let Err(e) = read_fragment(&moof, header.start, at, &mut tracks) {
@@ -726,7 +801,8 @@ pub(crate) fn convert(file: &mut impl Storage, cut_short: bool) -> io::Result<bo
             if !cut_short || n + 1 < moofs.len() {
                 return Err(e);
             }
-            for (t, (samples, chunks)) in tracks.iter_mut().zip(before) {
+            for (t, (start, samples, chunks)) in tracks.iter_mut().zip(before) {
+                t.start = start;
                 t.samples.truncate(samples);
                 t.chunks.truncate(chunks);
             }
@@ -1197,6 +1273,26 @@ pub(crate) mod tests {
         let wide = [&be(&[1])[..], &init[4..8], &(init.len() as u64 + 8).to_be_bytes(), &init[8..]].concat();
         let (file, video, audio) = fragmented_with(wide, &[]);
         assert_regular(&converted(file, false).unwrap(), &video, &audio);
+    }
+
+    #[test]
+    fn sizes_and_durations_gstreamer_1_20_left_out_are_those_of_the_first_sample() {
+        // As it writes them: a box per sample, and in the third one only what differs from the first.
+        let first = Sample { size: 40, duration: 1024, sync: true, offset: 0 };
+        let sound = [first, Sample { size: 50, duration: 1030, ..first }, first];
+        let trun = |s: &Sample, flags: u32, at: &[u32]| {
+            let given = [(0x100, s.duration), (0x200, s.size)].into_iter().filter(|(flag, _)| flags & flag != 0);
+            full(b"trun", 0, flags, &be(&[&[1][..], at, &given.map(|(_, value)| value).collect::<Vec<_>>()].concat()))
+        };
+        let moof = |data: u32| {
+            let truns = [trun(&sound[0], 0x301, &[data]), trun(&sound[1], 0x300, &[]), trun(&sound[2], 0, &[])].concat();
+            bx(b"moof", &[full(b"mfhd", 0, 0, &be(&[1])), bx(b"traf", &[full(b"tfhd", 0, 0, &be(&[2])), truns].concat())].concat())
+        };
+        let data: Vec<u8> = sound.iter().enumerate().flat_map(|(n, s)| content(2, n, s.size)).collect();
+        let mut file = [bx(b"ftyp", b"mp42\0\0\0\0mp41isom"), init_moov()].concat();
+        file.extend(moof(moof(0).len() as u32 + 8));
+        file.extend(bx(b"mdat", &data));
+        assert_regular(&converted(file, false).unwrap(), &[], &sound);
     }
 
     #[test]

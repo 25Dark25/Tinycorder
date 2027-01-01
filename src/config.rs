@@ -346,8 +346,8 @@ pub struct Config {
     pub minimize_to_tray: bool,
     /// Closing the window hides it to the tray instead of quitting; Exit in the tray's menu quits.
     pub close_to_tray: bool,
-    /// Windows starts Tinycorder at sign-in, in the tray. Windows keeps this, not the file (see
-    /// `sys::starts_with_windows`): only Settings' draft has it.
+    /// Windows starts Tinycorder at sign-in, in the tray, and macOS opens it at login. The system
+    /// keeps this, not the file (see `sys::starts_with_windows`): only Settings' draft has it.
     #[serde(skip)]
     pub start_with_windows: bool,
     /// A desktop notification when a recording, a replay or a screenshot has been saved, or failed.
@@ -389,6 +389,10 @@ pub struct Config {
     pub system_device: Option<String>,
     pub mic_device: Option<String>,
     pub source_label: Option<String>,
+    /// The `display_id` of `source_label` if it is a display: the main display is number 1, so the
+    /// name is another display's once another one is made the main one.
+    #[cfg(target_os = "macos")]
+    pub source_display: Option<String>,
     /// Record only this part of the source.
     pub region: Option<Region>,
     /// Show a border around the region of a screen while it is recorded (see `sys::RegionBorder`).
@@ -458,6 +462,8 @@ impl Default for Config {
             system_device: None,
             mic_device: None,
             source_label: None,
+            #[cfg(target_os = "macos")]
+            source_display: None,
             region: None,
             region_border: true,
             absent_region: None,
@@ -791,6 +797,17 @@ mod tests {
         bring_settings(&former, &path);
         assert!(!path.exists(), "the former ones are not brought again");
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn settings_of_a_newer_and_of_an_older_version_open() {
+        let file = std::env::temp_dir().join(format!("tinycorder-versions-{}.json", std::process::id()));
+        fs::write(&file, r#"{"source_label": "Display 2 (1920×1080)", "not_known_yet": "text", "fps": 30}"#).unwrap();
+        let config = Config::load_from(&file);
+        fs::remove_file(&file).unwrap();
+        assert_eq!((config.source_label.as_deref(), config.fps), (Some("Display 2 (1920×1080)"), 30));
+        #[cfg(target_os = "macos")]
+        assert_eq!(config.source_display, None);
     }
 
     fn cut(path: &str) -> Vec<Unfinished> {
