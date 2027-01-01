@@ -32,6 +32,8 @@ fi
 app="$out/Tinycorder.app"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+# Why it wants the microphone and the camera, in the languages other than English.
+cp -R packaging/macos/*.lproj "$app/Contents/Resources/"
 cp "$out/tinycorder" "$app/Contents/MacOS/tinycorder"
 sed "s/@VERSION@/$version/g" packaging/macos/Info.plist > "$app/Contents/Info.plist"
 
