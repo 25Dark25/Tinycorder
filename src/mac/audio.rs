@@ -42,6 +42,8 @@ const CHECK_EVERY: Duration = Duration::from_secs(1);
 
 /// How often a process that has just started is looked for among those ScreenCaptureKit lists.
 const LOOK_EVERY: Duration = Duration::from_millis(250);
+/// For how long an application's capture waits for that as it starts.
+const LIST_WAIT: Duration = Duration::from_secs(3);
 
 /// Microphones (and other inputs); desktop audio has no devices to choose from.
 pub fn list_devices(kind: InputKind) -> Vec<Device> {
@@ -66,7 +68,13 @@ pub fn capture(kind: InputKind, device_id: Option<&str>, shared: &InputShared) -
         InputKind::Microphone => microphone(device_id, shared),
         _ => {
             // Opened again when the system's sound service has started again.
-            while desktop(kind, shared)? {}
+            loop {
+                let result = desktop(kind, shared);
+                shared.capturing(None);
+                if !result? {
+                    break;
+                }
+            }
             Ok(())
         }
     }
@@ -360,7 +368,16 @@ fn filter_for(kind: InputKind, shared: &InputShared) -> Result<(Retained<SCConte
 fn desktop(kind: InputKind, shared: &InputShared) -> Result<bool, Box<dyn Error>> {
     let restarts = service_restarts();
     let mut captured = shared.wanted(kind);
-    let (filter, mut listed) = filter_for(captured, shared)?;
+    let looking = Instant::now();
+    let (filter, mut listed) = loop {
+        match filter_for(captured, shared) {
+            // An application that has just started may not be listed yet.
+            Err(_) if matches!(captured, InputKind::Application(_)) && process_runs(captured) && looking.elapsed() < LIST_WAIT && !shared.stopped() => {
+                std::thread::sleep(LOOK_EVERY);
+            }
+            filter => break filter?,
+        }
+    };
     let config = unsafe { SCStreamConfiguration::new() };
     unsafe {
         config.setCapturesAudio(true);
@@ -395,6 +412,10 @@ fn desktop(kind: InputKind, shared: &InputShared) -> Result<bool, Box<dyn Error>
     // The picture is asked for too: a stream with no output for it complains at every frame.
     let stream = sck::Stream::start(&filter, &config, &[SCStreamOutputType::Screen, SCStreamOutputType::Audio], on_sample, on_stop, || !shared.stopped())?;
     shared.opened();
+    if !listed {
+        captured = InputKind::System;
+    }
+    shared.capturing(Some(captured));
     std::thread::scope(|scope| {
         // The change to an application closed and opened again, on a thread of its own: sound still
         // arrives while ScreenCaptureKit is asked.
@@ -402,9 +423,10 @@ fn desktop(kind: InputKind, shared: &InputShared) -> Result<bool, Box<dyn Error>
         let mut looked = Instant::now();
         while !shared.stopped() {
             if let Some((to, done)) = change.take_if(|(_, done)| done.is_finished())
-                && changed(done, &stopped)
+                && changed(done, &stopped, to)
             {
                 (captured, listed) = (to, true);
+                shared.capturing(Some(captured));
             }
             if let Some((why, by_user)) = stopped.lock().unwrap().take() {
                 // Not an error when the user stopped it: it must not be started again.
@@ -418,7 +440,7 @@ fn desktop(kind: InputKind, shared: &InputShared) -> Result<bool, Box<dyn Error>
                 Err(_) if quiet_for(start, &last) > SILENT_AFTER => shared.silent(),
                 Err(_) => {}
             }
-            let wanted = shared.wanted(kind);
+            let wanted = shared.change(captured).unwrap_or(if listed { captured } else { kind });
             if change.is_none() && (wanted != captured || !listed) && process_runs(wanted) && looked.elapsed() >= LOOK_EVERY {
                 looked = Instant::now();
                 let stream = &stream;
@@ -434,12 +456,13 @@ fn desktop(kind: InputKind, shared: &InputShared) -> Result<bool, Box<dyn Error>
     })
 }
 
-/// Whether the change `done` made was made. Why it failed ends the stream like a stop of its own,
-/// unless it has one already: the user's stop makes the change fail too, and must not be taken for
-/// a failure to try again.
-fn changed(done: ScopedJoinHandle<Result<bool, String>>, stopped: &Mutex<Option<(String, bool)>>) -> bool {
+/// A failed exclusion leaves desktop audio working with its old filter. Try again while
+/// it plays. A stream that actually stopped reports that separately, including a user stop.
+fn changed(done: ScopedJoinHandle<Result<bool, String>>, stopped: &Mutex<Option<(String, bool)>>, to: InputKind) -> bool {
     done.join().unwrap_or(Ok(false)).unwrap_or_else(|why| {
-        stopped.lock().unwrap().get_or_insert((why, false));
+        if !matches!(to, InputKind::SystemExcept(_)) {
+            stopped.lock().unwrap().get_or_insert((why, false));
+        }
         false
     })
 }
@@ -475,16 +498,18 @@ mod tests {
 
     #[test]
     fn a_stop_by_the_user_goes_before_the_change_that_failed_with_it() {
-        let after = |stop: Option<(String, bool)>, change: Result<bool, String>| {
+        let after = |stop: Option<(String, bool)>, change: Result<bool, String>, to| {
             let stopped = Mutex::new(stop);
-            let changed = std::thread::scope(|scope| changed(scope.spawn(|| change), &stopped));
+            let changed = std::thread::scope(|scope| changed(scope.spawn(|| change), &stopped, to));
             (changed, stopped.into_inner().unwrap())
         };
         let by_user = Some(("stopped by the user".to_owned(), true));
-        assert_eq!(after(by_user.clone(), Err("not running".into())), (false, by_user));
+        let app = InputKind::Application(7);
+        assert_eq!(after(by_user.clone(), Err("not running".into()), app), (false, by_user));
+        assert_eq!(after(None, Err("no answer".into()), InputKind::SystemExcept(7)), (false, None));
         // Without one, why the change failed is why the capture ends.
-        assert_eq!(after(None, Err("no answer".into())), (false, Some(("no answer".into(), false))));
-        assert_eq!(after(None, Ok(true)), (true, None));
+        assert_eq!(after(None, Err("no answer".into()), app), (false, Some(("no answer".into(), false))));
+        assert_eq!(after(None, Ok(true), app), (true, None));
     }
 
     #[test]

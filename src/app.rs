@@ -341,7 +341,7 @@ pub struct App {
     rec: RecState,
     system: Option<Input>,
     mic: Option<Input>,
-    /// Application Audio Capture, when its application is running.
+    /// Application Audio Capture, also while its application is not running (`InputKind::Awaited`).
     app_audio: Option<Input>,
     audio_apps: Vec<capture::AudioApp>,
     cameras: Vec<CameraDevice>,
@@ -483,6 +483,9 @@ pub struct App {
     looked: Instant,
     /// When `follow_app` last looked.
     app_looked: Instant,
+    /// A scan of Windows playback sessions, collected on the next check.
+    #[cfg(windows)]
+    playing: Option<JoinHandle<Vec<u32>>>,
     /// Exit was asked for (File › Exit, the tray's Exit, an update): the window really closes.
     quitting: bool,
     /// A newer release, once an update check has answered.
@@ -630,6 +633,8 @@ impl App {
             awaits_source: false,
             replay_waits: false,
             looked: Instant::now(),
+            #[cfg(windows)]
+            playing: None,
             app_looked: Instant::now(),
             quitting: false,
             update: None,
@@ -932,10 +937,8 @@ impl App {
     }
 
     /// Started by itself at sign-in, Tinycorder is there before what it records: every few seconds it
-    /// looks for the saved source, and for the application whose audio the replay buffer lacks. The
-    /// buffer starts again with it, as what a session captures is settled when it starts. With one
-    /// closed and opened again the session goes on. That is looked for more often: until then its
-    /// sound is in desktop audio, also when it is muted.
+    /// looks for the saved source. The application whose audio a session lacks is looked for more
+    /// often: until then its sound is in desktop audio, also when it is muted.
     fn catch_up(&mut self, ctx: &egui::Context) {
         const EVERY: Duration = Duration::from_secs(5);
         if self.is_session_active() && self.app_looked.elapsed() >= Duration::from_millis(500) {
@@ -954,9 +957,6 @@ impl App {
             if (found || self.config.camera_only()) && std::mem::take(&mut self.replay_waits) {
                 self.handle_tray(ctx, Action::ToggleReplay);
             }
-        } else if self.is_replaying() && !self.is_recording() && self.captured_app().is_none() && self.running_app().is_some() {
-            self.stop_replay(ctx);
-            self.handle_tray(ctx, Action::ToggleReplay);
         }
     }
 
@@ -1080,7 +1080,7 @@ impl App {
                 (c.system_audio, self.system_device().map(str::to_owned), channel_gain(c.system_volume, c.system_muted))
             }
             InputKind::Microphone => (c.mic, connected(&c.mic_device, &self.mic_devices).map(str::to_owned), self.mic_gain()),
-            InputKind::Application(_) => (c.app_audio.is_some(), None, channel_gain(c.app_volume, c.app_muted)),
+            InputKind::Application(_) | InputKind::Awaited => (c.app_audio.is_some(), None, channel_gain(c.app_volume, c.app_muted)),
         }
     }
 
@@ -1096,23 +1096,36 @@ impl App {
     /// runs: closed to the notification area or on another desktop it has no window to list but
     /// plays on, and without its channel its sound would go into desktop audio; and a second copy
     /// of the program is not taken for it.
-    fn running_app(&self) -> Option<u32> {
+    fn running_app(&mut self) -> Option<u32> {
         let exe = self.config.app_audio.as_deref()?;
-        self.captured_app()
-            .filter(|&pid| capture::app_running(pid, exe))
-            .or_else(|| capture::audio_app(exe))
+        if let Some(pid) = self.captured_app().filter(|&pid| capture::app_running(pid, exe)) {
+            return Some(pid);
+        }
+        #[cfg(windows)]
+        if self.is_session_active() && self.app_audio.is_some() {
+            return crate::platform::capture::follow_audio_app(exe, &mut self.playing);
+        }
+        capture::audio_app(exe)
     }
 
-    /// Captures the configured application's audio, if it is `running` now.
+    /// Captures the configured application's audio, or keeps its place while it is not `running`: a
+    /// session's inputs and tracks are settled when it starts.
     fn start_app_audio(&mut self, running: Option<u32>) {
+        #[cfg(windows)]
+        { self.playing = None; }
         self.app_audio = None; // release the capture before starting it again
-        let Some(kind) = running.map(InputKind::Application) else { return };
+        // Never there on Linux, where settings from another system may still name one.
+        if self.config.app_audio.is_none() || cfg!(target_os = "linux") {
+            return;
+        }
+        let kind = running.map_or(InputKind::Awaited, InputKind::Application);
         let (_, _, gain) = self.channel(kind);
         self.app_audio = Some(Input::start(kind, None, gain, Some(self.ctx.clone())));
     }
 
     fn restart_app_audio(&mut self) {
-        self.capture_app_audio(self.running_app());
+        let running = self.running_app();
+        self.capture_app_audio(running);
     }
 
     /// Restarts the application's capture and, when that changes what desktop audio has to
@@ -1125,17 +1138,21 @@ impl App {
         }
     }
 
-    /// Goes on with the application's sound in the running session if it was closed and opened again.
+    /// Goes on with the application's sound in the running session if it was opened, or closed and
+    /// opened again.
     fn follow_app(&mut self) {
-        let Some(captured) = self.captured_app() else { return };
-        let Some(pid) = self.running_app().filter(|&pid| pid != captured) else { return };
+        let captured = self.captured_app();
+        let Some(pid) = self.running_app().filter(|&pid| Some(pid) != captured) else { return };
         let Some(app) = &mut self.app_audio else { return };
-        app.switch(InputKind::Application(pid));
-        if let Some(system) = &mut self.system
-            && matches!(system.kind, InputKind::SystemExcept(_))
-        {
-            system.switch(InputKind::SystemExcept(pid));
+        let kind = InputKind::Application(pid);
+        // Silence its own track before the first sample if desktop audio already has it.
+        if let Some(system) = &mut self.system {
+            let wanted = system_kind(Some(kind), system.device.as_deref());
+            if system.kind != wanted {
+                system.switch(wanted, Some(app));
+            }
         }
+        app.switch(kind, None);
     }
 
     fn restart_input(&mut self, kind: InputKind) {
@@ -1149,7 +1166,7 @@ impl App {
         let slot = match kind {
             InputKind::System | InputKind::SystemExcept(_) => &mut self.system,
             InputKind::Microphone => &mut self.mic,
-            InputKind::Application(_) => &mut self.app_audio,
+            InputKind::Application(_) | InputKind::Awaited => &mut self.app_audio,
         };
         *slot = None; // release the device before reopening it
         *slot = enabled.then(|| Input::start(kind, device, gain, Some(self.ctx.clone())));
@@ -3152,7 +3169,7 @@ impl App {
         icon_menu(ui, Icon::Speaker, tr!("Captura de audio de aplicación", "Application Audio Capture"), |ui| {
             egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
                 for app in &self.audio_apps {
-                    let text = format!("{}  ·  {}", app.exe, app.title);
+                    let text = if app.title.is_empty() { app.exe.clone() } else { format!("{}  ·  {}", app.exe, app.title) };
                     if called(ui.add(egui::Button::new(&text).truncate()).on_hover_text(&text), || text.clone(), "").clicked() {
                         chosen = Some(AddChoice::AppAudio(app.exe.clone()));
                     }
@@ -3190,7 +3207,8 @@ impl App {
                 // The copy the menu shows, not another one captured until now.
                 let chosen = self.audio_apps.iter().find(|a| a.exe == exe && capture::app_running(a.pid, &exe)).map(|a| a.pid);
                 self.config.app_audio = Some(exe);
-                self.capture_app_audio(chosen.or_else(|| self.running_app()));
+                let running = chosen.or_else(|| self.running_app());
+                self.capture_app_audio(running);
             }
             AddChoice::Camera(device) => {
                 // Another camera goes where the last one was.
@@ -3284,7 +3302,7 @@ impl App {
             ui.label(RichText::new(tr!("No hay ninguna fuente. Pulsa + para añadir una.", "No sources. Press + to add one.")).color(TEXT_MUTED));
         }
         if let Some(exe) = self.config.app_audio.clone() {
-            let running = self.app_audio.is_some();
+            let running = self.captured_app().is_some();
             let below = if running { tr!("Captura de audio de aplicación", "Application Audio Capture") } else { tr!("No se está ejecutando", "Not running") };
             let row = list_row(ui, Icon::Speaker, &exe, below, CARD, !recording);
             if !recording {
@@ -6298,6 +6316,8 @@ mod tests {
             awaits_source: false,
             replay_waits: false,
             looked: Instant::now(),
+            #[cfg(windows)]
+            playing: None,
             app_looked: Instant::now(),
             quitting: false,
             update: None,
@@ -7308,7 +7328,7 @@ mod tests {
         app.config.app_audio = Some("exited.exe".into());
         (app.rec, app.selected) = (RecState::Idle, Some(SourceId::Window(0)));
         app.start_session(&ctx);
-        assert!(app.app_audio.is_none());
+        assert_eq!(app.captured_app(), None);
     }
 
     #[test]
@@ -7737,51 +7757,29 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn the_replay_buffer_starts_again_with_the_application_opened_after_it() {
+    fn the_replay_buffer_goes_on_with_the_application_opened_after_it() {
         let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
         let ctx = test_context();
         let mut app = test_app();
         app.config.system_audio = false;
         let Some(opened) = capture::list_audio_apps().into_iter().next() else { return eprintln!("skipped, no application open") };
+        app.config.app_audio = Some("closed.exe".into());
+        app.restart_app_audio();
         app.pick_saved_source();
         app.start_replay(&ctx);
         if !app.is_replaying() {
             return eprintln!("skipped, the screen cannot be recorded");
         }
-        app.config.app_audio = Some("closed.exe".into());
+        let RecState::Active { mixer, .. } = &app.rec else { unreachable!() };
+        assert!(mixer.is_some(), "no track for its sound");
+        let session = |app: &App| app.active_session().map(|s| Arc::as_ptr(&s.shared));
+        let before = session(&app);
         look_now(&mut app);
         assert!(app.is_replaying() && app.captured_app().is_none());
         app.config.app_audio = Some(opened.exe);
         look_now(&mut app);
-        assert!(app.is_replaying() && app.captured_app().is_some(), "its sound is not in the buffer");
-        let RecState::Active { mixer, .. } = &app.rec else { unreachable!() };
-        assert!(mixer.is_some(), "the buffer has no sound");
-        // Not again for the same one: what it holds would be lost every few seconds.
-        let session = |app: &App| app.active_session().map(|s| Arc::as_ptr(&s.shared));
-        let before = session(&app);
-        look_now(&mut app);
-        assert_eq!(session(&app), before);
-    }
-
-    /// The Finder is always open where there is a desktop.
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn the_replay_buffer_starts_again_with_the_application_opened_after_it() {
-        if capture::audio_app("Finder").is_none() {
-            return eprintln!("skipped, no desktop");
-        }
-        let mut app = test_app();
-        app.config.system_audio = false;
-        app.config.app_audio = Some("Closed".into());
-        // No such window: the buffer does not start again, but the inputs are looked at before.
-        app.selected = Some(SourceId::Window(0));
-        let opts = SessionOptions { source: SourceId::Window(0), fps: 30, cursor: false, preview_fps: 5, record: None };
-        app.rec = RecState::Active { session: Session::start(opts, None).unwrap(), mixer: None, recording: None, replay: true };
-        look_now(&mut app);
-        assert!(app.is_replaying() && app.captured_app().is_none());
-        app.config.app_audio = Some("Finder".into());
-        look_now(&mut app);
         assert!(app.captured_app().is_some(), "its sound is not in the buffer");
+        assert_eq!(session(&app), before, "what the buffer held is lost");
     }
 
     /// An application with a window, that this test opens and closes.
@@ -7829,6 +7827,74 @@ mod tests {
             let after = (session(&app), app.is_recording(), app.is_replaying(), Arc::as_ptr(&app.app_audio.as_ref().unwrap().shared));
             assert_eq!(after, before, "what was recorded is lost, or the mixer reads another input");
         }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn a_session_goes_on_with_the_application_opened_after_it() {
+        // The Finder is always open on a Mac; on Windows, any application with a window.
+        let listed = || capture::list_audio_apps().into_iter().next().map(|a| a.exe);
+        let name = if cfg!(target_os = "macos") { Some("Finder".to_owned()) } else { listed() };
+        let Some(name) = name.filter(|name| capture::audio_app(name).is_some()) else {
+            return eprintln!("skipped, no application open");
+        };
+        for (recording, replay) in [(Some(Recording), false), (None, true), (Some(Recording), true)] {
+            let mut app = test_app();
+            app.config.app_audio = Some("Closed".into());
+            app.restart_app_audio();
+            app.system = Some(Input::idle(system_kind(app.app_audio.as_ref().map(|a| a.kind), None)));
+            let opts = SessionOptions { source: SourceId::Window(0), fps: 30, cursor: false, preview_fps: 5, record: None };
+            app.rec = RecState::Active { session: Session::start(opts, None).unwrap(), mixer: None, recording, replay };
+            // What the mixer reads is settled when the session starts.
+            let inputs = |app: &App| [&app.system, &app.app_audio].map(|i| i.as_ref().map(|i| Arc::as_ptr(&i.shared)));
+            let before = (app.active_session().map(|s| Arc::as_ptr(&s.shared)), inputs(&app));
+            look_now(&mut app);
+            assert_eq!(app.captured_app(), None);
+            app.config.app_audio = Some(name.clone());
+            look_now(&mut app);
+            let Some(running) = app.captured_app() else { panic!("none of its sound (replay buffer: {replay})") };
+            assert_eq!(app.system.as_ref().map(|s| s.kind), Some(InputKind::SystemExcept(running)), "in desktop audio too");
+            assert_eq!((app.active_session().map(|s| Arc::as_ptr(&s.shared)), inputs(&app)), before, "not in what is recorded");
+            assert!(before.1.iter().all(Option::is_some), "no track for it");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn desktop_audio_of_a_chosen_device_stays_as_it_is_when_the_application_opens() {
+        let Some(opened) = capture::list_audio_apps().into_iter().next() else { return eprintln!("skipped, no application open") };
+        let mut app = test_app();
+        app.config.app_audio = Some("closed.exe".into());
+        app.restart_app_audio();
+        let mut system = Input::idle(InputKind::System);
+        system.device = Some("speakers".into());
+        app.system = Some(system);
+        app.config.app_audio = Some(opened.exe);
+        app.follow_app();
+        assert!(app.captured_app().is_some());
+        assert_eq!(app.system.as_ref().map(|s| s.kind), Some(InputKind::System));
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn an_application_that_is_not_running_keeps_its_channel_and_is_said_not_to_run() {
+        let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
+        i18n::set(Language::English);
+        let mut app = test_app();
+        app.config.app_audio = Some("closed.exe".into());
+        app.restart_app_audio();
+        let shapes = drawn(&test_context(), vec2(370.0, 600.0), |ui| {
+            app.sources_dock(ui);
+            app.mixer_channels(ui);
+        });
+        i18n::set(Language::Spanish);
+        let said = |text: &str| shapes.iter().any(|s| matches!(s, egui::Shape::Text(t) if t.galley.text() == text));
+        assert!(said("Not running"));
+        assert!(said("0.0 dB"), "no channel to set its volume in");
+        // Removed from the sources, it has none.
+        app.config.app_audio = None;
+        app.restart_app_audio();
+        assert!(app.app_audio.is_none());
     }
 
     /// Opens a window: `cargo test keeps_what_the_closed_application_did -- --ignored`.
@@ -9833,6 +9899,7 @@ mod tests {
     fn desktop_audio_leaves_out_the_application_captured_on_its_own() {
         assert_eq!(system_kind(Some(InputKind::Application(42)), None), InputKind::SystemExcept(42));
         assert_eq!(system_kind(None, None), InputKind::System, "no application captured");
+        assert_eq!(system_kind(Some(InputKind::Awaited), None), InputKind::System, "it is not running");
         assert_eq!(system_kind(Some(InputKind::Application(42)), Some("speakers")), InputKind::System, "a chosen output device");
     }
 

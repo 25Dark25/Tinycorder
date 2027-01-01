@@ -160,9 +160,10 @@ pub fn app_running(pid: u32, _exe: &str) -> bool {
 }
 
 /// The process of the application called `name`, if it runs. The last listing may be from before it
-/// was opened or started again, and leaves out one without a window on screen.
+/// was opened or started again, and leaves out one without a window on screen. Without asking for a
+/// new one: this runs twice a second while a recording waits for its application.
 pub fn audio_app(name: &str) -> Option<u32> {
-    let listed = list_audio_apps().into_iter().find(|a| a.exe.eq_ignore_ascii_case(name) && app_running(a.pid, name)).map(|a| a.pid);
+    let listed = listed_audio_apps().into_iter().find(|a| a.exe.eq_ignore_ascii_case(name) && app_running(a.pid, name)).map(|a| a.pid);
     listed.or_else(|| running_application(name))
 }
 
