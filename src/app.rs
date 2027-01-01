@@ -852,14 +852,28 @@ impl App {
     }
 
     fn try_saved_source(&mut self) -> bool {
-        let Some(label) = self.config.source_label.as_deref() else { return false };
-        let Some(source) = saved_source(&self.sources, label) else { return false };
+        let Some(source) = self.saved_in(&self.sources).cloned() else { return false };
         self.selected = Some(source.id);
         // A window found by its application has another title now: follow_window looks
         // for that one if the window closes and opens again.
-        self.config.source_label = Some(source.label.clone());
+        self.config.source_label = Some(source.label);
+        // For settings of a version that saved only the name.
+        #[cfg(target_os = "macos")]
+        {
+            self.config.source_display = display_id_of(source.id);
+        }
         self.config.region = self.config.region.or(self.config.absent_region.take());
         true
+    }
+
+    /// The saved source, if it is one of `sources`. A display with a saved id is only looked for by it:
+    /// another one may have its number while it is not there, and would be recorded with its region.
+    fn saved_in<'a>(&self, sources: &'a [Source]) -> Option<&'a Source> {
+        #[cfg(target_os = "macos")]
+        if let Some(id) = self.config.source_display.as_deref() {
+            return saved_display(sources, id, display_id_of);
+        }
+        saved_source(sources, self.config.source_label.as_deref()?)
     }
 
     /// Selects the saved source, in place of the one that stands in for it, if it is there by now.
@@ -917,6 +931,11 @@ impl App {
     /// Whether the selected source is the saved one, and not one that stands in for it while it is
     /// not there: the saved name is what finds it once it is back. Asked before listing again.
     fn on_saved_source(&self) -> bool {
+        // The name may be another display's by now.
+        #[cfg(target_os = "macos")]
+        if let Some(id) = self.config.source_display.as_deref() {
+            return saved_display(&self.sources, id, display_id_of).is_some_and(|s| self.selected == Some(s.id));
+        }
         self.config.source_label.is_none() || self.selected_source().map(|s| &s.label) == self.config.source_label.as_ref()
     }
 
@@ -955,6 +974,10 @@ impl App {
         // A region belongs to the source it was drawn on.
         (self.config.region, self.config.absent_region) = (None, None);
         self.config.source_label = self.selected_source().map(|s| s.label.clone());
+        #[cfg(target_os = "macos")]
+        {
+            self.config.source_display = display_id_of(id);
+        }
         // A camera recorded by itself goes over the screen or window chosen now.
         if self.config.camera_only() {
             if let Some(camera) = &mut self.config.camera {
@@ -1383,8 +1406,7 @@ impl App {
         let is_it = |s: &Source| matches!(s.id, SourceId::Monitor(m) if display_id(m).as_ref() == Some(&gone.id));
         let (back, others): (Vec<Source>, Vec<Source>) = list_displays().into_iter().partition(is_it);
         // The saved source it stood in for goes first, with its region.
-        let label = self.config.source_label.as_deref().filter(|_| !gone.saved);
-        let saved = label.and_then(|label| saved_source(&others, label)).cloned();
+        let saved = if gone.saved { None } else { self.saved_in(&others).cloned() };
         if saved.is_some() {
             self.config.region = self.config.region.or(self.config.absent_region.take());
         }
@@ -2988,6 +3010,10 @@ impl App {
             && let Some(label) = self.selected_source().map(|s| s.label.clone())
         {
             (self.config.source_label, self.config.absent_region) = (Some(label), None);
+            #[cfg(target_os = "macos")]
+            {
+                self.config.source_display = self.selected.and_then(display_id_of);
+            }
         }
         (self.picking_region, self.region_drag) = (false, None);
     }
@@ -4630,6 +4656,21 @@ fn saved_source<'a>(sources: &'a [Source], label: &str) -> Option<&'a Source> {
         let only = same.next()?;
         same.next().is_none().then_some(only)
     })
+}
+
+/// The display with that `display_id`, whatever its number is now.
+#[cfg(any(target_os = "macos", test))]
+fn saved_display<'a>(sources: &'a [Source], id: &str, display_id: impl Fn(SourceId) -> Option<String>) -> Option<&'a Source> {
+    sources.iter().find(|s| display_id(s.id).as_deref() == Some(id))
+}
+
+/// The `display_id` of a source, if it is a display.
+#[cfg(target_os = "macos")]
+fn display_id_of(source: SourceId) -> Option<String> {
+    match source {
+        SourceId::Monitor(display) => crate::platform::capture::display_id(display),
+        SourceId::Window(_) => None,
+    }
 }
 
 /// Whether two names are of the same display.
@@ -7786,6 +7827,61 @@ mod tests {
         app.wake(&ctx, false);
         assert_eq!(app.selected, Some(screen.id), "a recording would not start");
         assert!(app.status.is_none(), "said to be gone");
+    }
+
+    #[test]
+    fn a_saved_display_is_found_by_its_id_under_another_number() {
+        // The second one was made the main display, which is number 1.
+        let source = |id, label: &str| Source { id: SourceId::Monitor(id), label: label.into() };
+        let sources = [source(2, "Display 1 (1920×1080)"), source(1, "Display 2 (1920×1080)")];
+        let id = |source| matches!(source, SourceId::Monitor(1 | 2)).then(|| format!("{source:?}"));
+        let of = |display| id(SourceId::Monitor(display)).unwrap();
+        assert_eq!(saved_display(&sources, &of(1), id).map(|s| s.id), Some(SourceId::Monitor(1)));
+        assert_eq!(saved_display(&sources, &of(2), id).map(|s| s.id), Some(SourceId::Monitor(2)));
+        assert!(saved_display(&sources, "of one that is gone", id).is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_saved_display_is_the_one_with_its_id_or_else_with_its_name() {
+        use crate::platform::capture::list_displays;
+        const NO_DISPLAY: isize = 0x7fff_fff0;
+        let mut app = test_app();
+        let Some(screen) = list_displays().into_iter().next() else { return eprintln!("skipped, no screen") };
+        let Some(id) = display_id_of(screen.id) else { return eprintln!("skipped, a screen with no monitor") };
+        let source = |id, label: &str| Source { id, label: label.into() };
+        let other = SourceId::Monitor(NO_DISPLAY);
+        let start = |app: &mut App, label: &str, id: Option<&str>| {
+            (app.selected, app.config.source_label, app.config.source_display) = (None, Some(label.into()), id.map(Into::into));
+            app.try_saved_source().then_some(app.selected).flatten()
+        };
+        // It was number 1; the other one is now.
+        app.sources = vec![source(other, "Display 1 (800×600)"), source(screen.id, "Display 2 (800×600)")];
+        assert_eq!(start(&mut app, "Display 1 (800×600)", Some(&id)), Some(screen.id));
+        assert!(app.on_saved_source() && app.config.source_label.as_deref() == Some("Display 2 (800×600)"));
+        app.selected = Some(other);
+        assert!(!app.on_saved_source());
+        // Saved by an older version, without an id: by its name, and with its id from now on.
+        assert_eq!(start(&mut app, "Display 2 (800×600)", None), Some(screen.id));
+        assert_eq!(app.config.source_display.as_ref(), Some(&id));
+        // Not connected: another one with its name only stands in for it, and its region waits.
+        let region = Some(Region { x: 10, y: 10, width: 100, height: 100 });
+        (app.config.region, app.config.absent_region) = (None, region);
+        assert_eq!(start(&mut app, "Display 1 (800×600)", Some("gone")), None);
+        app.selected = Some(other);
+        assert!(!app.on_saved_source() && app.config.source_display.as_deref() == Some("gone"));
+        assert_eq!((app.config.region, app.config.absent_region), (None, region));
+        assert_eq!(start(&mut app, "Display 1 (800×600)", Some(&id)), Some(screen.id), "it is back");
+        assert_eq!((app.config.region, app.config.absent_region), (region, None));
+        // A window has none.
+        app.sources.push(source(SourceId::Window(5), "Notes — TextEdit"));
+        assert_eq!(start(&mut app, "Notes — TextEdit", None), Some(SourceId::Window(5)));
+        assert_eq!(app.config.source_display, None);
+        // Another source chosen.
+        app.select_source(&test_context(), screen.id);
+        assert_eq!(app.config.source_display.as_ref(), Some(&id));
+        app.select_source(&test_context(), SourceId::Window(5));
+        assert_eq!(app.config.source_display, None);
     }
 
     #[test]
