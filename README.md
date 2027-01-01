@@ -183,7 +183,7 @@ seen at first sight:
   saving a replay, screenshot, muting the microphone and push-to-talk (heard only while the hotkey
   is held; on Windows it can be Ctrl, Alt, Shift or Caps Lock alone). They work from any
   application, and each can have a second combination.
-- **Hidden from capture** (Windows): the Tinycorder window never appears in
+- **Hidden from capture** (Windows and macOS): the Tinycorder window never appears in
   recordings or in its own preview.
 - **Starts with Windows**, if you want: *Settings › General › Start with Windows* opens it at sign-in
   in the system tray, and *Settings › Recording* can start the replay buffer whenever it opens, or
