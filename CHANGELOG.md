@@ -7,8 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Windows and macOS: the digits of the keypad are hotkeys of their own, such as *Ctrl+Alt+Numpad5*. Before,
+  one chosen on the keypad worked only with the digit above the letters (#663). Hotkeys set before work as
+  they did; for the keypad, choose the key again. On Windows, Num Lock has to be on. Thanks to @LoganHCDE.
+- macOS: *Open at login*, in *Settings › General* (#664). Thanks to @LoganHCDE.
+- macOS: *Hide Tinycorder from screen capture*, on by default as on Windows: the recording of a display no
+  longer shows Tinycorder's window (#662). Thanks to @LoganHCDE.
+
+### Changed
+
+- macOS: windows in full screen and those without a title, such as System Settings and Photos, can be
+  recorded (#666). Thanks to @LoganHCDE.
+- macOS: a window that is minimized or hidden while it is recorded no longer ends the recording, which goes
+  on with the last picture, as on Windows (#677). Thanks to @LoganHCDE.
+- macOS: Cmd+Q and *Quit* in the Dock ask first while recording, as closing the window does (#676). Thanks to
+  @LoganHCDE.
+
 ### Fixed
 
+- Windows and macOS: the sound is in time with the picture from the first moment. It was up to 21 ms early in
+  a saved replay or a recording started with the replay buffer on, and 41 to 65 ms early in every recording
+  played in QuickTime Player and other Apple players (#660). Recordings made before stay as they are. Thanks
+  to @LoganHCDE.
+- Windows and macOS: when the application of *Application Audio Capture* is closed and opened again during a
+  recording, its sound goes on in its own channel. It moved to desktop audio, and was recorded even if the
+  application was muted (#659). Thanks to @LoganHCDE.
+- Linux with GStreamer 1.20, as in Ubuntu 22.04: recordings with sound are finished and repaired; most ended
+  with an error (#661). Thanks to @LoganHCDE.
 - Deleting `settings.json` goes back to the default settings also for those who had used Obs Lite, this
   application's former name: its old settings came back (#641). Thanks to @LoganHCDE.
 - *Maximum Replay Time* changes by a second with the arrow keys and with a screen reader, which did
@@ -20,6 +47,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   @LoganHCDE.
 - macOS: desktop audio comes back after a few seconds when the system's sound service starts again,
   instead of staying silent until Tinycorder was opened again (#654). Thanks to @LoganHCDE.
+- macOS: names in other alphabets and emoji are shown instead of empty boxes (#675). Thanks to @LoganHCDE.
+- macOS: the panels to choose a folder or save a file are in the language of macOS (#673), and Cmd+C, V, X, A
+  and Z work in them (#674). Thanks to @LoganHCDE.
+- macOS: the window comes back from the menu-bar icon after Cmd+H (#668). Thanks to @LoganHCDE.
+- macOS: the saved display is found again after another one is made the main one (#667), and another Finder
+  window is no longer taken for the saved one (#669). Thanks to @LoganHCDE.
+- macOS: after *Stop Sharing* in the menu bar, the screen is not captured again for the preview (#672). Thanks
+  to @LoganHCDE.
+- macOS: a window dragged from a Retina display to another one while it is recorded still fills the picture
+  (#678), and the preview always follows a resized window (#670). Thanks to @LoganHCDE.
+- macOS: without the Screen Recording permission, *Start Recording* and *Screenshot* say so, instead of asking
+  for a source (#679). Thanks to @LoganHCDE.
 - macOS: sizes and free space are those the Finder shows (#642). Thanks to @LoganHCDE.
 - macOS: when an update cannot be finished, for example with a full disk, the installer leaves the
   version that was there (#649). It also works when Cargo is set to build in another folder (#643).

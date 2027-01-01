@@ -32,7 +32,7 @@ These are skipped by default, as they need a graphics card, the network or the k
 | `win::mf::two_recordings_at_once_have_an_encoder_each` | Of two hardware encoders open at once, the first goes on when the second is shut down. | `cargo test an_encoder_each -- --ignored` |
 | `win::mf::a_still_picture_does_not_take_the_whole_bitrate` | A picture that does not change takes less than 70 % of the bitrate after two seconds. | `cargo test --release a_still_picture -- --ignored` |
 | `win::hotkeys::another_key_held_down_is_seen` | Another key held down with push-to-talk's is seen. It presses Left Shift and F24. | `cargo test another_key_held_down -- --ignored` |
-| `app::the_replay_buffer_keeps_what_the_closed_application_did` | An application closed and opened again: the replay buffer keeps its last seconds, and starts again with its sound once they are out of it. It opens a window. | `cargo test keeps_what_the_closed_application_did -- --ignored` |
+| `app::the_replay_buffer_keeps_what_the_closed_application_did` | An application closed and opened again: the replay buffer keeps its last seconds and goes on with the new process. It opens a window. | `cargo test keeps_what_the_closed_application_did -- --ignored` |
 | `app::a_recording_has_the_sound_of_the_reopened_application_with_the_replay_buffer_on` | An application closed and opened again with the replay buffer on: a recording started then takes its new process. It opens a window. | `cargo test sound_of_the_reopened -- --ignored` |
 | `app::a_recording_waits_for_a_minimized_window` | A recording of a minimized window says that it waits, begins when the window is back and is saved. It opens a window. | `cargo test waits_for_a_minimized -- --ignored` |
 | `win::capture::the_capture_ends_with_each_window_closed` | One window after another closed for 30 seconds, with the processor busy: the capture ends each time. Without its fix it fails only now and then. | `cargo test each_window_closed -- --ignored` |
@@ -47,6 +47,24 @@ These are skipped by default, as they need a graphics card, the network or the k
 
 Capture and encoding need a GPU and a desktop session, which CI runners do not have, so they were
 checked on real machines. What was checked, and what was not:
+
+2027-01-01, release builds of `main` before and after #659, #660, #661 and #663, Windows 11, Intel UHD with
+Quick Sync. A window that flashes and beeps each second was recorded; times read with Media Foundation:
+
+| | Before | After |
+|---|---|---|
+| Sound of a saved replay against the recording of the same moment, 5 each | 6 to 16 ms early | Within 1 ms |
+| A muted application closed and opened again while recording | Heard until the end (1 of 1) | Heard for less than 0.5 s in one recording, not at all in the other |
+| The same not muted, with *Separate audio tracks*, 1 each | On the desktop's track until the end | Less than 0.5 s there, then on its own |
+| A recording killed after 6 s | Repaired | Repaired |
+| *Ctrl+Alt+Numpad5* and *Ctrl+Alt+5* chosen in Settings for two actions | Not tried | Each is shown and saved with its own name |
+| The two, each pressed | Not tried | Each does its own |
+| CPU recording at 60 fps, 7 runs each in turn, in millions of cycles a second | 471 on average (449 to 505) | 472 on average (446 to 489) |
+| Peak memory | 147-158 MB | 147-159 MB |
+| `tinycorder.exe` | 8,634,880 bytes | 8,642,048 bytes |
+
+Recordings with a pause, at 720p, with three audio tracks and from the replay buffer were read whole. Not
+verified here: GStreamer 1.20 and macOS; the pull requests say what was tried on virtual Macs.
 
 2026-12-31, a release build of version 1.5.1, Windows 11, Intel UHD with Quick Sync, 1920x1080 at
 144 Hz. Its installer run, with its windows, over the published 1.5.0; the 39 settings were the same
