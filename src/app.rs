@@ -483,6 +483,9 @@ pub struct App {
     looked: Instant,
     /// When `follow_app` last looked.
     app_looked: Instant,
+    /// A scan of Windows playback sessions, collected on the next check.
+    #[cfg(windows)]
+    playing: Option<JoinHandle<Vec<u32>>>,
     /// Exit was asked for (File › Exit, the tray's Exit, an update): the window really closes.
     quitting: bool,
     /// A newer release, once an update check has answered.
@@ -630,6 +633,8 @@ impl App {
             awaits_source: false,
             replay_waits: false,
             looked: Instant::now(),
+            #[cfg(windows)]
+            playing: None,
             app_looked: Instant::now(),
             quitting: false,
             update: None,
@@ -1091,16 +1096,23 @@ impl App {
     /// runs: closed to the notification area or on another desktop it has no window to list but
     /// plays on, and without its channel its sound would go into desktop audio; and a second copy
     /// of the program is not taken for it.
-    fn running_app(&self) -> Option<u32> {
+    fn running_app(&mut self) -> Option<u32> {
         let exe = self.config.app_audio.as_deref()?;
-        self.captured_app()
-            .filter(|&pid| capture::app_running(pid, exe))
-            .or_else(|| capture::audio_app(exe))
+        if let Some(pid) = self.captured_app().filter(|&pid| capture::app_running(pid, exe)) {
+            return Some(pid);
+        }
+        #[cfg(windows)]
+        if self.is_session_active() && self.app_audio.is_some() {
+            return crate::platform::capture::follow_audio_app(exe, &mut self.playing);
+        }
+        capture::audio_app(exe)
     }
 
     /// Captures the configured application's audio, or keeps its place while it is not `running`: a
     /// session's inputs and tracks are settled when it starts.
     fn start_app_audio(&mut self, running: Option<u32>) {
+        #[cfg(windows)]
+        { self.playing = None; }
         self.app_audio = None; // release the capture before starting it again
         // Never there on Linux, where settings from another system may still name one.
         if self.config.app_audio.is_none() || cfg!(target_os = "linux") {
@@ -1112,7 +1124,8 @@ impl App {
     }
 
     fn restart_app_audio(&mut self) {
-        self.capture_app_audio(self.running_app());
+        let running = self.running_app();
+        self.capture_app_audio(running);
     }
 
     /// Restarts the application's capture and, when that changes what desktop audio has to
@@ -3156,7 +3169,7 @@ impl App {
         icon_menu(ui, Icon::Speaker, tr!("Captura de audio de aplicación", "Application Audio Capture"), |ui| {
             egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
                 for app in &self.audio_apps {
-                    let text = format!("{}  ·  {}", app.exe, app.title);
+                    let text = if app.title.is_empty() { app.exe.clone() } else { format!("{}  ·  {}", app.exe, app.title) };
                     if called(ui.add(egui::Button::new(&text).truncate()).on_hover_text(&text), || text.clone(), "").clicked() {
                         chosen = Some(AddChoice::AppAudio(app.exe.clone()));
                     }
@@ -3194,7 +3207,8 @@ impl App {
                 // The copy the menu shows, not another one captured until now.
                 let chosen = self.audio_apps.iter().find(|a| a.exe == exe && capture::app_running(a.pid, &exe)).map(|a| a.pid);
                 self.config.app_audio = Some(exe);
-                self.capture_app_audio(chosen.or_else(|| self.running_app()));
+                let running = chosen.or_else(|| self.running_app());
+                self.capture_app_audio(running);
             }
             AddChoice::Camera(device) => {
                 // Another camera goes where the last one was.
@@ -6302,6 +6316,8 @@ mod tests {
             awaits_source: false,
             replay_waits: false,
             looked: Instant::now(),
+            #[cfg(windows)]
+            playing: None,
             app_looked: Instant::now(),
             quitting: false,
             update: None,

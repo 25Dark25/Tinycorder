@@ -330,10 +330,10 @@ of the interface.
   The key still does what it does in Windows, such as Caps Lock turning capitals on.
 - With desktop audio set to a specific output device (not *Default*), desktop audio still includes
   the application captured on its own, so that application is heard twice. The application is
-  chosen among applications with a window and found again by executable name. During recording or
-  replay, one opened later can take about a second to get its own channel. Until then its sound can
-  be in desktop audio, even if muted, and desktop audio pauses for about a tenth of a second as it
-  leaves it.
+  chosen among applications with a window or active audio playback, and found again by executable
+  name. During recording or replay, one opened later can take about a second to get its own channel.
+  Until then its sound can be in desktop audio, even if muted, and desktop audio pauses for about a
+  tenth of a second as it leaves it.
 - The installer is per user: each Windows account that wants Tinycorder installs it. Uninstalling
   keeps the settings in `%APPDATA%\tinycorder`.
 

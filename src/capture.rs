@@ -16,7 +16,7 @@ pub use crate::platform::capture::audio_app;
 #[cfg(target_os = "macos")]
 pub use crate::platform::capture::{listed_audio_apps, listed_sources, listing, set_listing_repaint, shown_when_listed};
 
-/// The process of the application called `exe`, if it has a window.
+/// The process of the application called `exe`, if it is in the audio source list.
 #[cfg(not(target_os = "macos"))]
 pub fn audio_app(exe: &str) -> Option<u32> {
     list_audio_apps().into_iter().find(|a| a.exe.eq_ignore_ascii_case(exe)).map(|a| a.pid)
