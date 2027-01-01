@@ -261,8 +261,8 @@ repaired after a crash.
   ScreenCaptureKit calls from macOS 14, so it does not run on older versions.
 - **Permissions**: the first capture asks for *Screen Recording* (*System Settings › Privacy &
   Security*); macOS then wants Tinycorder opened again.
-- **Not on macOS yet**: *Stretch to 16:9*, starting with the system or with the replay buffer on,
-  minimizing or closing to the tray, push-to-talk on a key alone and the update notice.
+- **Not on macOS yet**: *Stretch to 16:9*, starting with the replay buffer on, minimizing or closing to
+  the tray, push-to-talk on a key alone and the update notice.
 
 ## Configuration
 
