@@ -177,6 +177,8 @@ pub const TEXT: &[(&str, &str)] = &[
     ("Language", "Язык"),
     ("Automatic (system language)", "Автоматически (язык системы)"),
     ("Start with Windows", "Запускать вместе с Windows"),
+    ("Open at login", "Открывать при входе"),
+    ("turn it on in System Settings > General > Login Items", "включите это в Системных настройках > Основные > Объекты входа"),
     ("In the system tray", "В системном трее"),
     ("Minimize to the system tray", "Сворачивать в системный трей"),
     ("Close to the system tray", "Закрывать в системный трей"),

@@ -224,6 +224,14 @@ impl<M: Muxer> Outputs<M> {
         }
     }
 
+    /// Withdraws a recording before its file exists. A first keyframe arriving while capture
+    /// stops must not create a file after its repair entry has been removed.
+    /// A failed recording keeps its path and repair entry so the failure is reported at Stop.
+    pub fn cancel_unstarted_file(&mut self) -> Option<PathBuf> {
+        if self.file.is_some() || self.error.is_some() { return None }
+        self.path.take()
+    }
+
     pub fn file_paused(&self) -> bool {
         self.paused
     }
@@ -620,10 +628,10 @@ impl Ring {
         self.trim_audio();
     }
 
-    /// Audio from before the first video frame is of no use, nor is audio older than `length`.
+    /// Audio that ends before the first video frame is of no use, nor is audio older than `length`.
     fn trim_audio(&mut self) {
         let start = match (self.video.front(), self.audio.back()) {
-            (Some(video), _) => video.time,
+            (Some(video), _) => video.time - AAC_PACKET,
             (None, Some(audio)) => audio.time - self.length,
             (None, None) => return,
         };
@@ -720,6 +728,30 @@ mod tests {
     }
 
     #[test]
+    fn a_late_keyframe_cannot_start_a_cancelled_file() {
+        let mut outputs = Outputs::<Timing>::default();
+        outputs.set_replay(Some(20));
+        let path = PathBuf::from("rec.mp4");
+        outputs.start_file(path.clone());
+        outputs.audio(vec![packet(0, true)]);
+        assert_eq!(outputs.cancel_unstarted_file(), Some(path.clone()));
+        outputs.video(packet(0, true), || Ok(Arc::default()));
+        assert!(outputs.take_file().is_none());
+        assert!(outputs.replay().is_ok());
+
+        outputs.start_file(path.clone());
+        outputs.video(packet(TICKS_PER_SECOND, true), || unreachable!());
+        assert_eq!(outputs.cancel_unstarted_file(), None);
+        assert_eq!(outputs.take_file().unwrap().finish().unwrap(), path);
+
+        outputs.start_file(path);
+        outputs.record_error("encoder failed".into());
+        assert_eq!(outputs.cancel_unstarted_file(), None);
+        assert!(outputs.failed());
+        assert_eq!(outputs.take_file().unwrap().finish().unwrap_err(), "encoder failed");
+    }
+
+    #[test]
     fn a_frame_lasts_until_the_next_one_when_frames_were_skipped() {
         // 30 fps, but the machine fell behind and frames 3 and 4 were never made: frame 2 is on
         // screen until frame 5. With 1/30 s each, the video lost that time and ran ahead of the audio.
@@ -768,8 +800,9 @@ mod tests {
         let covered = newest.time - first.time;
         assert!(covered >= 20 * TICKS_PER_SECOND, "only {covered} covered");
         assert!(covered < 22 * TICKS_PER_SECOND, "{covered} kept: more than one keyframe interval too many");
-        assert!(ring.audio[0].time >= first.time, "audio from before the first frame was kept");
-        assert!(ring.audio[0].time - first.time < TICKS_PER_SECOND / 40, "audio at the start is missing");
+        // From the packet that is playing at the first frame on.
+        assert!(ring.audio[0].time >= first.time - AAC_PACKET, "audio from before the first frame was kept");
+        assert!(ring.audio[0].time <= first.time, "audio at the start is missing");
     }
 
     #[test]

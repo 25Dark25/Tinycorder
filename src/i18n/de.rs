@@ -174,6 +174,8 @@ pub const TEXT: &[(&str, &str)] = &[
     ("Language", "Sprache"),
     ("Automatic (system language)", "Automatisch (Systemsprache)"),
     ("Start with Windows", "Mit Windows starten"),
+    ("Open at login", "Bei der Anmeldung öffnen"),
+    ("turn it on in System Settings > General > Login Items", "aktiviere es in Systemeinstellungen > Allgemein > Anmeldeobjekte"),
     ("In the system tray", "Im Infobereich"),
     ("Minimize to the system tray", "In den Infobereich minimieren"),
     ("Close to the system tray", "Beim Schließen in den Infobereich legen"),

@@ -2,11 +2,15 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, OnceLock};
 
+use eframe::egui::epaint::text::Blob;
 use objc2::{MainThreadMarker, MainThreadOnly, sel};
 use objc2_app_kit::{NSApplication, NSMenu, NSMenuItem};
 use objc2_foundation::NSString;
+use objc2_service_management::{SMAppService, SMAppServiceStatus};
 
+use crate::app::NameFont;
 use crate::i18n::{Language, tr};
 
 /// No native handle is needed on macOS.
@@ -17,6 +21,26 @@ pub fn window_handle(_cc: &eframe::CreationContext<'_>) -> Option<isize> {
 pub fn set_taskbar_button(_window: isize, _visible: bool) {}
 
 pub fn exclude_from_capture(_window: isize, _exclude: bool) {}
+
+/// Whether macOS opens Tinycorder at login: not when it was turned off in System Settings.
+pub fn starts_with_windows() -> bool {
+    unsafe { SMAppService::mainAppService().status() == SMAppServiceStatus::Enabled }
+}
+
+/// Has macOS open Tinycorder at login, or no longer.
+pub fn start_with_windows(on: bool) -> Result<(), String> {
+    let service = unsafe { SMAppService::mainAppService() };
+    let done = unsafe { if on { service.registerAndReturnError() } else { service.unregisterAndReturnError() } };
+    // Turned off in System Settings before, it can only be turned on there.
+    if on && unsafe { service.status() } == SMAppServiceStatus::RequiresApproval {
+        return Err(tr!(
+            "actívalo en Ajustes del Sistema > General > Ítems de inicio",
+            "turn it on in System Settings > General > Login Items"
+        )
+        .to_owned());
+    }
+    done.map_err(|e| e.localizedDescription().to_string())
+}
 
 /// CPU time used by this process so far, in 100 ns units.
 pub fn process_cpu_time() -> Option<u64> {
@@ -123,9 +147,78 @@ pub fn cjk_font(language: Language) -> Option<(eframe::egui::epaint::text::Blob,
     files.iter().find_map(|&(file, index)| std::fs::read(fonts.join(file)).ok().map(|bytes| (std::sync::Arc::new(bytes) as _, index)))
 }
 
-/// None yet: names in other scripts are still boxes on macOS.
-pub fn name_fonts() -> Vec<crate::app::NameFont> {
-    Vec::new()
+/// The fonts for names in other scripts, most wanted first.
+pub fn name_fonts() -> Vec<NameFont> {
+    // Chinese (before Korean, which has only some of its characters), Japanese, Korean, Arabic,
+    // Hebrew, Thai, Khmer and India's. The last has a little of nearly everything, and comes last
+    // as egui then takes from it all that it has, some of it (Telugu) badly put together. macOS'
+    // own first choice for Chinese (PingFang) is not a file of these folders. The number is that of
+    // the regular weight in the file.
+    const FILES: [(&str, u32); 17] = [
+        ("Hiragino Sans GB.ttc", 0),
+        ("ヒラギノ角ゴシック W3.ttc", 0),
+        ("AppleSDGothicNeo.ttc", 0),
+        ("GeezaPro.ttc", 0),
+        ("ArialHB.ttc", 0),
+        ("Supplemental/Thonburi.ttc", 0),
+        ("Supplemental/Khmer Sangam MN.ttf", 0),
+        ("Kohinoor.ttc", 0),
+        ("KohinoorBangla.ttc", 0),
+        ("KohinoorGujarati.ttc", 3),
+        ("KohinoorTelugu.ttc", 0),
+        ("MuktaMahee.ttc", 0),
+        ("NotoSansKannada.ttc", 3),
+        ("NotoSansOriya.ttc", 0),
+        ("Supplemental/Malayalam Sangam MN.ttc", 0),
+        ("Supplemental/Tamil Sangam MN.ttc", 0),
+        ("Supplemental/Arial Unicode.ttf", 0),
+    ];
+    // macOS has emoji only as coloured pictures, so these come with the program, in one colour.
+    let emoji = Arc::new(epaint_default_fonts::NOTO_EMOJI_REGULAR) as Blob;
+    let emoji = Box::new(move |_| Some((emoji.clone(), 0_u32))) as NameFont;
+    let lookup = |(file, index): (&'static str, u32)| {
+        let found = OnceLock::new();
+        Box::new(move |_| {
+            let open = || Mapped::open(&Path::new("/System/Library/Fonts").join(file)).map(|font| Arc::new(font) as Blob);
+            found.get_or_init(open).clone().map(|font| (font, index))
+        }) as NameFont
+    };
+    std::iter::once(emoji).chain(FILES.map(lookup)).collect()
+}
+
+/// A file mapped into memory, read only: its pages are read from the file as they are used and
+/// are not memory of the process's own. The fonts above are up to 52 MB, of which names need a
+/// small part.
+struct Mapped {
+    view: *mut libc::c_void,
+    len: usize,
+}
+
+// Nothing writes to the view, and it lives until dropped.
+unsafe impl Send for Mapped {}
+unsafe impl Sync for Mapped {}
+
+impl Mapped {
+    fn open(path: &Path) -> Option<Self> {
+        use std::os::fd::AsRawFd;
+        let file = std::fs::File::open(path).ok()?;
+        let len = usize::try_from(file.metadata().ok()?.len()).ok().filter(|&len| len > 0)?;
+        // The view stays when the file is closed.
+        let view = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ, libc::MAP_PRIVATE, file.as_raw_fd(), 0) };
+        (view != libc::MAP_FAILED).then(|| Self { view, len })
+    }
+}
+
+impl AsRef<[u8]> for Mapped {
+    fn as_ref(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.view.cast(), self.len) }
+    }
+}
+
+impl Drop for Mapped {
+    fn drop(&mut self) {
+        unsafe { libc::munmap(self.view, self.len) };
+    }
 }
 
 /// Files are written where the user chose: nothing is lost when Tinycorder closes.
@@ -151,6 +244,19 @@ pub fn notify(text: &str) {
 /// `text` as an AppleScript string.
 fn applescript_text(text: &str) -> String {
     format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// Shows Tinycorder again if it was hidden (Cmd+H), and makes it the active application.
+pub fn unhide() {
+    let Some(main_thread) = objc2::MainThreadMarker::new() else { return };
+    let app = objc2_app_kit::NSApplication::sharedApplication(main_thread);
+    app.unhide(None);
+    // Brought back from the Dock after the application is made the active one, it stays behind others.
+    for window in app.windows().iter().filter(|w| w.isMiniaturized()) {
+        window.deminiaturize(None);
+    }
+    #[allow(deprecated)] // As winit does; `activate` waits for the active application to give way.
+    app.activateIgnoringOtherApps(true);
 }
 
 /// Opens `dir` in the Finder.

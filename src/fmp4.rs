@@ -19,6 +19,9 @@ use crate::media::{Audio, Muxer, Packet, TICKS_PER_SECOND};
 /// Video times are kept in packet units (100 ns), so no rounding drifts them.
 const VIDEO_TIMESCALE: u32 = TICKS_PER_SECOND as u32;
 const AUDIO_TIMESCALE: u32 = SAMPLE_RATE;
+/// Samples the sound's own times are ahead of the file's, one packet: the packet that is playing when
+/// the file starts is kept whole, and the edit list has players skip what comes before the start.
+const AUDIO_LEAD: u32 = 1024;
 /// How much video a fragment holds before the next one starts.
 const FRAGMENT: i64 = TICKS_PER_SECOND / 2;
 const VIDEO_TRACK: u32 = 1;
@@ -105,10 +108,11 @@ impl<W: Write> Writer<W> {
         Ok(Self { out, start, sequence: 0, video: Track::default(), audio, fragment_start: None })
     }
 
-    /// Adds a packet. Audio from before the start is left out; video starts a new fragment
+    /// Adds a packet. Audio that ends before the start is left out; video starts a new fragment
     /// once the one being gathered holds half a second.
     pub fn write(&mut self, video: bool, packet: &Packet) -> std::io::Result<()> {
-        let time = packet.time - self.start;
+        let lead = if video { 0 } else { i64::from(AUDIO_LEAD) * TICKS_PER_SECOND / i64::from(AUDIO_TIMESCALE) };
+        let time = packet.time - self.start + lead;
         if time < 0 {
             return Ok(());
         }
@@ -312,7 +316,8 @@ fn traf(id: u32, samples: &[Sample], data_offset: u32) -> Vec<u8> {
         run.extend(s.flags.to_be_bytes());
     }
     let trun = full(b"trun", 0, 0x701, &run);
-    bx(b"traf", &[tfhd, tfdt, trun].concat())
+    let group = if id == VIDEO_TRACK { Vec::new() } else { full(b"sbgp", 0, 0, &crate::mp4::all_in_roll_group(samples.len() as u32)) };
+    bx(b"traf", &[tfhd, tfdt, trun, group].concat())
 }
 
 fn bx(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
@@ -397,10 +402,13 @@ fn trak(id: u32, format: &Format) -> Vec<u8> {
     let dinf = bx(b"dinf", &full(b"dref", 0, 0, &[1u32.to_be_bytes().to_vec(), full(b"url ", 0, 1, &[])].concat()));
     let stsd = full(b"stsd", 0, 0, &[1u32.to_be_bytes().to_vec(), sample_entry(format)].concat());
     let empty = |kind: &[u8; 4], words: usize| full(kind, 0, 0, &vec![0; words * 4]);
-    let stbl = bx(b"stbl", &[stsd, empty(b"stts", 1), empty(b"stsc", 1), empty(b"stsz", 2), empty(b"stco", 1)].concat());
+    let group = if is_video { Vec::new() } else { full(b"sgpd", 1, 0, &crate::mp4::ROLL_GROUP) };
+    let stbl = bx(b"stbl", &[stsd, empty(b"stts", 1), empty(b"stsc", 1), empty(b"stsz", 2), empty(b"stco", 1), group].concat());
     let minf = bx(b"minf", &[header, dinf, stbl].concat());
     let mdia = bx(b"mdia", &[mdhd, hdlr, minf].concat());
-    bx(b"trak", &[tkhd, mdia].concat())
+    // The length is not known yet; `defragment` writes the final one.
+    let edts = if is_video { Vec::new() } else { bx(b"edts", &bx(b"elst", &crate::mp4::edit_list(0, 0, AUDIO_LEAD.into()))) };
+    bx(b"trak", &[tkhd, edts, mdia].concat())
 }
 
 fn sample_entry(format: &Format) -> Vec<u8> {
@@ -545,6 +553,78 @@ mod tests {
         // ftyp, moov, one moof and its mdat holding the frame only.
         let found = boxes(&file);
         assert_eq!(found.last().unwrap(), &(*b"mdat", 108));
+    }
+
+    /// Each `elst` of a file: its length, wait and skipped samples.
+    fn edit_lists(file: &[u8]) -> Vec<[u32; 3]> {
+        let at = |at: usize| u32::from_be_bytes(file[at..at + 4].try_into().unwrap());
+        let found = file.windows(4).enumerate().filter(|(_, w)| w == b"elst");
+        found.map(|(i, _)| [at(i + 24), at(i + 12), at(i + 28)]).collect()
+    }
+
+    #[test]
+    fn sound_only_in_a_damaged_last_fragment_leaves_no_wait_for_it() {
+        let (video, audio) = formats();
+        let mut writer = Writer::new(Vec::new(), &video, Some(&audio), 0).unwrap();
+        for n in 0..3 {
+            writer.write(true, &packet(n * FRAGMENT, FRAGMENT, true, 1, 100)).unwrap();
+        }
+        writer.write(false, &packet(60 * TICKS_PER_SECOND, 213_333, true, 2, 50)).unwrap();
+        let mut file = writer.finish().unwrap();
+        // Its one sample's size: past the end of the file.
+        let trun = file.windows(4).rposition(|w| w == b"trun").unwrap();
+        file[trun + 20..trun + 24].copy_from_slice(&u32::MAX.to_be_bytes());
+        let mut file = std::io::Cursor::new(file);
+        crate::mp4::convert(&mut file, true).unwrap();
+        assert_eq!(edit_lists(file.get_ref()).last(), Some(&[0, 0, 0]));
+    }
+
+    #[test]
+    fn a_recording_of_two_months_is_finished() {
+        let (video, audio) = formats();
+        let mut writer = Writer::new(Vec::new(), &video, Some(&audio), 0).unwrap();
+        writer.write(true, &packet(0, FRAGMENT, true, 1, 100)).unwrap();
+        let day = 24 * 3600 * TICKS_PER_SECOND;
+        for n in 0..60 {
+            writer.write(false, &packet(n * day, day, true, 2, 10)).unwrap();
+        }
+        let mut file = std::io::Cursor::new(writer.finish().unwrap());
+        crate::mp4::convert(&mut file, false).unwrap();
+        // Version 1, with the length in 64 bits after the first entry.
+        let file = file.get_ref();
+        let list = &file[file.windows(4).rposition(|w| w == b"elst").unwrap() + 4..];
+        assert_eq!((list[0], &list[28..36]), (1, &(60 * 24 * 3600 * 1000u64).to_be_bytes()[..]));
+    }
+
+    #[test]
+    fn sound_keeps_its_time_against_the_picture() {
+        let (video, audio) = formats();
+        let samples = |n: i64| n * TICKS_PER_SECOND / i64::from(SAMPLE_RATE);
+        // When the first packet given starts, in samples from the first picture; how many are kept of
+        // the four; and what the file says: the milliseconds the sound waits, the samples it skips.
+        for (first, kept, wait, skipped) in [
+            (-2112, 2u32, 0, 64),  // the lead of Apple's encoder
+            (-1500, 3, 0, 476), // a recording begun while the encoder runs
+            (0, 4, 0, 0),
+            (480, 4, 10, 0), // no sound before the picture
+        ] {
+            let start = TICKS_PER_SECOND;
+            let mut writer = Writer::new(Vec::new(), &video, Some(&audio), start).unwrap();
+            for n in 0..4 {
+                writer.write(false, &packet(start + samples(first + n * 1024), samples(1024), true, 2, 10)).unwrap();
+            }
+            writer.write(true, &packet(start, samples(4096), true, 1, 100)).unwrap();
+            let mut file = std::io::Cursor::new(writer.finish().unwrap());
+            assert_eq!(edit_lists(file.get_ref()), [[0, 0, AUDIO_LEAD]], "while it is written");
+            crate::mp4::convert(&mut file, false).unwrap();
+            let played = ((kept * 1024 - skipped) * 1000).div_ceil(SAMPLE_RATE);
+            assert_eq!(edit_lists(file.get_ref()).last(), Some(&[played, wait, skipped]), "first packet at {first}");
+            // Apple's players go by the list only with this group, and all the samples in it.
+            let group = [&28u32.to_be_bytes()[..], b"sbgp", &[0; 4], &crate::mp4::all_in_roll_group(kept)].concat();
+            let index = file.get_ref().windows(4).rposition(|w| w == b"moov").unwrap();
+            let has = |what: &[u8]| file.get_ref()[index..].windows(what.len()).any(|w| w == what);
+            assert!(has(&group) && has(&crate::mp4::ROLL_GROUP), "no roll group");
+        }
     }
 
     #[test]

@@ -162,6 +162,8 @@ pub const TEXT: &[(&str, &str)] = &[
     ("Language", "語言"),
     ("Automatic (system language)", "自動（系統語言）"),
     ("Start with Windows", "隨 Windows 啟動"),
+    ("Open at login", "登入時打開"),
+    ("turn it on in System Settings > General > Login Items", "請在「系統設定」>「一般」>「登入項目」中開啟"),
     ("In the system tray", "在系統匣中執行"),
     ("Minimize to the system tray", "最小化至系統匣"),
     ("Close to the system tray", "關閉時最小化至系統匣"),

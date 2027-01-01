@@ -1,0 +1,2 @@
+NSCameraUsageDescription = "Tinycorder muestra tu cámara web en la vista previa y en las grabaciones cuando la añades como fuente.";
+NSMicrophoneUsageDescription = "Tinycorder graba tu micrófono junto con la pantalla.";

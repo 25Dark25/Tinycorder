@@ -174,6 +174,8 @@ pub const TEXT: &[(&str, &str)] = &[
     ("Language", "言語"),
     ("Automatic (system language)", "自動 (システムの言語)"),
     ("Start with Windows", "Windows の起動時に開始"),
+    ("Open at login", "ログイン時に開く"),
+    ("turn it on in System Settings > General > Login Items", "「システム設定」>「一般」>「ログイン項目」でオンにしてください"),
     ("In the system tray", "システムトレイで起動"),
     ("Minimize to the system tray", "システムトレイに最小化"),
     ("Close to the system tray", "閉じるときはシステムトレイにしまう"),

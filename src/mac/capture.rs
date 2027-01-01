@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
-use objc2::AllocAnyThread;
-use objc2_app_kit::NSWorkspace;
+use objc2::{AllocAnyThread, MainThreadMarker};
+use objc2_app_kit::{NSApplicationActivationPolicy, NSRunningApplication, NSWindow, NSWindowNumberListOptions, NSWorkspace};
 use objc2_core_foundation::{CFNumber, CFRetained, CFString, CFUUID, CGRect};
 use objc2_core_media::{CMSampleBuffer, CMTime, CMTimeFlags};
 use objc2_core_video::{
@@ -17,7 +17,7 @@ use objc2_core_video::{
     CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress, kCVPixelFormatType_32BGRA,
 };
 use objc2_foundation::{NSActivityOptions, NSArray, NSObjectProtocol, NSProcessInfo, ns_string};
-use objc2_screen_capture_kit::{SCContentFilter, SCFrameStatus, SCStreamConfiguration, SCStreamFrameInfoStatus, SCStreamOutputType};
+use objc2_screen_capture_kit::{SCContentFilter, SCFrameStatus, SCStreamConfiguration, SCStreamFrameInfoScaleFactor, SCStreamFrameInfoStatus, SCStreamOutputType};
 
 use super::encoder::{Encoder, EncoderSettings, FrameRef, Outputs};
 use super::sck::{self, Shared as Objc};
@@ -46,6 +46,20 @@ struct Catalog {
     running: bool,
     again: bool,
     repaint: Option<eframe::egui::Context>,
+    /// The windows shown on any Space when a listing was last asked for (see `shown_windows`).
+    shown: Vec<isize>,
+    /// Those of the last completed listing, and of the one the interface has read.
+    shown_in_listing: Vec<isize>,
+    shown_when_read: Vec<isize>,
+}
+
+impl Catalog {
+    fn read_sources(&mut self) -> Vec<Source> {
+        // A request for application audio can already see the replacement window while
+        // the interface still has the list from before the old window closed.
+        self.shown_when_read.clone_from(&self.shown_in_listing);
+        self.sources.clone()
+    }
 }
 
 static CATALOG: Mutex<Option<Catalog>> = Mutex::new(None);
@@ -56,7 +70,9 @@ fn with_catalog<T>(f: impl FnOnce(&mut Catalog) -> T) -> T {
 
 /// Asks for a new listing, unless one is running (it then runs once more when that one ends).
 fn refresh_catalog() {
+    let shown = shown_windows();
     let start = with_catalog(|c| {
+        c.shown = shown.unwrap_or_default();
         c.again = c.running;
         !std::mem::replace(&mut c.running, true)
     });
@@ -65,8 +81,10 @@ fn refresh_catalog() {
     }
     let spawned = thread::Builder::new().name("capture-sources".into()).spawn(|| {
         loop {
-            let listing = sck::content(true, || false).map(|content| (sources_of(&content), audio_apps_of(&content)));
+            let shown = with_catalog(|c| c.shown.clone());
+            let listing = sck::content(|| false).map(|content| (sources_of(&content, &shown), audio_apps_of(&content, &shown)));
             let (again, repaint) = with_catalog(|c| {
+                c.shown_in_listing = shown;
                 match listing {
                     Ok((sources, apps)) => (c.sources, c.apps, c.error) = (sources, apps, None),
                     Err(e) => (c.sources, c.apps, c.error) = (Vec::new(), Vec::new(), Some(e)),
@@ -88,6 +106,15 @@ fn refresh_catalog() {
     }
 }
 
+/// The numbers of the windows shown on any Space, not minimized, hidden or closed. One in full screen
+/// is on a Space of its own, and so not on the screen while Tinycorder is looked at. Only the main
+/// thread, the interface's, may ask.
+fn shown_windows() -> Option<Vec<isize>> {
+    let options = NSWindowNumberListOptions::AllApplications | NSWindowNumberListOptions::AllSpaces;
+    let numbers = NSWindow::windowNumbersWithOptions(options, MainThreadMarker::new()?)?;
+    Some(numbers.iter().map(|n| n.as_isize()).collect())
+}
+
 /// The interface is repainted with `ctx` when a listing is ready.
 pub fn set_listing_repaint(ctx: eframe::egui::Context) {
     with_catalog(|c| c.repaint = Some(ctx));
@@ -100,7 +127,12 @@ pub fn listing() -> (u64, Option<String>) {
 
 /// The displays and windows of the last listing, without asking for a new one.
 pub fn listed_sources() -> Vec<Source> {
-    with_catalog(|c| c.sources.clone())
+    with_catalog(Catalog::read_sources)
+}
+
+/// The windows shown in the listing the interface last read, those it leaves out too.
+pub fn shown_when_listed() -> Vec<isize> {
+    with_catalog(|c| c.shown_when_read.clone())
 }
 
 /// The applications of the last listing, without asking for a new one.
@@ -143,19 +175,19 @@ fn running_application(name: &str) -> Option<u32> {
 /// Waits for a listing and hands back its displays and windows, or why there are none: for the
 /// self-test, which has no interface to keep responsive.
 pub fn list_sources_now() -> Result<Vec<Source>, String> {
-    let content = sck::content(true, || false)?;
-    Ok(sources_of(&content))
+    let content = sck::content(|| false)?;
+    Ok(sources_of(&content, &shown_windows().unwrap_or_default()))
 }
 
-/// Displays first (the main one first, sized in pixels), then the windows on screen, without
+/// Displays first (the main one first, sized in pixels), then the windows (see `windows`), without
 /// Tinycorder's own.
-fn sources_of(content: &Objc<objc2_screen_capture_kit::SCShareableContent>) -> Vec<Source> {
+fn sources_of(content: &Objc<objc2_screen_capture_kit::SCShareableContent>, shown: &[isize]) -> Vec<Source> {
     let displays = unsafe { content.0.displays() };
     let mut out = displays_in_order(displays.iter().map(|d| {
         let id = unsafe { d.displayID() };
         (id, display_pixels(id).unwrap_or_else(|| unsafe { (d.width() as usize, d.height() as usize) }))
     }));
-    for (window, app, title) in windows(content) {
+    for (window, app, title) in windows(content, shown) {
         // app.rs finds a saved window again by the application after the last " — ".
         out.push(Source { id: SourceId::Window(unsafe { window.windowID() } as isize), label: format!("{title} — {app}") });
     }
@@ -210,25 +242,105 @@ fn display_pixels(display: u32) -> Option<(usize, usize)> {
     (size.0 > 0 && size.1 > 0).then_some(size)
 }
 
-/// Normal windows on screen with a title, and their application's name, without Tinycorder's.
-fn windows(content: &Objc<objc2_screen_capture_kit::SCShareableContent>) -> Vec<(objc2::rc::Retained<objc2_screen_capture_kit::SCWindow>, String, String)> {
+/// Whether the process is an application with an icon in the Dock, not a helper of one or a part of macOS.
+fn in_the_dock(pid: i32) -> bool {
+    let app = NSRunningApplication::runningApplicationWithProcessIdentifier(pid);
+    app.is_some_and(|a| a.activationPolicy() == NSApplicationActivationPolicy::Regular)
+}
+
+/// What macOS says of a normal window that is shown.
+struct Seen {
+    app: String,
+    pid: i32,
+    title: String,
+    area: f64,
+}
+
+/// The name each window is listed under, if it is.
+fn titles(windows: &[Seen], in_the_dock: impl Fn(i32) -> bool) -> Vec<Option<String>> {
+    let untitled = |w: &Seen| w.title.trim().is_empty();
+    let name = |(i, w): (usize, &Seen)| {
+        if !untitled(w) {
+            return Some(w.title.clone());
+        }
+        // System Settings and Photos give their window no title. Others have such windows beside those
+        // with one: sheets, the bar at the top in full screen. The largest is the application's own.
+        let mut of_app = windows.iter().enumerate().filter(|(_, other)| other.pid == w.pid);
+        let main = of_app.all(|(j, other)| untitled(other) && (other.area, i) <= (w.area, j));
+        (main && in_the_dock(w.pid)).then(|| w.app.clone())
+    };
+    windows.iter().enumerate().map(name).collect()
+}
+
+/// Normal windows on the screen or on another Space (`shown`), with their application's name and
+/// the title they are listed under, without Tinycorder's.
+fn windows(content: &Objc<objc2_screen_capture_kit::SCShareableContent>, shown: &[isize]) -> Vec<(objc2::rc::Retained<objc2_screen_capture_kit::SCWindow>, String, String)> {
     let own = std::process::id() as i32;
-    let mut out = Vec::new();
+    let (mut found, mut seen) = (Vec::new(), Vec::new());
     for window in unsafe { content.0.windows() }.iter() {
-        let (Some(title), Some(app)) = (unsafe { window.title() }, unsafe { window.owningApplication() }) else { continue };
-        let title = title.to_string();
-        if title.trim().is_empty() || unsafe { window.windowLayer() } != 0 || !unsafe { window.isOnScreen() } || unsafe { app.processID() } == own {
+        let Some(app) = (unsafe { window.owningApplication() }) else { continue };
+        let pid = unsafe { app.processID() };
+        let is_shown = unsafe { window.isOnScreen() } || shown.contains(&(unsafe { window.windowID() } as isize));
+        if !is_shown || unsafe { window.windowLayer() } != 0 || pid == own {
             continue;
         }
-        let name = unsafe { app.applicationName() }.to_string();
-        out.push((window, name, title));
+        let size = unsafe { window.frame() }.size;
+        let title = unsafe { window.title() }.map(|t| t.to_string()).unwrap_or_default();
+        seen.push(Seen { app: unsafe { app.applicationName() }.to_string(), pid, title, area: size.width * size.height });
+        found.push(window);
+    }
+    let mut out = Vec::new();
+    for ((window, title), seen) in found.into_iter().zip(titles(&seen, in_the_dock)).zip(seen) {
+        if let Some(title) = title {
+            out.push((window, seen.app, title));
+        }
     }
     out
 }
 
-/// Whether the window is still open.
+/// Whether the window is still open, minimized or hidden too.
 pub fn window_open(id: isize) -> bool {
-    window_info(id, |_| ()).is_some()
+    window_on_screen(id) || window_info(id, |_| ()).is_some() && window_has_space(id).unwrap_or_else(|| window_listed(id))
+}
+
+/// Whether macOS lists the window: a minimized or hidden one it does not, nor one closed but kept.
+fn window_listed(id: isize) -> bool {
+    let Ok(id) = u32::try_from(id) else { return false };
+    // kCGWindowListOptionIncludingWindow: the window itself, if it exists.
+    let list = unsafe { CGWindowListCopyWindowInfo(1 << 3, id) };
+    if list.is_null() {
+        return false;
+    }
+    let count = unsafe { CFArrayGetCount(list) };
+    unsafe { CFRelease(list) };
+    count > 0
+}
+
+/// Whether a window that is not on the screen is on a Space. Some programs keep a window that was
+/// closed, to show it again later: Safari on macOS 26, Notes on macOS 15. macOS describes it exactly
+/// as a minimized or hidden one, but it is on no Space, and those stay on theirs. No public function
+/// tells that: these two are Apple's own. They are looked up when needed. None where they are missing
+/// or answer something else: a minimized or hidden window counts as closed then.
+fn window_has_space(id: isize) -> Option<bool> {
+    type Connection = unsafe extern "C" fn() -> i32;
+    type Spaces = unsafe extern "C" fn(connection: i32, kinds: i32, windows: *const std::ffi::c_void) -> *const std::ffi::c_void;
+    let Ok(id) = u32::try_from(id) else { return Some(false) };
+    let find = |name: &std::ffi::CStr| unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) };
+    let (connection, spaces) = (find(c"CGSMainConnectionID"), find(c"CGSCopySpacesForWindows"));
+    if connection.is_null() || spaces.is_null() {
+        return None;
+    }
+    let connection = unsafe { std::mem::transmute::<*mut libc::c_void, Connection>(connection) };
+    let spaces = unsafe { std::mem::transmute::<*mut libc::c_void, Spaces>(spaces) };
+    let windows = NSArray::from_retained_slice(&[objc2_foundation::NSNumber::new_u32(id)]);
+    // 7: Spaces of every kind, the current one and the others.
+    let list = unsafe { spaces(connection(), 7, (&raw const *windows).cast()) };
+    if list.is_null() {
+        return None;
+    }
+    let count = unsafe { (CFGetTypeID(list) == CFArrayGetTypeID()).then(|| CFArrayGetCount(list)) };
+    unsafe { CFRelease(list) };
+    Some(count? > 0)
 }
 
 /// The process a window belongs to.
@@ -281,11 +393,20 @@ fn shape(source: SourceId) -> Option<[usize; 4]> {
     Some([size.width.round() as usize, size.height.round() as usize, pixels, points])
 }
 
-/// What `read` takes from the system's description of the window, if it is open.
+/// What `read` takes from the system's description of the window, if it exists: asked by its number,
+/// as `CGWindowListCopyWindowInfo` leaves out one that is minimized or hidden.
 fn window_info<T>(id: isize, read: impl FnOnce(*const std::ffi::c_void) -> T) -> Option<T> {
-    let id = u32::try_from(id).ok()?;
-    // kCGWindowListOptionIncludingWindow: the window itself, if it exists.
-    let list = unsafe { CGWindowListCopyWindowInfo(1 << 3, id) };
+    let id = [u32::try_from(id).ok()? as usize as *const std::ffi::c_void];
+    let list = unsafe {
+        // The numbers themselves, not objects.
+        let ids = CFArrayCreate(std::ptr::null(), id.as_ptr(), 1, std::ptr::null());
+        if ids.is_null() {
+            return None;
+        }
+        let list = CGWindowListCreateDescriptionFromArray(ids);
+        CFRelease(ids);
+        list
+    };
     if list.is_null() {
         return None;
     }
@@ -294,10 +415,10 @@ fn window_info<T>(id: isize, read: impl FnOnce(*const std::ffi::c_void) -> T) ->
     info
 }
 
-/// Applications with a window on screen (one entry each), without Tinycorder.
-fn audio_apps_of(content: &Objc<objc2_screen_capture_kit::SCShareableContent>) -> Vec<AudioApp> {
+/// Applications with a window in the list (one entry each), without Tinycorder.
+fn audio_apps_of(content: &Objc<objc2_screen_capture_kit::SCShareableContent>, shown: &[isize]) -> Vec<AudioApp> {
     let mut apps: Vec<AudioApp> = Vec::new();
-    for (window, name, title) in windows(content) {
+    for (window, name, title) in windows(content, shown) {
         let Some(app) = (unsafe { window.owningApplication() }) else { continue };
         if !apps.iter().any(|a| a.exe.eq_ignore_ascii_case(&name)) {
             apps.push(AudioApp { pid: unsafe { app.processID() } as u32, exe: name, title });
@@ -319,6 +440,7 @@ unsafe extern "C" {
     fn CGDisplayBounds(display: u32) -> CGRect;
     fn CGRectMakeWithDictionaryRepresentation(dictionary: *const std::ffi::c_void, rect: *mut CGRect) -> bool;
     fn CGWindowListCopyWindowInfo(option: u32, relative_to: u32) -> *const std::ffi::c_void;
+    fn CGWindowListCreateDescriptionFromArray(windows: *const std::ffi::c_void) -> *const std::ffi::c_void;
     fn CGDisplayCopyDisplayMode(display: u32) -> *const std::ffi::c_void;
     fn CGDisplayModeGetPixelWidth(mode: *const std::ffi::c_void) -> usize;
     fn CGDisplayModeGetPixelHeight(mode: *const std::ffi::c_void) -> usize;
@@ -333,6 +455,9 @@ unsafe extern "C" {
 
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
+    fn CFArrayCreate(allocator: *const std::ffi::c_void, values: *const *const std::ffi::c_void, count: isize, callbacks: *const std::ffi::c_void) -> *const std::ffi::c_void;
+    fn CFArrayGetTypeID() -> usize;
+    fn CFGetTypeID(object: *const std::ffi::c_void) -> usize;
     fn CFArrayGetCount(array: *const std::ffi::c_void) -> isize;
     fn CFArrayGetValueAtIndex(array: *const std::ffi::c_void, index: isize) -> *const std::ffi::c_void;
     fn CFDictionaryGetValue(dictionary: *const std::ffi::c_void, key: *const std::ffi::c_void) -> *const std::ffi::c_void;
@@ -377,6 +502,8 @@ pub struct Shared {
     /// are made.
     pub preview_hidden: AtomicBool,
     pub frames: AtomicU64,
+    /// A recording waits for its first picture, as the window is minimized or hidden.
+    pub minimized: AtomicBool,
     /// Drives video and audio timestamps. A pause leaves it running: only the file leaves it out.
     pub clock: Arc<Clock>,
     /// Set once the encoder is running and the clock has started.
@@ -406,6 +533,7 @@ impl Shared {
             preview_width: AtomicUsize::new(PREVIEW_DEFAULT_WIDTH),
             preview_hidden: AtomicBool::new(false),
             frames: AtomicU64::new(0),
+            minimized: AtomicBool::new(false),
             clock: Arc::new(Clock::new()),
             encoder_ready: Arc::new(AtomicBool::new(false)),
             encoder: Mutex::new(None),
@@ -551,6 +679,12 @@ fn picture(sample: &CMSampleBuffer) -> Option<CFRetained<CVPixelBuffer>> {
     unsafe { sample.image_buffer() }
 }
 
+/// The scale of the display a frame's window was on: 2 on a Retina display.
+fn display_scale(sample: &CMSampleBuffer) -> Option<f64> {
+    let key: &CFString = unsafe { &*(SCStreamFrameInfoScaleFactor as *const objc2_foundation::NSString as *const CFString) };
+    super::attachment(sample, key)?.downcast::<CFNumber>().ok()?.as_f64()
+}
+
 pub struct Session {
     pub shared: Arc<Shared>,
     /// Starts the stream (ScreenCaptureKit may ask the user for permission first), then waits.
@@ -626,16 +760,28 @@ impl Drop for Session {
     }
 }
 
+/// Whether captures of a display leave Tinycorder's windows out.
+static HIDE_TINYCORDER: AtomicBool = AtomicBool::new(false);
+
+/// Keeps Tinycorder's windows out of its captures of a display, or not, from the next one on.
+pub fn hide_tinycorder(hide: bool) {
+    HIDE_TINYCORDER.store(hide, Ordering::Relaxed);
+}
+
 /// What a source is captured as: its filter and its size in pixels.
 fn filter_for(source: SourceId, stop: &AtomicBool) -> Result<(Objc<SCContentFilter>, Size), String> {
     // Also windows on another Space, as a full-screen one is when Tinycorder is looked at.
-    let content = sck::content(false, || stop.load(Ordering::Acquire))?;
+    let content = sck::content(|| stop.load(Ordering::Acquire))?;
     let gone = || tr!("la fuente ya no está disponible", "the source is no longer available").to_owned();
     let filter = match source {
         SourceId::Monitor(id) => {
             let display = unsafe { content.0.displays() }.iter().find(|d| unsafe { d.displayID() } as isize == id).ok_or_else(gone)?;
-            // Tinycorder's own windows are left in: they are what the user sees on that screen.
-            unsafe { SCContentFilter::initWithDisplay_excludingWindows(SCContentFilter::alloc(), &display, &NSArray::new()) }
+            let mut left_out = unsafe { content.0.applications() }.to_vec();
+            left_out.retain(|app| HIDE_TINYCORDER.load(Ordering::Relaxed) && unsafe { app.processID() } as u32 == std::process::id());
+            let left_out = NSArray::from_retained_slice(&left_out);
+            unsafe {
+                SCContentFilter::initWithDisplay_excludingApplications_exceptingWindows(SCContentFilter::alloc(), &display, &left_out, &NSArray::new())
+            }
         }
         SourceId::Window(id) => {
             let window = unsafe { content.0.windows() }.iter().find(|w| unsafe { w.windowID() } as isize == id).ok_or_else(gone)?;
@@ -651,17 +797,23 @@ fn filter_for(source: SourceId, stop: &AtomicBool) -> Result<(Objc<SCContentFilt
     Ok((Objc(filter), size))
 }
 
+/// How long after macOS refused another size for the preview it is asked again.
+const RESIZE_AGAIN: Duration = Duration::from_secs(5);
+
 /// Captures until asked to stop or the stream stops by itself.
 fn run(opts: SessionOptions, shared: &Arc<Shared>, stop: &AtomicBool) -> Result<(), String> {
     // Kept from sleeping, which would end the capture, until this returns.
     let _awake = opts.record.is_some().then(Awake::new);
     let mut configured = shape(opts.source);
+    // When macOS last refused another size.
+    let mut refused: Option<Instant> = None;
     let (filter, size) = filter_for(opts.source, stop)?;
     // Stopped while macOS was asked.
     if stop.load(Ordering::Acquire) {
         return Ok(());
     }
     let recording = opts.record.is_some();
+    let scale = f64::from(unsafe { filter.0.pointPixelScale() });
     let fps = opts.fps.max(1);
     let config = unsafe { SCStreamConfiguration::new() };
     unsafe {
@@ -687,13 +839,18 @@ fn run(opts: SessionOptions, shared: &Arc<Shared>, stop: &AtomicBool) -> Result<
         SourceId::Window(id) => Some(id),
         SourceId::Monitor(_) => None,
     };
+    // Whether the newest frame has fewer pixels a point than the recording was set up for.
+    let coarser = Arc::new(AtomicBool::new(false));
     let on_sample = {
-        let (handler, shared) = (handler.clone(), shared.clone());
+        let (handler, shared, coarser) = (handler.clone(), shared.clone(), coarser.clone());
         move |sample: &CMSampleBuffer, kind: SCStreamOutputType| {
             if kind != SCStreamOutputType::Screen || shared.finished.load(Ordering::Acquire) {
                 return;
             }
             let Some(frame) = picture(sample) else { return };
+            if let Some(now) = display_scale(sample) {
+                coarser.store(now < scale, Ordering::Relaxed);
+            }
             if let Err(e) = handler.lock().unwrap().on_frame(&frame) {
                 shared.finish(Some(e));
             }
@@ -708,13 +865,25 @@ fn run(opts: SessionOptions, shared: &Arc<Shared>, stop: &AtomicBool) -> Result<
         }
     };
     let stream = sck::Stream::start(&filter.0, &config, &[SCStreamOutputType::Screen], on_sample, on_stop, || !stop.load(Ordering::Acquire))?;
-    let started = Instant::now();
     let mut looked = Instant::now();
     let (mut seen, mut frames, mut missed) = (configured, 0, 0);
+    // Whether macOS enlarges the window now, if that is known, and when to ask it again after it refused.
+    let (mut enlarged, mut retry) = (Some(false), Instant::now());
     while !stop.load(Ordering::Acquire) && !shared.finished.load(Ordering::Acquire) {
         thread::sleep(Duration::from_millis(50));
         if opts.preview_fps > 0 && shared.preview_behind.load(Ordering::Relaxed) && !shared.preview_hidden.load(Ordering::Relaxed) {
             handler.lock().unwrap().catch_up();
+        }
+        // A window dragged from a Retina display to another has half as many pixels each way there, and
+        // macOS puts it in a corner of the frame. It fills the frame as before if macOS enlarges it. Not
+        // always asked for: a window made smaller would be enlarged too.
+        let enlarge = coarser.load(Ordering::Relaxed);
+        if recording && window.is_some() && enlarged != Some(enlarge) && Instant::now() >= retry {
+            unsafe { config.setScalesToFit(enlarge) };
+            enlarged = stream.update(&config, || stop.load(Ordering::Acquire)).ok().map(|()| enlarge);
+            if enlarged.is_none() {
+                retry = Instant::now() + Duration::from_secs(5);
+            }
         }
         if looked.elapsed() < Duration::from_secs(1) {
             continue;
@@ -729,10 +898,11 @@ fn run(opts: SessionOptions, shared: &Arc<Shared>, stop: &AtomicBool) -> Result<
             if missed == 2 {
                 shared.finish(None);
             }
-            // macOS sends nothing of a window out of sight, and the recording never began. One on
-            // another Space does send its frames.
-            if recording && count == 0 && started.elapsed() > Duration::from_secs(2) && !window_on_screen(window) {
-                return Err(tr!("La ventana está minimizada u oculta: muéstrala para grabarla", "The window is minimized or hidden: show it to record it").to_owned());
+            // macOS sends nothing of a window out of sight: the recording begins once it is shown.
+            // One on another Space does send its frames.
+            let minimized = recording && count == 0 && !window_on_screen(window);
+            if shared.minimized.swap(minimized, Ordering::Release) != minimized && let Some(ctx) = &shared.repaint {
+                ctx.request_repaint();
             }
         }
         // Frames keep the size asked for when the source gets another one: a region drawn on the
@@ -740,15 +910,22 @@ fn run(opts: SessionOptions, shared: &Arc<Shared>, stop: &AtomicBool) -> Result<
         // recording keeps its own.
         if !recording {
             let now = shape(opts.source);
-            // Once it no longer changes: not at each step of a window being resized.
-            if now.is_some() && now == seen && now != configured {
-                configured = now;
-                if let Ok((_, size)) = filter_for(opts.source, stop) {
+            if now != seen {
+                refused = None;
+            }
+            // Once it no longer changes: not at each step of a window being resized. Refused, it is
+            // tried again after a while, or the preview would keep the former size for good.
+            if now.is_some() && now == seen && now != configured && refused.is_none_or(|at| at.elapsed() >= RESIZE_AGAIN) {
+                let resized = filter_for(opts.source, stop).and_then(|(_, size)| {
                     unsafe {
                         config.setWidth(size.0 as usize);
                         config.setHeight(size.1 as usize);
                     }
-                    let _ = stream.update(&config, || stop.load(Ordering::Acquire));
+                    stream.update(&config, || stop.load(Ordering::Acquire))
+                });
+                match resized {
+                    Ok(()) => (configured, refused) = (now, None),
+                    Err(_) => refused = Some(Instant::now()),
                 }
             }
             seen = now;
@@ -780,6 +957,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_new_listing_does_not_change_which_windows_were_known() {
+        let mut catalog = Catalog { shown_in_listing: vec![1, 2], ..Catalog::default() };
+        catalog.read_sources();
+        catalog.shown = vec![2, 3];
+        assert_eq!(catalog.shown_when_read, [1, 2], "another listing was asked for");
+        catalog.shown_in_listing = catalog.shown.clone();
+        assert_eq!(catalog.shown_when_read, [1, 2], "it finished but has not been read");
+        catalog.read_sources();
+        assert_eq!(catalog.shown_when_read, [2, 3]);
+    }
+
+    #[test]
+    fn windows_without_a_title_are_listed_under_their_application_s_name() {
+        let window = |app: &str, title: &str, [width, height]: [f64; 2]| Seen { app: app.into(), pid: app.len() as i32, title: title.into(), area: width * height };
+        // As macOS 26 and 15 have them.
+        let windows = [
+            window("System Settings", "", [723.0, 625.0]),
+            window("System Settings", "", [400.0, 300.0]),
+            window("Music", "Music", [980.0, 600.0]),
+            window("Music", " ", [586.0, 476.0]),
+            window("TextEdit", "", [1920.0, 44.0]),
+            window("TextEdit", "Notes.txt", [1920.0, 1080.0]),
+            window("Photos", "", [1920.0, 44.0]),
+            window("Photos", "", [1920.0, 1080.0]),
+            window("Panel Service", "", [500.0, 500.0]),
+        ];
+        let listed = titles(&windows, |pid| pid != "Panel Service".len() as i32);
+        let listed: Vec<_> = listed.iter().enumerate().filter_map(|(i, title)| Some((i, title.as_deref()?))).collect();
+        assert_eq!(listed, [(0, "System Settings"), (2, "Music"), (5, "Notes.txt"), (7, "Photos")]);
+    }
+
+    #[test]
     fn a_running_application_is_found_by_its_name() {
         assert_eq!(running_application("no such application"), None);
         for name in NSWorkspace::sharedWorkspace().runningApplications().iter().filter_map(|a| a.localizedName()) {
@@ -793,6 +1002,33 @@ mod tests {
         // Any window: the desktop itself has some.
         if let Some(window) = (1..5000).find(|&id| window_open(id)) {
             assert!(window_owner(window).is_some(), "window {window}");
+        }
+    }
+
+    #[test]
+    fn a_window_out_of_sight_is_still_described() {
+        unsafe extern "C" {
+            static kCGWindowNumber: *const std::ffi::c_void;
+        }
+        // kCGWindowListOptionAll: those that are not on the screen too.
+        let list = unsafe { CGWindowListCopyWindowInfo(0, 0) };
+        if list.is_null() {
+            return eprintln!("skipped, no desktop");
+        }
+        let windows: Vec<isize> = (0..unsafe { CFArrayGetCount(list) })
+            .map(|i| {
+                let mut id = 0i32;
+                unsafe { CFNumberGetValue(CFDictionaryGetValue(CFArrayGetValueAtIndex(list, i), kCGWindowNumber), 3, (&raw mut id).cast()) };
+                id as isize
+            })
+            .collect();
+        unsafe { CFRelease(list) };
+        let (shown, hidden): (Vec<_>, Vec<_>) = windows.into_iter().partition(|&id| window_on_screen(id));
+        eprintln!("{} windows on the screen, {} not", shown.len(), hidden.len());
+        // Some may have closed since they were listed.
+        for (windows, open) in [(&shown, window_open as fn(isize) -> bool), (&shown, window_listed), (&hidden, |id| window_owner(id).is_some())] {
+            let found = windows.iter().filter(|&&id| open(id)).count();
+            assert!(found + 3 >= windows.len(), "{found} of {}", windows.len());
         }
     }
 
