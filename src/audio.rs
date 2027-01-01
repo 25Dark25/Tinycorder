@@ -78,6 +78,9 @@ pub struct InputShared {
     recorded: AtomicBool,
     buffer: Mutex<VecDeque<f32>>,
     failure: Mutex<Failure>,
+    /// What is captured now instead of what the capture was started for (see `Input::switch`).
+    #[cfg(target_os = "macos")]
+    switched: Mutex<Option<InputKind>>,
     /// Only used by the capture thread; kept while noise suppression is on.
     denoiser: Mutex<Option<Denoiser>>,
     /// Woken when the input starts to make sound, so a silent, idle UI can repaint rarely.
@@ -92,6 +95,8 @@ struct Failure {
     opened: Option<Instant>,
     /// Its capture is opening it again by itself.
     retried: bool,
+    /// It ended without an error, as when the user stops it: not started again.
+    ended: bool,
 }
 
 impl InputShared {
@@ -107,6 +112,8 @@ impl InputShared {
             recorded: AtomicBool::new(false),
             buffer: Mutex::new(VecDeque::with_capacity(MAX_BUFFERED)),
             failure: Mutex::default(),
+            #[cfg(target_os = "macos")]
+            switched: Mutex::default(),
             denoiser: Mutex::new(None),
             repaint,
         }
@@ -151,12 +158,18 @@ impl InputShared {
     /// The capture's stream failed, and is tried again.
     #[cfg(any(windows, target_os = "linux"))]
     pub(crate) fn failed(&self, why: String) {
-        *self.failure.lock().unwrap() = Failure { why: Some(why), opened: None, retried: true };
+        *self.failure.lock().unwrap() = Failure { why: Some(why), retried: true, ..Failure::default() };
     }
 
     /// Whether it failed and has to be started again to work.
     pub fn gave_up(&self) -> bool {
         self.error().is_some() && !self.failure.lock().unwrap().retried
+    }
+
+    /// What to capture, by a capture started for `kind`.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn wanted(&self, kind: InputKind) -> InputKind {
+        self.switched.lock().unwrap().unwrap_or(kind)
     }
 
     /// Whether the capture thread should stop.
@@ -246,12 +259,24 @@ impl Input {
         Self { kind, device: device_id, shared, thread }
     }
 
-    /// Captures `kind` from now on, for the mixer that reads this input too.
+    /// Captures `kind` from now on, for the mixer that reads this input too. One the user stopped stays
+    /// stopped.
     pub fn switch(&mut self, kind: InputKind) {
+        self.kind = kind;
+        // A capture that runs goes on with it: opened again, it would miss more of the sound.
+        #[cfg(target_os = "macos")]
+        {
+            *self.shared.switched.lock().unwrap() = Some(kind);
+            if self.shared.error().is_none() {
+                return;
+            }
+        }
+        if self.shared.failure.lock().unwrap().ended {
+            return;
+        }
         self.end();
         self.shared.stop.store(false, Ordering::Relaxed);
         *self.shared.failure.lock().unwrap() = Failure::default();
-        self.kind = kind;
         let device = self.device.clone();
         self.thread = Some(Self::run(kind, &self.shared, move |shared| {
             crate::platform::audio::capture(kind, device.as_deref(), shared).map_err(|e| e.to_string())
@@ -274,7 +299,7 @@ impl Input {
                         let why = result.err().unwrap_or_else(|| {
                             tr!("la entrada de audio dejó de enviar sonido", "the audio input stopped sending sound").to_owned()
                         });
-                        *shared.failure.lock().unwrap() = Failure { why: Some(why), opened: None, retried: false };
+                        *shared.failure.lock().unwrap() = Failure { why: Some(why), ended, ..Failure::default() };
                         // Dropping the input wakes it.
                         let failed = Instant::now();
                         while !shared.stopped() && (ended || failed.elapsed() < RETRY || !shared.recorded.load(Ordering::Relaxed)) {
@@ -321,6 +346,15 @@ impl Input {
             }
             Ok(())
         })
+    }
+
+    /// An input whose capture the user stopped.
+    pub(crate) fn ended(kind: InputKind) -> Self {
+        let input = Self::start_with(kind, None, 1.0, None, |_| Ok(()));
+        while !input.shared.failure.lock().unwrap().ended {
+            thread::sleep(Duration::from_millis(1));
+        }
+        input
     }
 
     /// An input whose capture fails at once.
@@ -684,6 +718,17 @@ mod tests {
                 assert!(input.shared.error().is_some(), "a clean but unexpected exit was not reported");
             }
         }
+    }
+
+    #[test]
+    fn an_input_the_user_stopped_is_not_started_again_by_a_reopened_application() {
+        let mut input = Input::ended(InputKind::Application(1));
+        let thread = |input: &Input| input.thread.as_ref().map(|t| t.thread().id());
+        let before = thread(&input);
+        input.switch(InputKind::Application(2));
+        assert_eq!(input.kind, InputKind::Application(2));
+        assert_eq!(thread(&input), before, "captured again");
+        assert!(input.shared.error().is_some(), "not said any more");
     }
 
     #[test]
