@@ -254,10 +254,11 @@ repaired after a crash.
 - **Tested**, on macOS 27 on a MacBook Air (M4): Display and Window Capture, desktop audio, the
   built-in microphone and camera, regions, pause, the replay buffer, the preview, screenshots and
   recording from the interface.
-- **Not tested yet**: *Application Audio Capture*, global hotkeys, the menu-bar icon's menu, other
-  microphones and cameras, the message when microphone access is denied, Intel Macs, and macOS
-  14, 15 and 26. It uses ScreenCaptureKit calls from macOS 14, so it does not run on older
-  versions.
+- **Tested only on virtual Macs** (macOS 15 and 26, Apple silicon and Intel): starting, recording,
+  *Application Audio Capture*, global hotkeys, the menu-bar icon's menu, and the message when
+  microphone access is denied.
+- **Not tested yet**: real Intel Macs, macOS 14, and other microphones and cameras. It uses
+  ScreenCaptureKit calls from macOS 14, so it does not run on older versions.
 - **Permissions**: the first capture asks for *Screen Recording* (*System Settings › Privacy &
   Security*); macOS then wants Tinycorder opened again.
 - **Not on macOS yet**: *Stretch to 16:9*, starting with the system or with the replay buffer on,
