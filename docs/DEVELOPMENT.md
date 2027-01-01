@@ -26,8 +26,9 @@ flatpak-builder --user --install-deps-from=flathub --force-clean --install \
 ```
 
 A build outside Flatpak needs the GStreamer development files, and a desktop entry named
-`io.github._25Dark25.Tinycorder.desktop` in `~/.local/share/applications` for global hotkeys (the
-desktop identifies apps by it; `packaging/flatpak` has one). Ubuntu/Debian package names:
+`io.github._25Dark25.Tinycorder.desktop` in `~/.local/share/applications` for global hotkeys through
+the portal (the desktop identifies apps by it; `packaging/flatpak` has one). Ubuntu/Debian package
+names:
 
 ```sh
 sudo apt install libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev   # to build
@@ -121,7 +122,8 @@ WASAPI desktop + mic + app ─► mixer paced by the same clock (fills silence)
 - `src/linux/`: the Linux side: ScreenCast portal (`portal.rs`), PipeWire capture (`capture.rs`),
   X11 screens (`x11.rs`), frames that stay on the GPU (`gpu.rs`), GStreamer encoding and MP4
   (`encoder.rs`), audio (`audio.rs`), webcam through the Camera portal (`camera.rs`), hotkeys
-  through the GlobalShortcuts portal (`hotkeys.rs`), system calls (`sys.rs`).
+  through the GlobalShortcuts portal (`hotkeys.rs`) or grabbed from the X server (`key_grabs.rs`),
+  system calls (`sys.rs`).
 - `src/mac/`: the macOS side: ScreenCaptureKit (`sck.rs`) for screens and windows (`capture.rs`)
   and desktop audio, microphones (`audio.rs`), VideoToolbox and AudioToolbox encoding
   (`encoder.rs`), webcam (`camera.rs`), hotkeys (`hotkeys.rs`) and system calls (`sys.rs`).

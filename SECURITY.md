@@ -41,8 +41,10 @@ The Linux Flatpak runs in a sandbox without network access. Its permissions are 
 reason for each, in `packaging/flatpak/io.github._25Dark25.Tinycorder.yml`: the display, the GPU,
 the sound server (desktop audio and microphone), the *Videos* folder, the tray and whether a screen
 reader is on. The screen, the webcam, global hotkeys and other folders go through desktop portals,
-which ask the user. It reads its `settings.json`, repairs recordings cut short and writes MP4 and PNG
-files in the same way, and reads the token the screen-sharing portal gives to restore the last choice.
+which ask the user. In an X11 session, *Display Capture* and *Window Capture* read the screen from
+the X server, and hotkeys come from it where the desktop has no portal for them; it does not ask. It
+reads its `settings.json`, repairs recordings cut short and writes MP4 and PNG files in the same
+way, and reads the token the screen-sharing portal gives to restore the last choice.
 
 In scope:
 

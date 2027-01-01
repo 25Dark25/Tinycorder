@@ -2252,6 +2252,10 @@ impl App {
                 }
             }
         }
+        #[cfg(target_os = "linux")]
+        if self.hotkeys_bound && self.hotkeys.as_ref().is_some_and(GlobalHotkeys::take_rebind) {
+            self.bind_hotkeys();
+        }
         if let Some(e) = self.hotkeys.as_ref().and_then(GlobalHotkeys::take_error) {
             // The desktop took none of them: push-to-talk would keep the microphone silent for good.
             self.set_push_to_talk(false);
@@ -4265,14 +4269,16 @@ fn settings_page(ui: &mut egui::Ui, dialog: &mut SettingsDialog, system: &[Devic
             });
             ui.label(RichText::new(tr!("Funcionan aunque Tinycorder esté minimizado o en segundo plano.", "They work even when Tinycorder is minimized or in the background.")).small().color(TEXT_MUTED));
             #[cfg(target_os = "linux")]
-            ui.label(
-                RichText::new(tr!(
-                    "El escritorio guarda los atajos: Tinycorder le propone estos, y se pueden cambiar en la configuración del sistema.",
-                    "The desktop keeps the shortcuts: Tinycorder proposes these, and they can be changed in the system settings."
-                ))
-                .small()
-                .color(TEXT_MUTED),
-            );
+            if crate::platform::hotkeys::kept_by_the_desktop() {
+                ui.label(
+                    RichText::new(tr!(
+                        "El escritorio guarda los atajos: Tinycorder le propone estos, y se pueden cambiar en la configuración del sistema.",
+                        "The desktop keeps the shortcuts: Tinycorder proposes these, and they can be changed in the system settings."
+                    ))
+                    .small()
+                    .color(TEXT_MUTED),
+                );
+            }
         }
     }
 }

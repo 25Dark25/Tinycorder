@@ -14,14 +14,16 @@ sdk-extensions:
   - org.freedesktop.Sdk.Extension.rust-stable
 command: tinycorder
 finish-args:
-  # The window: Wayland, or X11 where there is no Wayland.
+  # The window: Wayland, or X11 where there is no Wayland. There also Display Capture and Window
+  # Capture, and global hotkeys where the desktop has no portal for them.
   - --socket=wayland
   - --socket=fallback-x11
   - --share=ipc
   # The GPU: drawing the window and hardware H.264 encoding. Without it both fall to the CPU.
   - --device=dri
   # Desktop audio (an output's monitor) and the microphone; there is no portal for desktop
-  # audio. The screen, the webcam and global hotkeys go through portals, which ask the user.
+  # audio. The screen, the webcam and global hotkeys go through portals, which ask the user (but
+  # see X11 above).
   - --socket=pulseaudio
   # The default folder for recordings and screenshots; others are granted through the
   # folder picker (a portal).

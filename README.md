@@ -211,7 +211,10 @@ seen at first sight:
 - **Global hotkeys** go through the desktop, which keeps them: Tinycorder proposes its combinations
   and GNOME asks to confirm them; they can be changed in the system's keyboard settings.
   Push-to-talk needs a desktop that tells when a shortcut is let go; otherwise the
-  microphone stays on after the first press.
+  microphone stays on after the first press. In an X11 session whose desktop has no portal for them
+  (Cinnamon, MATE, Xfce) Tinycorder registers them itself. They do not work there while another
+  program holds the keyboard: a locked screen, an open menu, some virtual machines. While a hotkey
+  is held, Tinycorder is also told which other keys are let go.
 - **Webcam**: the desktop asks for permission the first time a camera is chosen.
 - **Encoding** with GStreamer: VA-API (Intel/AMD) or NVENC if the GPU has them, otherwise x264.
   With VA-API the desktop's frames go to the encoder without leaving the GPU, the region and the
@@ -224,7 +227,8 @@ seen at first sight:
 - **Privacy**: the Flatpak has no network access. It can use the display, the GPU, the sound
   server (desktop audio and the microphone; there is no portal for desktop audio) and the *Videos*
   folder; the screen, the webcam, hotkeys and any other folder go through the desktop, which
-  asks. The full list, with the reason for each, is in
+  asks. In an X11 session, where nothing keeps programs apart, *Display Capture*, *Window Capture*
+  and hotkeys without a portal do not ask. The full list, with the reason for each, is in
   [the manifest](packaging/flatpak/io.github._25Dark25.Tinycorder.yml).
 
 ## macOS (experimental)
@@ -345,8 +349,8 @@ of the interface.
   this before you open Tinycorder:
   `cp -r ~/.var/app/io.github._25Dark25.ObsLite ~/.var/app/io.github._25Dark25.Tinycorder`
 - A folder outside *Videos* can only be chosen with *Browse*, which grants access to it.
-- Cinnamon, MATE and Xfce (Linux Mint and others) have no portals for screen sharing or global
-  shortcuts: use *Display Capture* or *Window Capture* (X11); hotkeys do not work there.
+- Cinnamon, MATE and Xfce (Linux Mint and others) have no portal for screen sharing: use *Display
+  Capture* or *Window Capture* (X11).
 - COSMIC (Pop!_OS 24.04) has no global-shortcuts portal yet, so hotkeys do not work there. Its
   screen-sharing portal crashes now and then: a recording keeps going, with the picture frozen for
   under a second.

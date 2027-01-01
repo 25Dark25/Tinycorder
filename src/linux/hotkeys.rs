@@ -1,6 +1,6 @@
 //! Global hotkeys through the GlobalShortcuts portal. On Wayland only the desktop sees key
 //! presses, so it owns the shortcuts: tinycorder proposes its combinations and the desktop may
-//! ask the user to confirm or change them.
+//! ask the user to confirm or change them. An X11 desktop without that portal has `key_grabs`.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -18,8 +18,25 @@ use futures_util::StreamExt;
 use futures_util::future::{Either, select};
 use futures_util::stream::select as select_stream;
 
+use super::key_grabs::{KeyGrabs, Report};
+use super::x11;
 use crate::hotkeys::Binding;
 use crate::i18n::tr;
+
+/// The desktop has no portal for them, and this is an X11 session: the keys are grabbed.
+static GRABS: AtomicBool = AtomicBool::new(false);
+
+/// Whether this is an X11 session, for the keys too: with no `WAYLAND_DISPLAY` but on Wayland,
+/// those typed in a Wayland window would not come.
+fn x11_session() -> bool {
+    x11::session() && std::env::var_os("WAYLAND_SOCKET").is_none()
+        && std::env::var_os("XDG_SESSION_TYPE").is_none_or(|kind| kind != "wayland")
+}
+
+/// Whether the desktop keeps the shortcuts, and can change them.
+pub fn kept_by_the_desktop() -> bool {
+    !GRABS.load(Ordering::Acquire)
+}
 
 /// Whether `key` can be part of a global hotkey.
 pub fn supports(key: Key) -> bool {
@@ -36,42 +53,42 @@ pub fn other_key_down() -> bool {
     false
 }
 
-/// The key's name in the shortcuts specification (XKB keysym names).
-fn keysym(key: Key) -> Option<String> {
+/// The key's name in the shortcuts specification (XKB keysym names), and its number in X11.
+pub fn keysym(key: Key) -> Option<(String, u32)> {
     let name = key.name();
     match name.as_bytes() {
-        [c] if c.is_ascii_alphabetic() => return Some(name.to_ascii_lowercase()),
-        [c] if c.is_ascii_digit() => return Some(name.to_owned()),
+        [c] if c.is_ascii_alphabetic() => return Some((name.to_ascii_lowercase(), c.to_ascii_lowercase().into())),
+        [c] if c.is_ascii_digit() => return Some((name.to_owned(), (*c).into())),
         _ => {}
     }
-    if name.len() > 1 && name.starts_with('F') && name[1..].parse::<u8>().is_ok() {
-        return Some(name.to_owned());
+    if let Some(number) = name.strip_prefix('F').and_then(|number| number.parse::<u8>().ok()) {
+        return Some((name.to_owned(), 0xffbd + u32::from(number)));
     }
-    let named = match key {
-        Key::Space => "space",
-        Key::Enter => "Return",
-        Key::Tab => "Tab",
-        Key::Escape => "Escape",
-        Key::Backspace => "BackSpace",
-        Key::Insert => "Insert",
-        Key::Delete => "Delete",
-        Key::Home => "Home",
-        Key::End => "End",
-        Key::PageUp => "Page_Up",
-        Key::PageDown => "Page_Down",
-        Key::ArrowUp => "Up",
-        Key::ArrowDown => "Down",
-        Key::ArrowLeft => "Left",
-        Key::ArrowRight => "Right",
+    let (name, number) = match key {
+        Key::Space => ("space", 0x20),
+        Key::Enter => ("Return", 0xff0d),
+        Key::Tab => ("Tab", 0xff09),
+        Key::Escape => ("Escape", 0xff1b),
+        Key::Backspace => ("BackSpace", 0xff08),
+        Key::Insert => ("Insert", 0xff63),
+        Key::Delete => ("Delete", 0xffff),
+        Key::Home => ("Home", 0xff50),
+        Key::End => ("End", 0xff57),
+        Key::PageUp => ("Page_Up", 0xff55),
+        Key::PageDown => ("Page_Down", 0xff56),
+        Key::ArrowUp => ("Up", 0xff52),
+        Key::ArrowDown => ("Down", 0xff54),
+        Key::ArrowLeft => ("Left", 0xff51),
+        Key::ArrowRight => ("Right", 0xff53),
         _ => return None,
     };
-    Some(named.to_owned())
+    Some((name.to_owned(), number))
 }
 
 /// "Ctrl+Alt+R" as the portal expects it: "CTRL+ALT+r".
 fn trigger(text: &str) -> Option<String> {
     let mut parts: Vec<&str> = text.split('+').collect();
-    let key = keysym(Key::from_name(parts.pop()?)?)?;
+    let (key, _) = keysym(Key::from_name(parts.pop()?)?)?;
     let mut out = String::new();
     for part in parts {
         out.push_str(match part {
@@ -100,6 +117,8 @@ struct State {
     unassigned: Mutex<Vec<usize>>,
     /// Wakes the listener of the newest binding when a newer one replaces it.
     waker: Mutex<Option<Waker>>,
+    /// They must be bound again, for the UI to do once.
+    rebind: AtomicBool,
 }
 
 impl State {
@@ -154,17 +173,31 @@ impl Future for Superseded<'_> {
     }
 }
 
+/// The portal, if the desktop has it: `Portal::new` gives one also where no portal runs at all.
+async fn portal() -> ashpd::Result<Portal> {
+    let portal = Portal::new().await?;
+    if x11_session() {
+        portal.get_property::<u32>("version").await?;
+    }
+    Ok(portal)
+}
+
 pub struct GlobalHotkeys {
     state: Arc<State>,
+    /// The keys of the newest binding, without the portal.
+    grabs: Option<KeyGrabs>,
 }
 
 impl GlobalHotkeys {
-    /// Checks that the desktop offers the portal; `on_key` gets the index (in the last `bind`)
-    /// of a shortcut and whether it was pressed (`true`) or let go.
+    /// Checks that the desktop offers the portal, or is an X11 one; `on_key` gets the index (in the
+    /// last `bind`) of a shortcut and whether it was pressed (`true`) or let go.
     pub fn new(on_key: impl Fn(usize, bool) + Send + Sync + 'static) -> Result<Self, String> {
         // One slow to answer may have them: `listen` asks it again, and says so if it has not.
-        if let Some(Err(e)) = super::within(super::PORTAL_WAIT, || pollster::block_on(Portal::new()).map(drop)) {
-            return Err(error_text(e));
+        if let Some(Err(e)) = super::within(super::PORTAL_WAIT, || pollster::block_on(portal()).map(drop)) {
+            if !x11_session() {
+                return Err(error_text(e));
+            }
+            GRABS.store(true, Ordering::Release);
         }
         Ok(Self {
             state: Arc::new(State {
@@ -176,7 +209,9 @@ impl GlobalHotkeys {
                 error: Mutex::new(None),
                 unassigned: Mutex::new(Vec::new()),
                 waker: Mutex::new(None),
+                rebind: AtomicBool::new(false),
             }),
+            grabs: None,
         })
     }
 
@@ -184,6 +219,9 @@ impl GlobalHotkeys {
     /// desktop's answer (and any dialog it shows) comes later, off the UI thread.
     pub fn bind(&mut self, bindings: &[Binding]) -> Vec<String> {
         let generation = self.state.supersede();
+        if GRABS.load(Ordering::Acquire) {
+            return self.grab(bindings, generation);
+        }
         let mut failed = Vec::new();
         let mut shortcuts = Vec::new();
         let mut proposed = Vec::new();
@@ -222,14 +260,54 @@ impl GlobalHotkeys {
         failed
     }
 
-    /// Stops acting on the shortcuts (the desktop keeps them until the next `bind`).
+    /// The same without the portal; returns also those another program has.
+    fn grab(&mut self, bindings: &[Binding], generation: u64) -> Vec<String> {
+        // First, or the new ones would find their own keys taken.
+        self.grabs = None;
+        self.state.rebind.store(false, Ordering::Release);
+        self.state.enabled.store(true, Ordering::Release);
+        let state = self.state.clone();
+        let report = move |report| {
+            if state.generation.load(Ordering::Acquire) != generation || !state.enabled.load(Ordering::Acquire) {
+                return;
+            }
+            match report {
+                Report::Key(index, down) => (state.on_key)(index, down),
+                Report::Moved => state.rebind.store(true, Ordering::Release),
+                Report::Lost => state.report_error(generation, tr!("el escritorio los retiró", "the desktop took them away").to_owned()),
+            }
+        };
+        match KeyGrabs::new(bindings.iter().map(|b| b.text.clone()).collect(), report) {
+            Ok((grabs, failed)) => {
+                self.grabs = Some(grabs);
+                failed
+            }
+            Err(e) => {
+                self.state.report_error(generation, e);
+                Vec::new()
+            }
+        }
+    }
+
+    /// Stops acting on the shortcuts. X11 grabs are released; the portal keeps its session until
+    /// the next `bind`. Use `bind` to register shortcuts again after this.
     pub fn unbind(&mut self) {
         self.state.enabled.store(false, Ordering::Release);
+        // A portal session can resume after a key edit. Released X11 shortcuts must be
+        // registered again. The window checks for this only once hotkeys are enabled.
+        if self.grabs.take().is_some() {
+            self.state.rebind.store(true, Ordering::Release);
+        }
     }
 
     /// Why the desktop refused the shortcuts, if it did since the last call.
     pub fn take_error(&self) -> Option<String> {
         self.state.error.lock().unwrap().take()
+    }
+
+    /// Register again after a layout change, a switch to X11 or a pause that freed the keys.
+    pub fn take_rebind(&self) -> bool {
+        self.state.rebind.swap(false, Ordering::AcqRel)
     }
 
     /// The bindings (by index in the last `bind`) the desktop left without a key, told once.
@@ -267,7 +345,7 @@ fn in_order(last: &mut HashMap<String, LastEvent>, id: &str, time: Duration, dow
     true
 }
 
-/// Why there are no hotkeys, for the user: Cinnamon, MATE and Xfce have no such portal.
+/// Why there are no hotkeys, for the user: COSMIC has no such portal.
 fn error_text(e: ashpd::Error) -> String {
     match e {
         ashpd::Error::PortalNotFound(_) => tr!("este escritorio no se los ofrece a las apps", "this desktop does not offer them to apps").to_owned(),
@@ -295,7 +373,18 @@ async fn listen(state: &State, generation: u64, shortcuts: &[NewShortcut], propo
     if let Some(previous) = previous {
         let _ = previous.close().await;
     }
-    let portal = Portal::new().await?;
+    let portal = match portal().await {
+        // It was slow to answer at the start (see `new`), or is gone: the next binding does without.
+        Err(_) if x11_session() => {
+            let _error = state.error.lock().unwrap();
+            if state.generation.load(Ordering::Acquire) == generation {
+                GRABS.store(true, Ordering::Release);
+                state.rebind.store(true, Ordering::Release);
+            }
+            return Ok(End::Replaced);
+        }
+        portal => portal?,
+    };
     let session = Arc::new(portal.create_session(CreateSessionOptions::default()).await?);
     {
         let mut stored = state.session.lock().unwrap();
@@ -378,8 +467,9 @@ mod tests {
             error: Mutex::new(Some("previous portal request failed".into())),
             unassigned: Mutex::new(Vec::new()),
             waker: Mutex::new(None),
+            rebind: AtomicBool::new(false),
         });
-        let mut hotkeys = GlobalHotkeys { state };
+        let mut hotkeys = GlobalHotkeys { state, grabs: None };
         // A previous answer can be waiting when Settings closes and binds the new choices.
         // No shortcuts means no portal or desktop is needed for this rebind.
         assert!(hotkeys.bind(&[]).is_empty());
@@ -407,6 +497,25 @@ mod tests {
         assert_eq!(take_current_session(&session, &current, 3), Ok(Some("second binding")));
         assert!(session.lock().unwrap().is_none());
         assert_eq!(take_current_session(&session, &current, 3), Ok(None));
+    }
+
+    #[test]
+    fn wayland_indicators_prevent_x11_fallback() {
+        const CHECK: &str = "TINYCORDER_WAYLAND_CHECK";
+        if std::env::var_os(CHECK).is_some() {
+            assert!(!x11_session());
+            assert!(GlobalHotkeys::new(|_, _| {}).is_err(), "Wayland cannot use X11 grabs without a portal");
+            return;
+        }
+        for (name, value) in [("WAYLAND_DISPLAY", "wayland-test"), ("WAYLAND_SOCKET", "999"), ("XDG_SESSION_TYPE", "wayland")] {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "linux::hotkeys::tests::wayland_indicators_prevent_x11_fallback", "--nocapture"])
+                .env_remove("WAYLAND_DISPLAY").env_remove("WAYLAND_SOCKET").env_remove("XDG_SESSION_TYPE")
+                // A nonempty display would normally permit the fallback; no X connection is opened.
+                .env("DISPLAY", ":not-a-display").env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent")
+                .env(CHECK, "1").env(name, value).status().unwrap();
+            assert!(status.success(), "{name}");
+        }
     }
 
     #[test]
@@ -494,6 +603,7 @@ mod tests {
             error: Mutex::new(None),
             unassigned: Mutex::new(Vec::new()),
             waker: Mutex::new(None),
+            rebind: AtomicBool::new(false),
         };
         let old = Arc::new(Woken(AtomicBool::new(false)));
         let current = Arc::new(Woken(AtomicBool::new(false)));
@@ -529,6 +639,7 @@ mod tests {
             error: Mutex::new(None),
             unassigned: Mutex::new(Vec::new()),
             waker: Mutex::new(None),
+            rebind: AtomicBool::new(false),
         };
         let woken = Arc::new(Woken(AtomicBool::new(false)));
         let waker = Waker::from(woken.clone());

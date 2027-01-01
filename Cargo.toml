@@ -54,8 +54,13 @@ socket2 = "0.6.5"
 # StatusNotifierItem over D-Bus, without GTK.
 tray-icon = { version = "0.28.0", default-features = false, features = ["ksni"] }
 # Already used by the window (winit): lists an X11 desktop's monitors (RandR) and copies them, or
-# one window (Composite), through shared memory (MIT-SHM), with the pointer (XFixes).
-x11rb = { version = "0.13.2", default-features = false, features = ["composite", "randr", "shm", "xfixes"] }
+# one window (Composite), through shared memory (MIT-SHM), with the pointer (XFixes), and its
+# hotkeys (XInput).
+x11rb = { version = "0.13.2", default-features = false, features = ["composite", "randr", "shm", "xfixes", "xinput"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# Keys for the hotkeys' test, sent to an X server of its own.
+x11rb = { version = "0.13.2", default-features = false, features = ["xtest"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6.2"
