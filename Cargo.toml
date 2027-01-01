@@ -60,6 +60,8 @@ x11rb = { version = "0.13.2", default-features = false, features = ["composite",
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6.2"
 dispatch2 = "0.3.1"
+# With the font for emoji: macOS has them only as coloured pictures.
+epaint_default_fonts = { version = "0.38.0", features = ["monochrome_emoji_fonts"] }
 global-hotkey = "0.11.0"
 libc = "0.2"
 objc2 = "0.6.5"

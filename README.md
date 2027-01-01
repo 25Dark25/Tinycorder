@@ -458,4 +458,5 @@ the installer, the website and how the code is organised. Before a pull request,
 ## License
 
 [MIT](LICENSE). Each release also ships `THIRD-PARTY-LICENSES.html` with the licenses of the crates
-compiled into the program.
+compiled into the program. The macOS app contains the font Noto Emoji, under the
+[SIL Open Font License](packaging/macos/noto-emoji-license.txt).

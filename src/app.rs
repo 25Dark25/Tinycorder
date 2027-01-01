@@ -6222,7 +6222,7 @@ mod tests {
     }
 
     /// Window titles and device names are in any script, whatever the interface language.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn names_in_other_scripts_are_not_boxes() {
         let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
@@ -6231,8 +6231,13 @@ mod tests {
         ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
         for family in [egui::FontFamily::Proportional, egui::FontFamily::Name(TITLE_FONT.into())] {
             let font = FontId::new(14.0, family);
-            let missing: String = "마메记ไह🎮🔴".chars().filter(|&c| !ctx.fonts_mut(|f| f.has_glyph(&font, c))).collect();
+            let names = if cfg!(windows) { "마메记ไह🎮🔴" } else { "마메记錄あカไहعשខতગతਪಕଓമத🎮🔴" };
+            let missing: String = names.chars().filter(|&c| !ctx.fonts_mut(|f| f.has_glyph(&font, c))).collect();
             assert_eq!(missing, "", "drawn as boxes");
+            // A font may list a character whose shape egui cannot read, and draws nothing.
+            let galley = ctx.fonts_mut(|f| f.layout_no_wrap(names.into(), font.clone(), Color32::WHITE));
+            let empty: Vec<_> = galley.rows[0].glyphs.iter().filter(|g| g.uv_rect.is_nothing()).map(|g| g.chr).collect();
+            assert!(empty.is_empty(), "drawn as nothing: {empty:?}");
         }
         i18n::set(Language::Spanish);
     }
