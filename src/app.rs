@@ -2023,6 +2023,9 @@ impl App {
             self.set_taskbar_button(true);
         }
         self.closed_to_tray = false;
+        // `Focus` does nothing for a window that is hidden with the whole application.
+        #[cfg(target_os = "macos")]
+        crate::platform::sys::unhide();
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         // Wayland lets no app bring its own window back: the desktop points it out instead.
