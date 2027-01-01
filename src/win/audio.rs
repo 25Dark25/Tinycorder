@@ -33,6 +33,38 @@ pub fn list_devices(kind: InputKind) -> Vec<Device> {
     thread::spawn(move || list().map_err(|e| e.to_string())).join().ok().and_then(Result::ok).unwrap_or_default()
 }
 
+/// Processes with a running playback stream, including applications with no window.
+/// Look on every output: process loopback is not tied to the default device.
+pub(super) fn playing_processes() -> thread::JoinHandle<Vec<u32>> {
+    fn list() -> Option<Vec<u32>> {
+        let devices = DeviceEnumerator::new().ok()?.get_device_collection(Direction::Render).ok()?;
+        let mut playing = Vec::new();
+        for device in devices.into_iter().flatten() {
+            let Ok(sessions) = device.get_iaudiosessionmanager().and_then(|m| m.get_audiosessionenumerator()) else { continue };
+            for session in (&sessions).into_iter().flatten() {
+                if matches!(session.get_state(), Ok(wasapi::SessionState::Active))
+                    && let Ok(pid) = session.get_process_id()
+                    && pid != 0 && pid != std::process::id()
+                {
+                    playing.push(pid);
+                }
+            }
+        }
+        Some(playing)
+    }
+
+    // The UI thread may already use a different COM apartment.
+    thread::spawn(|| {
+        if wasapi::initialize_mta().is_err() {
+            return Vec::new();
+        }
+        let pids = list();
+        // All the interfaces have been dropped on this thread.
+        unsafe { wasapi::deinitialize() };
+        pids.unwrap_or_default()
+    })
+}
+
 /// Captures until asked to stop. An input on the default device follows it: when Windows
 /// switches to another (headphones plugged in) or the one in use goes away, the new default is
 /// opened. A chosen device that goes away, or a stream that never opened, ends with an error.

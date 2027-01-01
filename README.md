@@ -329,8 +329,8 @@ of the interface.
   The key still does what it does in Windows, such as Caps Lock turning capitals on.
 - With desktop audio set to a specific output device (not *Default*), desktop audio still includes
   the application captured on its own, so that application is heard twice. The application is
-  chosen among applications with a window and found again by executable name; if it starts after
-  Tinycorder, its audio is picked up when the recording starts.
+  chosen among applications with a window or active audio playback. Tinycorder finds it again by
+  executable name. If it starts after Tinycorder, its audio is picked up when the recording starts.
 - Minimize or close to tray keeps the window minimized and removes its taskbar button (a hidden window would
   stop handling hotkeys); it still appears in Alt+Tab.
 - The installer is per user: each Windows account that wants Tinycorder installs it. Uninstalling

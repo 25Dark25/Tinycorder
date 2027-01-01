@@ -131,8 +131,41 @@ pub fn window_owner(hwnd: isize) -> Option<u32> {
     (pid != 0).then_some(pid)
 }
 
-/// Applications with a visible window (one entry per executable), excluding tinycorder.
+/// Applications with a visible window or active playback, once per executable, excluding Tinycorder.
 pub fn list_audio_apps() -> Vec<AudioApp> {
+    let playing = super::audio::playing_processes();
+    let mut apps = window_apps();
+    // Prefer the window: a browser may play through a child, but capturing its
+    // main process includes all of its children.
+    for pid in playing.join().unwrap_or_default() {
+        let Some(exe) = process_exe(pid) else { continue };
+        add_playing_app(&mut apps, pid, exe);
+    }
+    apps.sort_by_key(|a| a.exe.to_lowercase());
+    apps
+}
+
+/// Asking every output for its sessions can take tens of milliseconds. During a recording
+/// look for a window first, and check the last scan without waiting for the audio service.
+pub fn follow_audio_app(exe: &str, scan: &mut Option<JoinHandle<Vec<u32>>>) -> Option<u32> {
+    if exe.eq_ignore_ascii_case(FRAME_HOST) {
+        return None;
+    }
+    if let Some(app) = window_apps().into_iter().find(|a| a.exe.eq_ignore_ascii_case(exe)) {
+        *scan = None;
+        return Some(app.pid);
+    }
+    if let Some(done) = scan.take_if(|job| job.is_finished())
+        && let Ok(pids) = done.join()
+        && let Some(pid) = pids.into_iter().find(|&pid| app_running(pid, exe))
+    {
+        return Some(pid);
+    }
+    scan.get_or_insert_with(super::audio::playing_processes);
+    None
+}
+
+fn window_apps() -> Vec<AudioApp> {
     let own_pid = std::process::id();
     let mut apps: Vec<AudioApp> = Vec::new();
     for w in Window::enumerate().unwrap_or_default() {
@@ -150,8 +183,13 @@ pub fn list_audio_apps() -> Vec<AudioApp> {
         }
         apps.push(AudioApp { pid, exe, title });
     }
-    apps.sort_by_key(|a| a.exe.to_lowercase());
     apps
+}
+
+fn add_playing_app(apps: &mut Vec<AudioApp>, pid: u32, exe: String) {
+    if !exe.eq_ignore_ascii_case(FRAME_HOST) && !apps.iter().any(|a| a.exe.eq_ignore_ascii_case(&exe)) {
+        apps.push(AudioApp { pid, exe, title: String::new() });
+    }
 }
 
 /// Whether process `pid` still runs `exe`. An application closed to the notification area plays on
@@ -1647,6 +1685,28 @@ mod tests {
             return eprintln!("skipped, no screen");
         };
         assert_eq!(list_sources().first().map(|s| s.id), Some(SourceId::Monitor(primary.as_raw_hmonitor() as isize)));
+    }
+
+    #[test]
+    fn an_application_playing_without_a_window_is_listed_once() {
+        let window = AudioApp { pid: 10, exe: "Browser.exe".into(), title: "Main".into() };
+        let mut apps = vec![window.clone()];
+        add_playing_app(&mut apps, 11, "browser.exe".into());
+        add_playing_app(&mut apps, 20, "Player.exe".into());
+        add_playing_app(&mut apps, 20, "Player.exe".into());
+        add_playing_app(&mut apps, 30, FRAME_HOST.into());
+        assert_eq!(apps, [window, AudioApp { pid: 20, exe: "Player.exe".into(), title: String::new() }]);
+    }
+
+    #[test]
+    fn looking_for_audio_does_not_wait_for_a_busy_device() {
+        let (tx, rx) = mpsc::channel();
+        let mut scan = Some(thread::spawn(move || rx.recv_timeout(Duration::from_secs(5)).unwrap_or_default()));
+        let id = scan.as_ref().unwrap().thread().id();
+        assert_eq!(follow_audio_app("tinycorder-no-such-player.exe", &mut scan), None);
+        assert_eq!(scan.as_ref().unwrap().thread().id(), id, "started a second scan");
+        tx.send(Vec::new()).unwrap();
+        scan.unwrap().join().unwrap();
     }
 
     #[test]
