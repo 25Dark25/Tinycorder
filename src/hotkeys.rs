@@ -48,6 +48,27 @@ pub fn format(mods: Modifiers, key: Key) -> Option<String> {
     Some(text)
 }
 
+/// egui gives the keypad digit and the one above the letters the same physical key.
+#[cfg(any(windows, target_os = "macos"))]
+pub fn keypad(mods: Modifiers, place: Key, down: impl FnOnce(u8) -> bool) -> Option<String> {
+    let [digit @ b'0'..=b'9'] = *place.name().as_bytes() else { return None };
+    if !down(digit - b'0') {
+        return None;
+    }
+    let mut text = format(mods, place)?;
+    text.insert_str(text.len() - 1, "Numpad");
+    Some(text)
+}
+
+/// Read these before egui's from_name, which takes "Numpad5" for "5".
+#[cfg(any(windows, target_os = "macos"))]
+pub fn keypad_code(name: &str) -> Option<global_hotkey::hotkey::Code> {
+    match name.strip_prefix("Numpad")?.as_bytes() {
+        [b'0'..=b'9'] => name.parse().ok(),
+        _ => None,
+    }
+}
+
 /// The text for a key pressed and let go by itself in Settings, for push-to-talk: a key alone
 /// where the platform can watch one (Ctrl, Alt, Shift or Caps Lock on Windows).
 pub fn format_alone(key: Key) -> Option<String> {
@@ -59,6 +80,18 @@ mod tests {
     use super::*;
 
     const CTRL_ALT: Modifiers = Modifiers { alt: true, ctrl: true, shift: false, mac_cmd: false, command: true };
+
+    #[test]
+    #[cfg(any(windows, target_os = "macos"))]
+    fn only_keypad_digits_get_their_own_name() {
+        for digit in 0..=9 {
+            let key = Key::from_name(&digit.to_string()).unwrap();
+            assert_eq!(keypad(CTRL_ALT, key, |d| d == digit), Some(format!("Ctrl+Alt+Numpad{digit}")));
+            assert_eq!(keypad(CTRL_ALT, key, |_| false), None);
+            assert_eq!(keypad(Modifiers::SHIFT, key, |_| true), None);
+        }
+        assert_eq!(keypad(CTRL_ALT, Key::Enter, |_| true), None);
+    }
 
     #[test]
     fn a_pressed_combination_becomes_text() {

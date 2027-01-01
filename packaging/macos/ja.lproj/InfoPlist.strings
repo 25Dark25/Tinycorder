@@ -1,0 +1,2 @@
+NSCameraUsageDescription = "ウェブカメラをソースとして追加すると、Tinycorder がプレビューと録画に表示します。";
+NSMicrophoneUsageDescription = "Tinycorder は画面と一緒にマイクの音声を録音します。";
