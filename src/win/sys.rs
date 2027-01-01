@@ -68,16 +68,27 @@ pub fn move_window(window: isize, position: [i32; 2], maximized: bool) {
     let _ = unsafe { SetWindowPlacement(hwnd, &placement) };
 }
 
-/// Shows or removes the window's taskbar button (minimize to tray).
+/// Keeps the minimized window out of the taskbar and Alt+Tab while in the tray.
 pub fn set_taskbar_button(window: isize, visible: bool) {
     use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx};
     use windows::Win32::UI::Shell::{ITaskbarList, TaskbarList};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GWL_EXSTYLE, GetWindowLongW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongW,
+        SetWindowPos, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    };
+    let hwnd = HWND(window as *mut _);
     unsafe {
+        // Removing the taskbar button alone leaves the window in Alt+Tab. Change the style only
+        // once minimized (so no little tool window on the desktop), and back before restoring it.
+        let style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        let (add, remove) = if visible { (WS_EX_APPWINDOW, WS_EX_TOOLWINDOW) } else { (WS_EX_TOOLWINDOW, WS_EX_APPWINDOW) };
+        SetWindowLongW(hwnd, GWL_EXSTYLE, ((style & !remove.0) | add.0) as i32);
+        let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
+
         // Already initialized as STA by winit on this thread; this only makes sure.
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let Ok(list) = CoCreateInstance::<_, ITaskbarList>(&TaskbarList, None, CLSCTX_INPROC_SERVER) else { return };
         if list.HrInit().is_ok() {
-            let hwnd = HWND(window as *mut _);
             let _ = if visible { list.AddTab(hwnd) } else { list.DeleteTab(hwnd) };
         }
     }
@@ -1159,6 +1170,36 @@ fn system_dir() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_tray_keeps_the_window_minimized_but_out_of_alt_tab() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, GWL_EXSTYLE, GetWindowLongW, GetWindowPlacement, IsIconic, IsWindowVisible,
+            WINDOWPLACEMENT, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW,
+        };
+        use windows::core::w;
+        let hwnd = unsafe {
+            CreateWindowExW(WS_EX_APPWINDOW, w!("STATIC"), w!("test"), WS_OVERLAPPEDWINDOW, 0, 0, 400, 300, None, None, None, None)
+        }.unwrap();
+        let window = hwnd.0 as isize;
+        let style = || unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 };
+        let placement = || {
+            let mut place = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+            unsafe { GetWindowPlacement(hwnd, &mut place) }.unwrap();
+            (place.rcNormalPosition, place.flags)
+        };
+        show_minimized(window, true);
+        let before = (style(), placement());
+        set_taskbar_button(window, false);
+        let tray = style();
+        let minimized = unsafe { IsWindowVisible(hwnd).as_bool() && IsIconic(hwnd).as_bool() };
+        set_taskbar_button(window, true);
+        let after = (style(), placement());
+        let _ = unsafe { DestroyWindow(hwnd) };
+        assert!(minimized, "eframe must still handle hotkeys and tray clicks");
+        assert_eq!(tray, (before.0 & !WS_EX_APPWINDOW.0) | WS_EX_TOOLWINDOW.0);
+        assert_eq!(after, before);
+    }
 
     #[test]
     fn an_installer_that_closes_the_window_is_told_from_signing_out() {
