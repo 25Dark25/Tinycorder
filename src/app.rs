@@ -2585,8 +2585,8 @@ impl App {
             mic.shared.set_denoise(self.config.mic_denoise);
         }
         self.apply_capture_visibility();
-        // A recording keeps its preview rate until it stops.
-        if old.preview_fps != self.config.preview_fps {
+        // A recording keeps its preview rate until it stops. macOS asks what to leave out at the start.
+        if old.preview_fps != self.config.preview_fps || (cfg!(target_os = "macos") && old.hide_from_capture != self.config.hide_from_capture) {
             let ctx = self.ctx.clone();
             self.restart_preview(&ctx);
         }
@@ -2692,6 +2692,8 @@ impl App {
         if let Some(window) = self.native_window {
             crate::platform::sys::exclude_from_capture(window, self.config.hide_from_capture);
         }
+        #[cfg(target_os = "macos")]
+        crate::platform::capture::hide_tinycorder(self.config.hide_from_capture);
     }
 
     // ------------------------------------------------------------------ main window
@@ -4034,7 +4036,7 @@ fn settings_page(ui: &mut egui::Ui, dialog: &mut SettingsDialog, system: &[Devic
                     setting_switch(ui, copy, tr!("Además de guardarlas", "Besides saving them"), &mut c.copy_screenshots);
                 }
                 // Wayland cannot keep a window out of screen captures.
-                if cfg!(windows) {
+                if !cfg!(target_os = "linux") {
                     setting_switch(ui, tr!("Ocultar Tinycorder de la captura de pantalla", "Hide Tinycorder from screen capture"), "", &mut c.hide_from_capture);
                 }
                 let cost = tr!("Más FPS gastan más CPU. La grabación no cambia.", "More FPS use more CPU. The recording does not change.");
