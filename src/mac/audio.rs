@@ -328,7 +328,7 @@ fn service_restarts() -> u64 {
 /// desktop audio: one that has just started may not be there yet.
 fn filter_for(kind: InputKind, shared: &InputShared) -> Result<(Retained<SCContentFilter>, bool), String> {
     // An application without a window on screen plays on.
-    let content = sck::content(false, || shared.stopped())?;
+    let content = sck::content(|| shared.stopped())?;
     let display = unsafe { content.0.displays() }.firstObject().ok_or_else(|| tr!("no hay ninguna pantalla", "there is no display").to_owned())?;
     let app = |pid: u32| unsafe { content.0.applications() }.iter().find(|a| unsafe { a.processID() } as u32 == pid);
     let mut listed = true;

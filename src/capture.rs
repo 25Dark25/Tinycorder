@@ -14,7 +14,7 @@ pub use crate::platform::capture::{ask_again, choice_cancelled, choice_remembere
 #[cfg(target_os = "macos")]
 pub use crate::platform::capture::audio_app;
 #[cfg(target_os = "macos")]
-pub use crate::platform::capture::{listed_audio_apps, listed_sources, listing, set_listing_repaint};
+pub use crate::platform::capture::{listed_audio_apps, listed_sources, listing, set_listing_repaint, shown_when_listed};
 
 /// The process of the application called `exe`, if it has a window.
 #[cfg(not(target_os = "macos"))]
