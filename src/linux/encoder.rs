@@ -23,7 +23,7 @@ use super::camera::Gate;
 use crate::audio::{CHANNELS, SAMPLE_RATE};
 use crate::camera::{self, PixelRect, Place};
 use crate::i18n::tr;
-use crate::media::{self, Audio, Clock, Muxer, Packet};
+use crate::media::{self, Audio, Clock, Muxer, Packet, TICKS_PER_SECOND};
 
 pub type Outputs = media::Outputs<Mp4>;
 pub type PendingFile = media::PendingFile<Mp4>;
@@ -251,7 +251,7 @@ impl Encoder {
         };
         let h264_element = by_name::<gst::Element>(&video, "enc")?;
 
-        let aac = if s.audio_tracks > 0 { aac_encoder()? } else { String::new() };
+        let (aac, lead) = if s.audio_tracks > 0 { aac_encoder()? } else { Default::default() };
         let audio = (0..s.audio_tracks)
             .map(|_| {
                 let pipeline = launch(&format!(
@@ -340,12 +340,15 @@ impl Encoder {
         for (track, a) in (0..).zip(&audio) {
             let sink = by_name::<gst_app::AppSink>(&a.pipeline, "sink")?;
             let out = inner.output.clone();
+            let mut packets = 0;
             sink.set_callbacks(
                 gst_app::AppSinkCallbacks::builder()
                     .new_sample(move |sink| {
                         let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
+                        let (time, end) = (aac_time(packets, lead), aac_time(packets + 1, lead));
+                        packets += 1;
                         if let Some(packet) = to_packet(&sample) {
-                            out.lock().unwrap().audio(vec![Packet { key: true, track, ..packet }]);
+                            out.lock().unwrap().audio(vec![Packet { key: true, track, time, duration: end - time, ..packet }]);
                         }
                         Ok(gst::FlowSuccess::Ok)
                     })
@@ -1174,13 +1177,25 @@ fn finishes(pipeline: &gst::Pipeline) -> Result<(), String> {
     }
 }
 
-/// The first available AAC encoder, as a launch fragment (192 kbit/s).
-fn aac_encoder() -> Result<String, String> {
-    ["fdkaacenc", "avenc_aac", "voaacenc"]
+/// AAC encoders, the best first, each with its lead: the samples it puts before the sound it is given.
+/// GStreamer does not say it.
+const AAC_ENCODERS: [(&str, i64); 3] = [("fdkaacenc", 2048), ("avenc_aac", 1024), ("voaacenc", 1600)];
+
+/// The first available AAC encoder, as a launch fragment (192 kbit/s), and its lead.
+fn aac_encoder() -> Result<(String, i64), String> {
+    AAC_ENCODERS
         .into_iter()
-        .find(|factory| gst::ElementFactory::find(factory).is_some())
-        .map(|factory| format!("{factory} bitrate=192000"))
+        .find(|(factory, _)| gst::ElementFactory::find(factory).is_some())
+        .map(|(factory, lead)| (format!("{factory} bitrate=192000"), lead))
         .ok_or_else(|| tr!("no hay ningún codificador AAC de GStreamer instalado", "no GStreamer AAC encoder is installed").to_owned())
+}
+
+/// When packet `n` of an AAC encoder with that lead starts (100 ns units). Counted, not taken from
+/// GStreamer: it times the packets as if there were no lead, but its development version (1.29)
+/// already takes `fdkaacenc`'s off itself.
+fn aac_time(n: i64, lead: i64) -> i64 {
+    let (samples, rate) = (n * 1024 - lead, i64::from(SAMPLE_RATE));
+    samples.div_euclid(rate) * TICKS_PER_SECOND + samples.rem_euclid(rate) * TICKS_PER_SECOND / rate
 }
 
 /// AAC-LC, 48 kHz stereo, raw: `codec_data` is the AudioSpecificConfig for exactly that, so the
@@ -1275,8 +1290,9 @@ impl Muxer for Mp4 {
         let audio_branch: String = (0..tracks).map(|i| format!(" appsrc name=a{i} format=time ! aacparse ! queue ! mux.")).collect();
         let pipeline = launch(&format!(
             "appsrc name=v format=time ! h264parse ! queue \
-             ! mp4mux name=mux fragment-duration=500 \
-             ! filesink name=file buffer-mode=unbuffered {audio_branch}"
+             ! mp4mux name=mux fragment-duration=500 movie-timescale={scale} \
+             ! filesink name=file buffer-mode=unbuffered {audio_branch}",
+            scale = crate::mp4::CUT_SOUND_TIMESCALE,
         ))?;
         let video_src = by_name::<gst_app::AppSrc>(&pipeline, "v")?;
         video_src.set_caps(Some(video));
@@ -1307,16 +1323,21 @@ impl Muxer for Mp4 {
         drop(failed);
         let time = packet.time - self.start;
         let src = if video { &self.video } else { self.audio.get(usize::from(packet.track)).ok_or("no audio stream")? };
-        if time < 0 {
+        // The sound packet that is playing at the start is kept, and given only the time it has from
+        // there on: mp4mux starts every track at 0, whatever its first time. `mp4::convert` goes by
+        // that, in files with this timescale, to have players skip the rest of it.
+        if time < 0 && (video || time + packet.duration <= 0) {
             return Ok(());
         }
+        let duration = (packet.duration + time.min(0)).max(0);
+        let time = time.max(0);
         let mut buffer = gst::Buffer::from_slice(packet.data.clone());
         {
             let buffer = buffer.get_mut().expect("new buffer");
             let at = gst::ClockTime::from_nseconds(time as u64 * NS_PER_TICK);
             buffer.set_pts(at);
             buffer.set_dts(at);
-            buffer.set_duration(gst::ClockTime::from_nseconds(packet.duration.max(0) as u64 * NS_PER_TICK));
+            buffer.set_duration(gst::ClockTime::from_nseconds(duration as u64 * NS_PER_TICK));
             if !packet.key {
                 buffer.set_flags(gst::BufferFlags::DELTA_UNIT);
             }
@@ -1576,6 +1597,67 @@ mod tests {
     }
 
     #[test]
+    fn sound_packets_are_timed_by_what_they_hold() {
+        // 2048 samples come before the sound: the third packet has its start.
+        assert_eq!([0, 1, 2, 3].map(|n| aac_time(n, 2048)), [-426_667, -213_334, 0, 213_333]);
+        assert_eq!(aac_time(0, 1600), -333_334);
+        // A hundred days.
+        assert_eq!(aac_time(100 * 24 * 3600 * 48_000 / 1024 + 1, 1024), 100 * 24 * 3600 * TICKS_PER_SECOND);
+    }
+
+    /// What comes out of `elements` for `input`, buffer by buffer.
+    fn through(caps: &gst::Caps, elements: &str, input: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+        let pipeline = launch(&format!("appsrc name=src format=time ! {elements} ! appsink name=sink sync=false")).unwrap();
+        let src = by_name::<gst_app::AppSrc>(&pipeline, "src").unwrap();
+        let sink = by_name::<gst_app::AppSink>(&pipeline, "sink").unwrap();
+        src.set_caps(Some(caps));
+        play(&pipeline).unwrap();
+        for (n, data) in input.into_iter().enumerate() {
+            let mut buffer = gst::Buffer::from_slice(data);
+            buffer.get_mut().unwrap().set_pts(gst::ClockTime::from_nseconds(audio_ns(n as u64 * 1024)));
+            src.push_buffer(buffer).unwrap();
+        }
+        src.end_of_stream().unwrap();
+        let samples = std::iter::from_fn(|| sink.pull_sample().ok());
+        let output = samples.map(|s| s.buffer().unwrap().map_readable().unwrap().to_vec()).collect();
+        assert_eq!(posted_error(&pipeline), None, "{elements}");
+        let _ = pipeline.set_state(gst::State::Null);
+        output
+    }
+
+    #[test]
+    fn the_lead_of_every_installed_aac_encoder_is_known() {
+        gst::init().unwrap();
+        if ["avdec_aac", "aacparse"].iter().any(|f| gst::ElementFactory::find(f).is_none()) {
+            return;
+        }
+        // Noise, always the same, after 10000 samples of silence.
+        let mut seed = 1u32;
+        let mut noise = || {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (seed >> 16) as i32 % 20_000 - 10_000
+        };
+        let given: Vec<i32> = (0..20 * 1024).map(|n| if n < 10_000 { 0 } else { noise() }).collect();
+        let packets: Vec<Vec<u8>> =
+            given.chunks(1024).map(|packet| packet.iter().flat_map(|&s| [s as i16; CHANNELS]).flat_map(i16::to_le_bytes).collect()).collect();
+        let pcm = gst::Caps::builder("audio/x-raw")
+            .field("format", "S16LE")
+            .field("layout", "interleaved")
+            .field("rate", SAMPLE_RATE as i32)
+            .field("channels", CHANNELS as i32)
+            .build();
+        for (factory, lead) in AAC_ENCODERS.into_iter().filter(|(f, _)| gst::ElementFactory::find(f).is_some()) {
+            let raw = "aacparse ! audio/mpeg,mpegversion=4,stream-format=raw";
+            let aac = through(&pcm, &format!("audioconvert ! {factory} bitrate=192000 ! {raw}"), packets.clone());
+            let sound = through(&aac_caps(), "avdec_aac ! audioconvert ! audio/x-raw,format=S16LE,layout=interleaved", aac).concat();
+            let got: Vec<i32> = sound.chunks(CHANNELS * 2).map(|s| i32::from(i16::from_le_bytes([s[0], s[1]]))).collect();
+            assert!(got.len() >= given.len(), "{factory}: {} samples of {}", got.len(), given.len());
+            let alike = |late: usize| (10_000..14_000).map(|n| i64::from(given[n] * got[n + late] / 256)).sum::<i64>();
+            assert_eq!((0..4096).max_by_key(|&late| alike(late)), Some(lead as usize), "{factory}");
+        }
+    }
+
+    #[test]
     fn aac_codec_data_describes_lc_48k_stereo() {
         gst::init().unwrap();
         let caps = aac_caps();
@@ -1801,6 +1883,53 @@ mod tests {
     fn the_webcam_is_placed_at_the_recordings_size() {
         assert_eq!(scale_rect((1600, 900, 320, 180), (1920, 1080), (1280, 720)), (1066, 600, 213, 120));
         assert_eq!(scale_rect((10, 10, 20, 20), (100, 100), (100, 100)), (10, 10, 20, 20));
+    }
+
+    #[test]
+    fn sound_starts_with_the_packet_playing_at_the_first_picture() {
+        gst::init().unwrap();
+        if ["mp4mux", "h264parse", "aacparse"].iter().any(|f| gst::ElementFactory::find(f).is_none()) {
+            return;
+        }
+        let path = std::env::temp_dir().join(format!("tinycorder-sound-start-{}.mp4", std::process::id()));
+        let samples = |n: i64| n * TICKS_PER_SECOND / i64::from(SAMPLE_RATE);
+        // When the first packet given starts, in samples from the first picture; how many of the four
+        // are kept, and how much of the first one is skipped.
+        for (first, kept, skipped) in [(0, 4, 0), (-600, 4, 600), (-1024, 3, 0), (-1624, 3, 600)] {
+            let audio = Audio { format: aac_caps(), tracks: 1 };
+            let start = 5 * TICKS_PER_SECOND;
+            let mp4 = Mp4::create(&path, &h264_caps(), Some(&audio), start).unwrap();
+            for n in 0..3 {
+                let time = start + n * TICKS_PER_SECOND / 30;
+                mp4.write(true, &Packet { data: [0, 0, 0, 2, 0x65, 0x88][..].into(), time, duration: 333_333, key: true, track: 0 }).unwrap();
+            }
+            for n in 0..4 {
+                let time = start + samples(first + n * 1024);
+                mp4.write(false, &Packet { data: [0x21; 40][..].into(), time, duration: 213_333, key: true, track: 0 }).unwrap();
+            }
+            mp4.finish().unwrap();
+            let file = std::fs::read(&path).unwrap();
+            let body = |kind: &[u8]| &file[file.windows(4).rposition(|w| w == kind).unwrap() + 4..];
+            let u32_at = |body: &[u8], at: usize| u32::from_be_bytes(body[at..at + 4].try_into().unwrap());
+            assert_eq!(u32_at(body(b"elst"), 24), skipped, "from {first}");
+            // The sound's durations, the last `stts` in the file: one run of whole packets.
+            let stts = body(b"stts");
+            assert_eq!([4, 8, 12].map(|at| u32_at(stts, at)), [1, kept, 1024], "from {first}");
+            std::fs::remove_file(&path).unwrap();
+        }
+    }
+
+    fn h264_caps() -> gst::Caps {
+        // Baseline, 320x240.
+        let avcc = [1, 66, 192, 30, 255, 225, 0, 8, 103, 66, 192, 30, 217, 1, 65, 251, 1, 0, 4, 104, 203, 131, 203];
+        gst::Caps::builder("video/x-h264")
+            .field("stream-format", "avc")
+            .field("alignment", "au")
+            .field("width", 320i32)
+            .field("height", 240i32)
+            .field("framerate", gst::Fraction::new(30, 1))
+            .field("codec_data", gst::Buffer::from_slice(avcc))
+            .build()
     }
 
     /// Real H.264 from an installed encoder; where there is none (CI), there is nothing to test.
