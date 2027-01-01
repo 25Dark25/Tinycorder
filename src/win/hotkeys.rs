@@ -24,6 +24,13 @@ use windows::core::w;
 
 use crate::hotkeys::Binding;
 
+/// With Num Lock off Windows reports navigation keys instead.
+pub fn keypad_pressed(digit: u8) -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_NUMPAD0, VK_0};
+    let down = |base: VIRTUAL_KEY| unsafe { GetKeyState(i32::from(base.0) + i32::from(digit)) < 0 };
+    down(VK_NUMPAD0) && !down(VK_0)
+}
+
 /// Whether `key` can be part of a global hotkey.
 pub fn supports(key: Key) -> bool {
     code(key).is_some()
@@ -329,7 +336,7 @@ fn read_key(input: LPARAM) -> Option<(u16, u16)> {
 /// Parses "Ctrl+Alt+R" into a hotkey that can be registered.
 fn parse(text: &str) -> Option<HotKey> {
     let mut parts: Vec<&str> = text.split('+').collect();
-    let key = Key::from_name(parts.pop()?)?;
+    let name = parts.pop()?;
     let mut mods = hotkey::Modifiers::empty();
     for part in parts {
         mods |= match part {
@@ -339,7 +346,8 @@ fn parse(text: &str) -> Option<HotKey> {
             _ => return None,
         };
     }
-    Some(HotKey::new((!mods.is_empty()).then_some(mods), code(key)?))
+    let key = crate::hotkeys::keypad_code(name).or_else(|| code(Key::from_name(name)?))?;
+    Some(HotKey::new((!mods.is_empty()).then_some(mods), key))
 }
 
 fn code(key: Key) -> Option<Code> {
@@ -447,6 +455,17 @@ impl GlobalHotkeys {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keypad_digits_register_separately() {
+        let mods = Some(hotkey::Modifiers::CONTROL | hotkey::Modifiers::ALT);
+        for digit in 0..=9 {
+            let name = format!("Numpad{digit}");
+            assert_eq!(parse(&format!("Ctrl+Alt+{name}")), Some(HotKey::new(mods, name.parse().unwrap())));
+        }
+        assert_eq!(parse("Ctrl+Alt+5"), Some(HotKey::new(mods, Code::Digit5)));
+        assert_eq!(parse("Ctrl+Alt+Numpad10"), None);
+    }
 
     #[test]
     #[ignore = "presses Left Shift and F24, run by hand: cargo test another_key_held_down_is_seen -- --ignored"]
