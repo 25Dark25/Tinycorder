@@ -663,11 +663,16 @@ fn filter_for(source: SourceId, stop: &AtomicBool) -> Result<(Objc<SCContentFilt
     Ok((Objc(filter), size))
 }
 
+/// How long after macOS refused another size for the preview it is asked again.
+const RESIZE_AGAIN: Duration = Duration::from_secs(5);
+
 /// Captures until asked to stop or the stream stops by itself.
 fn run(opts: SessionOptions, shared: &Arc<Shared>, stop: &AtomicBool) -> Result<(), String> {
     // Kept from sleeping, which would end the capture, until this returns.
     let _awake = opts.record.is_some().then(Awake::new);
     let mut configured = shape(opts.source);
+    // When macOS last refused another size.
+    let mut refused: Option<Instant> = None;
     let (filter, size) = filter_for(opts.source, stop)?;
     // Stopped while macOS was asked.
     if stop.load(Ordering::Acquire) {
@@ -752,15 +757,22 @@ fn run(opts: SessionOptions, shared: &Arc<Shared>, stop: &AtomicBool) -> Result<
         // recording keeps its own.
         if !recording {
             let now = shape(opts.source);
-            // Once it no longer changes: not at each step of a window being resized.
-            if now.is_some() && now == seen && now != configured {
-                configured = now;
-                if let Ok((_, size)) = filter_for(opts.source, stop) {
+            if now != seen {
+                refused = None;
+            }
+            // Once it no longer changes: not at each step of a window being resized. Refused, it is
+            // tried again after a while, or the preview would keep the former size for good.
+            if now.is_some() && now == seen && now != configured && refused.is_none_or(|at| at.elapsed() >= RESIZE_AGAIN) {
+                let resized = filter_for(opts.source, stop).and_then(|(_, size)| {
                     unsafe {
                         config.setWidth(size.0 as usize);
                         config.setHeight(size.1 as usize);
                     }
-                    let _ = stream.update(&config, || stop.load(Ordering::Acquire));
+                    stream.update(&config, || stop.load(Ordering::Acquire))
+                });
+                match resized {
+                    Ok(()) => (configured, refused) = (now, None),
+                    Err(_) => refused = Some(Instant::now()),
                 }
             }
             seen = now;
