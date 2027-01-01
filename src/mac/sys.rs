@@ -5,6 +5,9 @@ use std::process::Command;
 use std::sync::{Arc, OnceLock};
 
 use eframe::egui::epaint::text::Blob;
+use objc2::{MainThreadMarker, MainThreadOnly, sel};
+use objc2_app_kit::{NSApplication, NSMenu, NSMenuItem};
+use objc2_foundation::NSString;
 use objc2_service_management::{SMAppService, SMAppServiceStatus};
 
 use crate::app::NameFont;
@@ -84,6 +87,46 @@ pub fn system_language() -> Language {
 
 fn first_supported(preferred: impl IntoIterator<Item = String>) -> Language {
     preferred.into_iter().find_map(|l| Language::from_supported_locale(&l)).unwrap_or(Language::English)
+}
+
+/// Gives the menu bar an Edit menu in the current language, in place of the one it had. The
+/// system's file panels take Cmd+C, V, X, A and Z from there, so without one they did nothing in
+/// them. In Tinycorder's window its items are grey, and macOS passes the keys on to the window.
+pub fn set_edit_menu() {
+    /// Tells the menu's item in the bar from the others, which have 0.
+    const EDIT: isize = 1;
+    // Tests have neither.
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    let Some(bar) = NSApplication::sharedApplication(mtm).mainMenu() else { return };
+    let title = NSString::from_str(tr!("Edición", "Edit"));
+    let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &title);
+    let items = [
+        // macOS writes its own words over these two, so far in English whatever the language.
+        (tr!("Deshacer", "Undo"), sel!(undo:), "z"),
+        (tr!("Rehacer", "Redo"), sel!(redo:), "Z"),
+        ("", sel!(cut:), ""),
+        (tr!("Cortar", "Cut"), sel!(cut:), "x"),
+        (tr!("Copiar", "Copy"), sel!(copy:), "c"),
+        (tr!("Pegar", "Paste"), sel!(paste:), "v"),
+        (tr!("Seleccionar todo", "Select All"), sel!(selectAll:), "a"),
+    ];
+    for (name, action, key) in items {
+        if name.is_empty() {
+            menu.addItem(&NSMenuItem::separatorItem(mtm));
+            continue;
+        }
+        let (name, key) = (NSString::from_str(name), NSString::from_str(key));
+        // Sent to whatever has the focus; one that does not know it leaves the item grey.
+        let item = unsafe { NSMenuItem::initWithTitle_action_keyEquivalent(NSMenuItem::alloc(mtm), &name, Some(action), &key) };
+        menu.addItem(&item);
+    }
+    let item = NSMenuItem::new(mtm);
+    item.setTag(EDIT);
+    item.setSubmenu(Some(&menu));
+    if let Some(former) = bar.itemWithTag(EDIT) {
+        bar.removeItem(&former);
+    }
+    bar.addItem(&item);
 }
 
 /// The interface keeps its bundled font.

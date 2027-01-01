@@ -65,8 +65,8 @@ epaint_default_fonts = { version = "0.38.0", features = ["monochrome_emoji_fonts
 global-hotkey = "0.11.0"
 libc = "0.2"
 objc2 = "0.6.5"
-# Already used by the window (winit): key presses, the applications that are running and which windows are shown.
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "libc", "block2", "NSApplication", "NSEvent", "NSResponder", "NSRunningApplication", "NSWindow", "NSWorkspace"] }
+# Already used by the window (winit): key presses, the applications that are running, which windows are shown, and the menu bar.
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "libc", "block2", "NSApplication", "NSEvent", "NSMenu", "NSMenuItem", "NSResponder", "NSRunningApplication", "NSWindow", "NSWorkspace"] }
 objc2-audio-toolbox = "0.3.2"
 objc2-av-foundation = { version = "0.3.2", features = ["objc2-core-media"] }
 objc2-core-audio = "0.3.2"

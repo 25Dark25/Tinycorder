@@ -5669,6 +5669,8 @@ fn apply_language(
     ctx.set_fonts(fonts);
     ctx.set_font_providers(name_providers(crate::platform::sys::name_fonts()));
     i18n::set(if found { language } else { Language::English });
+    #[cfg(target_os = "macos")]
+    crate::platform::sys::set_edit_menu();
     (!found).then(|| format!("No font with {} characters was found, so Tinycorder shows in English.", language.english_name()))
 }
 
