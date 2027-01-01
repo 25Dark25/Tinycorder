@@ -2320,6 +2320,22 @@ impl App {
                 Err(e) => Updating::Failed(tr!("No se pudo descargar la actualización: {}", "Could not download the update: {}", e)),
             };
         }
+        // Keep it minimized so eframe handles hotkeys and tray clicks. Do this before Show:
+        // until the next frame the window still reads as minimized and would go back to the tray.
+        let minimized = ctx.input(|i| i.viewport().minimized);
+        // If creating the tray icon failed, the taskbar must still offer a way back.
+        let to_tray = (self.config.minimize_to_tray || self.closed_to_tray) && self.tray.is_some();
+        if to_tray && !self.hidden && minimized == Some(true) {
+            self.set_taskbar_button(false);
+            self.hidden = true;
+        } else if self.hidden && (!to_tray || minimized == Some(false)) {
+            // Restored some other way, or no longer minimizing to the tray.
+            self.set_taskbar_button(true);
+            self.hidden = false;
+        }
+        if minimized == Some(false) {
+            self.closed_to_tray = false;
+        }
         let commands: Vec<TrayCommand> = self.tray_commands.lock().unwrap().drain(..).collect();
         for command in commands {
             match command {
@@ -2354,22 +2370,6 @@ impl App {
                 self.screen = screen;
                 self.apply_capture_visibility();
             }
-        }
-        // Minimize to tray: the window stays minimized (a hidden window would stop eframe from
-        // handling hotkeys and tray clicks) and only loses its taskbar button.
-        let minimized = ctx.input(|i| i.viewport().minimized);
-        // If creating the tray icon failed, the taskbar must still offer a way back.
-        let to_tray = (self.config.minimize_to_tray || self.closed_to_tray) && self.tray.is_some();
-        if to_tray && !self.hidden && minimized == Some(true) {
-            self.set_taskbar_button(false);
-            self.hidden = true;
-        } else if self.hidden && (!to_tray || minimized == Some(false)) {
-            // Restored some other way (e.g. Alt+Tab), or no longer minimizing to the tray.
-            self.set_taskbar_button(true);
-            self.hidden = false;
-        }
-        if minimized == Some(false) {
-            self.closed_to_tray = false;
         }
         let state = TrayState {
             recording: self.is_recording(),
