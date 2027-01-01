@@ -42,7 +42,7 @@ const HOLD: f32 = 0.05;
 const RELEASE: f32 = 0.2;
 /// How long an input that failed while recorded waits before it is opened again, and how long it
 /// must then have worked to count as back.
-const RETRY: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 5000 });
+pub(crate) const RETRY: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 5000 });
 const WORKING: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 1000 });
 /// How long the mixer reports limiting after it last happened, so the UI can show it.
 const LIMITING_HOLD: Duration = Duration::from_millis(1500);
@@ -56,6 +56,8 @@ pub enum InputKind {
     Microphone,
     /// The audio of one process (and its children), by process id.
     Application(u32),
+    /// That application while it is not running: silence, until `Input::switch`.
+    Awaited,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -78,13 +80,33 @@ pub struct InputShared {
     recorded: AtomicBool,
     buffer: Mutex<VecDeque<f32>>,
     failure: Mutex<Failure>,
-    /// What is captured now instead of what the capture was started for (see `Input::switch`).
-    #[cfg(target_os = "macos")]
-    switched: Mutex<Option<InputKind>>,
+    #[cfg(not(target_os = "linux"))]
+    switched: Mutex<Switch>,
+    /// Desktop audio still includes this application.
+    elsewhere: AtomicBool,
     /// Only used by the capture thread; kept while noise suppression is on.
     denoiser: Mutex<Option<Denoiser>>,
     /// Woken when the input starts to make sound, so a silent, idle UI can repaint rarely.
     repaint: Option<eframe::egui::Context>,
+}
+
+/// A desktop capture may need the new application's input, never the other way around.
+#[cfg(not(target_os = "linux"))]
+#[derive(Default)]
+struct Switch {
+    wanted: Option<InputKind>,
+    captured: Option<InputKind>,
+    app: Option<Arc<InputShared>>,
+}
+
+#[cfg(not(target_os = "linux"))]
+impl Switch {
+    /// Keep the application's track silent only while a live desktop stream includes it.
+    fn update(&self) {
+        if let Some(app) = &self.app {
+            app.elsewhere.store(self.captured.is_some() && self.captured != self.wanted, Ordering::Release);
+        }
+    }
 }
 
 /// Why an input failed, until it works again.
@@ -112,8 +134,9 @@ impl InputShared {
             recorded: AtomicBool::new(false),
             buffer: Mutex::new(VecDeque::with_capacity(MAX_BUFFERED)),
             failure: Mutex::default(),
-            #[cfg(target_os = "macos")]
+            #[cfg(not(target_os = "linux"))]
             switched: Mutex::default(),
+            elsewhere: AtomicBool::new(false),
             denoiser: Mutex::new(None),
             repaint,
         }
@@ -167,9 +190,31 @@ impl InputShared {
     }
 
     /// What to capture, by a capture started for `kind`.
-    #[cfg(target_os = "macos")]
+    #[cfg(not(target_os = "linux"))]
     pub(crate) fn wanted(&self, kind: InputKind) -> InputKind {
-        self.switched.lock().unwrap().unwrap_or(kind)
+        self.change(kind).unwrap_or(kind)
+    }
+
+    /// Report a successful switch, or the end of the stream, including a device restart.
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn capturing(&self, kind: Option<InputKind>) {
+        let mut switch = self.switched.lock().unwrap();
+        switch.captured = kind;
+        switch.update();
+    }
+
+    /// What to capture from now on instead of `captured`. Desktop audio leaves an application out once
+    /// its own input works, which is silent until then: if either does not open, its sound goes on in one.
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn change(&self, captured: InputKind) -> Option<InputKind> {
+        let switched = self.switched.lock().unwrap();
+        let wanted = switched.wanted.filter(|&kind| kind != captured)?;
+        if let (InputKind::SystemExcept(pid), Some(app)) = (wanted, &switched.app)
+            && app.switched.lock().unwrap().captured != Some(InputKind::Application(pid))
+        {
+            return None;
+        }
+        Some(wanted)
     }
 
     /// Whether the capture thread should stop.
@@ -184,6 +229,9 @@ impl InputShared {
         // branch, so the compiler can check several samples at once.
         for s in &mut samples {
             *s = if s.is_finite() { *s } else { 0.0 };
+        }
+        if self.elsewhere.load(Ordering::Acquire) {
+            samples.fill(0.0);
         }
         // Held until the samples are in the buffer, so that a mixer starting empties both at once.
         let mut denoiser = self.denoiser.lock().unwrap();
@@ -237,6 +285,9 @@ impl Input {
     /// Starts capturing from `device_id`, or the system default device when `None`. `repaint` is
     /// woken when the input goes from silence to sound.
     pub fn start(kind: InputKind, device_id: Option<String>, gain: f32, repaint: Option<eframe::egui::Context>) -> Self {
+        if kind == InputKind::Awaited {
+            return Self { kind, device: None, shared: Arc::new(InputShared::new(gain, repaint)), thread: None };
+        }
         let device = device_id.clone();
         Self::start_with(kind, device_id, gain, repaint, move |shared| {
             crate::platform::audio::capture(kind, device.as_deref(), shared).map_err(|e| e.to_string())
@@ -259,15 +310,22 @@ impl Input {
         Self { kind, device: device_id, shared, thread }
     }
 
-    /// Captures `kind` from now on, for the mixer that reads this input too. One the user stopped stays
-    /// stopped.
-    pub fn switch(&mut self, kind: InputKind) {
+    /// Captures `kind` from now on, for the mixer that reads this input too. Desktop audio, to leave out
+    /// what the input `app` has, does so once that works. One the user stopped stays stopped.
+    #[cfg_attr(target_os = "linux", allow(unused_variables))]
+    pub fn switch(&mut self, kind: InputKind, app: Option<&Input>) {
         self.kind = kind;
-        // A capture that runs goes on with it: opened again, it would miss more of the sound.
-        #[cfg(target_os = "macos")]
+        // A capture that runs goes on with it: opened again, it would miss more of the sound. On
+        // Windows only desktop audio's, which also tries again by itself after an error.
+        #[cfg(not(target_os = "linux"))]
         {
-            *self.shared.switched.lock().unwrap() = Some(kind);
-            if self.shared.error().is_none() {
+            let mut switch = self.shared.switched.lock().unwrap();
+            switch.wanted = Some(kind);
+            switch.app = app.map(|app| app.shared.clone());
+            switch.update();
+            drop(switch);
+            let goes_on = app.is_some() || cfg!(target_os = "macos") && self.thread.is_some() && self.shared.error().is_none();
+            if goes_on {
                 return;
             }
         }
@@ -725,10 +783,66 @@ mod tests {
         let mut input = Input::ended(InputKind::Application(1));
         let thread = |input: &Input| input.thread.as_ref().map(|t| t.thread().id());
         let before = thread(&input);
-        input.switch(InputKind::Application(2));
+        input.switch(InputKind::Application(2), None);
         assert_eq!(input.kind, InputKind::Application(2));
         assert_eq!(thread(&input), before, "captured again");
         assert!(input.shared.error().is_some(), "not said any more");
+    }
+
+    #[test]
+    fn an_application_that_is_not_running_has_a_silent_track() {
+        let app = Input::start(InputKind::Awaited, None, 1.0, None);
+        let other = Input::idle(InputKind::System);
+        let tracks: Arc<Mutex<[Vec<u8>; 3]>> = Arc::default();
+        let (ready, clock, sink) = (Arc::new(AtomicBool::new(true)), Arc::new(Clock::new()), tracks.clone());
+        let mixer = Mixer::start(vec![other.shared.clone(), app.shared.clone()], true, ready, clock, move |track, pcm| sink.lock().unwrap()[track as usize].extend(pcm));
+        // The mixer empties the inputs as it starts.
+        wait_for(|| !tracks.lock().unwrap()[2].is_empty());
+        other.shared.deliver(vec![0.5; 9600]);
+        wait_for(|| tracks.lock().unwrap()[2].len() >= 38_400);
+        drop(mixer);
+        let tracks = tracks.lock().unwrap();
+        assert!(tracks[1].len() >= 38_400 && tracks.iter().all(|track| track.len() == tracks[1].len()), "its track is not as long as the others");
+        assert!(tracks[0].iter().any(|&b| b != 0) && tracks[1].iter().all(|&b| b == 0));
+        assert!(app.shared.error().is_none(), "told as failed");
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn desktop_audio_has_the_application_until_its_own_input_works() {
+        let (mut system, app) = (Input::idle(InputKind::System), Input::idle(InputKind::Application(7)));
+        let heard = || {
+            app.shared.deliver(vec![0.5; 4]);
+            app.shared.stereo_peaks().0 > 0.0
+        };
+        let left_out = InputKind::SystemExcept(7);
+        assert_eq!(system.shared.change(InputKind::System), None);
+        system.shared.capturing(Some(InputKind::System));
+        system.switch(left_out, Some(&app));
+        assert!(!heard(), "heard twice before the first desktop poll");
+        // Its own input did not open, or not yet.
+        assert_eq!(system.shared.change(InputKind::System), None);
+        assert!(!heard(), "heard twice");
+        app.shared.capturing(Some(InputKind::Application(7)));
+        assert_eq!(system.shared.change(InputKind::System), Some(left_out));
+        thread::sleep(Duration::from_millis(250));
+        assert!(!heard(), "desktop audio has not changed");
+        system.shared.capturing(Some(left_out));
+        assert_eq!(system.shared.change(left_out), None);
+        assert!(heard(), "in neither");
+        // A different process starts. The old input is still live but cannot take its place.
+        let next = InputKind::SystemExcept(8);
+        system.switch(next, Some(&app));
+        assert_eq!(system.shared.change(left_out), None);
+        assert!(!heard(), "heard twice after a restart");
+        system.shared.capturing(None);
+        assert!(heard(), "desktop audio failed");
+        system.shared.capturing(Some(InputKind::System));
+        assert!(!heard(), "desktop audio came back");
+        app.shared.capturing(Some(InputKind::Application(8)));
+        assert_eq!(system.shared.change(InputKind::System), Some(next));
+        system.shared.capturing(Some(next));
+        assert!(heard());
     }
 
     #[test]

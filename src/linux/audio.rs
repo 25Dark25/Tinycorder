@@ -112,7 +112,7 @@ fn stream(
     kind: InputKind, device_id: Option<&str>, shared: &InputShared, defaults: Option<&mpsc::Receiver<String>>, tried: &mut Option<(String, String)>,
 ) -> Result<(), Box<dyn Error>> {
     let device = match (kind, device_id) {
-        (InputKind::Application(_) | InputKind::SystemExcept(_), _) => return Err(super::not_yet().into()),
+        (InputKind::Application(_) | InputKind::SystemExcept(_) | InputKind::Awaited, _) => return Err(super::not_yet().into()),
         (_, Some(id)) => Some(id.to_owned()),
         (InputKind::System, None) => Some("@DEFAULT_MONITOR@".to_owned()),
         (InputKind::Microphone, None) => None,
