@@ -46,7 +46,13 @@ impl KeyGrabs {
             let window = conn.generate_id()?;
             conn.create_window(0, window, root, 0, 0, 1, 1, 0, WindowClass::INPUT_ONLY, 0, &CreateWindowAux::new())?.check()?;
             let keys = Keys::read(&conn, &texts)?;
-            let grabbed: Vec<_> = keys.combinations.iter().map(|wanted| wanted.filter(|&wanted| grab(&conn, root, wanted, keys.locks))).collect();
+            let mut grabbed = Vec::with_capacity(texts.len());
+            for &wanted in &keys.combinations {
+                grabbed.push(match wanted {
+                    Some(combo) if grab(&conn, root, combo, keys.locks)? => Some(combo),
+                    _ => None,
+                });
+            }
             Ok((window, keys, grabbed))
         };
         let (window, keys, grabbed) = start().map_err(|e| e.to_string())?;
@@ -141,7 +147,23 @@ fn mixes(locks: u16) -> impl Iterator<Item = u16> {
 
 /// Grabs a combination whatever the locks are. False, with nothing of it kept, if another program
 /// has it.
-fn grab(conn: &RustConnection, root: Window, (code, mods): (u8, u16), locks: u16) -> bool {
+fn grab(conn: &RustConnection, root: Window, (code, mods): (u8, u16), locks: u16) -> Result<bool, ReplyError> {
+    // XGrabKey can succeed and take a shortcut already registered through XInput2 (Cinnamon).
+    // Ask XInput2 first. Only failed modifiers appear in its reply, so release every variant
+    // even on partial success. Queue the release before waiting for either reply.
+    let variants: Vec<_> = mixes(locks).map(|mix| u32::from(mods | mix)).collect();
+    let probe = conn.xinput_xi_passive_grab_device(
+        x11rb::CURRENT_TIME, root, x11rb::NONE, code.into(), xinput::Device::ALL_MASTER,
+        xinput::GrabType::KEYCODE, xinput::GrabMode22::ASYNC, GrabMode::ASYNC,
+        xinput::GrabOwner::NO_OWNER, &[XIEventMask::KEY_PRESS.into()], &variants,
+    )?;
+    let release = conn.xinput_xi_passive_ungrab_device(root, code.into(), xinput::Device::ALL_MASTER, xinput::GrabType::KEYCODE, &variants)?;
+    let conflicts = probe.reply()?.modifiers;
+    release.check()?;
+    if !conflicts.is_empty() {
+        return Ok(false);
+    }
+
     // All asked at once, for one answer to wait for.
     let asked: Vec<_> = mixes(locks).map(|mix| grab_key(conn, root, code, mods | mix)).collect();
     let all = asked.into_iter().all(|asked| asked.is_ok_and(|asked| asked.check().is_ok()));
@@ -150,7 +172,7 @@ fn grab(conn: &RustConnection, root: Window, (code, mods): (u8, u16), locks: u16
             let _ = conn.ungrab_key(code, root, (mods | mix).into());
         }
     }
-    all
+    Ok(all)
 }
 
 /// From its press on, the keyboard waits for `listen`: whatever is pressed next is not lost.
@@ -169,6 +191,8 @@ fn listen(conn: &RustConnection, root: Window, keys: &Keys, grabbed: &[Option<(u
         let mask = xinput::EventMask { deviceid: xinput::Device::ALL_MASTER.into(), mask: vec![releases] };
         conn.xinput_xi_select_events(root, &[mask]).map(drop)
     };
+    // Leave configured combinations alone: already grabbed, or another program's.
+    let temporary = |code| (0..=0xff).filter(move |mods| !keys.combinations.contains(&Some((code, mods & !keys.locks))));
     // The keys held, and the combination each was pressed in.
     let mut held: Vec<(u8, usize)> = Vec::new();
     let mut moved = false;
@@ -188,7 +212,7 @@ fn listen(conn: &RustConnection, root: Window, keys: &Keys, grabbed: &[Option<(u
                     held.push((key.detail, index));
                     // It repeats with the modifiers of that moment: if Ctrl was let go first, it
                     // would type in the window in front. So until it is let go it is grabbed with any.
-                    for mods in 0..=0xff {
+                    for mods in temporary(key.detail) {
                         grab_key(conn, root, key.detail, mods)?;
                     }
                 } else {
@@ -200,7 +224,7 @@ fn listen(conn: &RustConnection, root: Window, keys: &Keys, grabbed: &[Option<(u
                 if let Some(i) = held.iter().position(|(code, _)| u32::from(*code) == key.detail) {
                     let (code, index) = held.remove(i);
                     report(Report::Key(index, false));
-                    for mods in (0..=0xff).filter(|mods| !grabbed.contains(&Some((code, mods & !keys.locks)))) {
+                    for mods in temporary(code) {
                         conn.ungrab_key(code, root, mods.into())?;
                     }
                     if held.is_empty() {
@@ -253,6 +277,7 @@ mod tests {
     const NUM: u8 = 77;
     const SCROLL: u8 = 78;
     const R: u8 = 27;
+    const T: u8 = 28;
     const O: u8 = 32;
     const W: u8 = 25;
     const F9: u8 = 75;
@@ -435,6 +460,41 @@ mod tests {
         desk.conn.kill_client(*windows.iter().find(|w| **w != desk.window).unwrap()).unwrap().check().unwrap();
         desk.until("nothing said that they ended", |hotkeys| hotkeys.take_error().is_some());
         assert!(desk.hotkeys.bind(&desk.bindings).is_empty(), "nor do they come back");
+    }
+
+    #[test]
+    fn xinput_shortcuts_stay_with_the_desktop() {
+        let Some(mut desk) = Desk::new("xinput_shortcuts_stay_with_the_desktop", &[], &["Ctrl+Alt+T", "Ctrl+Shift+T"]) else { return };
+        desk.hotkeys.unbind();
+        desk.conn.xinput_xi_query_version(2, 2).unwrap().reply().unwrap();
+        let devices = desk.conn.xinput_xi_query_device(xinput::Device::ALL_MASTER).unwrap().reply().unwrap();
+        let keyboard = devices.infos.iter().find(|d| d.type_ == xinput::DeviceType::MASTER_KEYBOARD).unwrap().deviceid;
+        let mods = u32::from(ModMask::CONTROL | ModMask::M1);
+        // The desktop owns just one variant. Tinycorder must leave the entire shortcut free.
+        let reserve = |mask| {
+            let reply = desk.conn.xinput_xi_passive_grab_device(
+                x11rb::CURRENT_TIME, desk.root, x11rb::NONE, T.into(), keyboard,
+                xinput::GrabType::KEYCODE, xinput::GrabMode22::ASYNC, GrabMode::ASYNC,
+                xinput::GrabOwner::NO_OWNER, &[XIEventMask::KEY_PRESS.into()], &[mask],
+            ).unwrap().reply().unwrap();
+            assert!(reply.modifiers.is_empty());
+        };
+        reserve(mods);
+        assert_eq!(desk.hotkeys.bind(&desk.bindings), ["Ctrl+Alt+T"]);
+        let caps = mods | u32::from(ModMask::LOCK);
+        reserve(caps); // No successful part of the probe was left behind.
+        desk.tap(&[CTRL, SHIFT, T]);
+        desk.tap(&[CTRL, ALT, T]);
+        desk.tap(&[CAPS]);
+        desk.tap(&[CTRL, ALT, T]);
+        assert_eq!(desk.reported(), [(1, true), (1, false)]);
+        let events = std::iter::from_fn(|| desk.conn.poll_for_event().unwrap());
+        assert_eq!(events.filter(|e| matches!(e, Event::XinputKeyPress(k) if k.detail == u32::from(T))).count(), 2);
+
+        desk.conn.xinput_xi_passive_ungrab_device(desk.root, T.into(), keyboard, xinput::GrabType::KEYCODE, &[mods, caps]).unwrap().check().unwrap();
+        assert!(desk.hotkeys.bind(&desk.bindings).is_empty());
+        desk.tap(&[CTRL, ALT, T]);
+        assert_eq!(desk.reported(), [(0, true), (0, false)]);
     }
 
     #[test]
