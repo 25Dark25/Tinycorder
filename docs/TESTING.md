@@ -48,6 +48,22 @@ These are skipped by default, as they need a graphics card, the network or the k
 Capture and encoding need a GPU and a desktop session, which CI runners do not have, so they were
 checked on real machines. What was checked, and what was not:
 
+2027-01-01, release builds of `main` before and after #684 to #689 together, Windows 11, with real keys and
+mouse. Times of the sound read with Media Foundation:
+
+| | Before | After |
+|---|---|---|
+| Alt+Tab and the taskbar with Tinycorder minimized to the tray | In both | In neither; a hotkey and a second start still work |
+| *Ctrl+Alt+R* with Settings open | Not tried | Starts and stops a recording, with *OK* off meanwhile |
+| The same typed into a waiting hotkey field | Not tried | Goes into the field and starts nothing; pressed again, it records |
+| A player without a window opened 3 s into a recording, with *Separate audio tracks* | One track, with its sound | In desktop audio for 0.74 s, 70 ms of silence, then only on its own track |
+| Recording while the chosen application is not open | | About 11 million cycles a second more, 0.4 % of a core |
+| `tinycorder.exe` | 8,646,656 bytes | 8,660,480 bytes |
+
+Linux Mint 22.3 Cinnamon (X11) in a virtual machine, a debug build of the same: a recording with a pause and one
+killed and repaired have a whole index and sound track. How late the sound is was not measured again there; #684
+says how it was. Not verified here: macOS and Windows 10.
+
 2027-01-01, release builds of `main` before and after #659, #660, #661 and #663, Windows 11, Intel UHD with
 Quick Sync. A window that flashes and beeps each second was recorded; times read with Media Foundation:
 

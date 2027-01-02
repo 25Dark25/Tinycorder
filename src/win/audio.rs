@@ -5,17 +5,17 @@ use std::error::Error;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use wasapi::{AudioClient, DeviceEnumerator, Direction, SampleType, StreamMode, WaveFormat};
+use wasapi::{AudioCaptureClient, AudioClient, DeviceEnumerator, Direction, Handle, SampleType, StreamMode, WaveFormat};
 use windows::Win32::Foundation::E_ACCESSDENIED;
 use windows::core::HRESULT;
 
-use crate::audio::{CHANNELS, Device, InputKind, InputShared, SAMPLE_RATE};
+use crate::audio::{CHANNELS, Device, InputKind, InputShared, RETRY, SAMPLE_RATE};
 use crate::i18n::tr;
 
 fn direction(kind: InputKind) -> Direction {
     match kind {
         // Loopback capture opens the render (output) endpoint.
-        InputKind::System | InputKind::SystemExcept(_) | InputKind::Application(_) => Direction::Render,
+        InputKind::System | InputKind::SystemExcept(_) | InputKind::Application(_) | InputKind::Awaited => Direction::Render,
         InputKind::Microphone => Direction::Capture,
     }
 }
@@ -31,6 +31,38 @@ pub fn list_devices(kind: InputKind) -> Vec<Device> {
     };
     // COM is initialized per thread; keep it off the UI thread.
     thread::spawn(move || list().map_err(|e| e.to_string())).join().ok().and_then(Result::ok).unwrap_or_default()
+}
+
+/// Processes with a running playback stream, including applications with no window.
+/// Look on every output: process loopback is not tied to the default device.
+pub(super) fn playing_processes() -> thread::JoinHandle<Vec<u32>> {
+    fn list() -> Option<Vec<u32>> {
+        let devices = DeviceEnumerator::new().ok()?.get_device_collection(Direction::Render).ok()?;
+        let mut playing = Vec::new();
+        for device in devices.into_iter().flatten() {
+            let Ok(sessions) = device.get_iaudiosessionmanager().and_then(|m| m.get_audiosessionenumerator()) else { continue };
+            for session in (&sessions).into_iter().flatten() {
+                if matches!(session.get_state(), Ok(wasapi::SessionState::Active))
+                    && let Ok(pid) = session.get_process_id()
+                    && pid != 0 && pid != std::process::id()
+                {
+                    playing.push(pid);
+                }
+            }
+        }
+        Some(playing)
+    }
+
+    // The UI thread may already use a different COM apartment.
+    thread::spawn(|| {
+        if wasapi::initialize_mta().is_err() {
+            return Vec::new();
+        }
+        let pids = list();
+        // All the interfaces have been dropped on this thread.
+        unsafe { wasapi::deinitialize() };
+        pids.unwrap_or_default()
+    })
 }
 
 /// Captures until asked to stop. An input on the default device follows it: when Windows
@@ -56,6 +88,7 @@ pub(crate) fn keep_open(
         let started = Instant::now();
         let mut ran = false;
         let ended = stream(&mut ran);
+        shared.capturing(None);
         opened |= ran;
         match ended {
             Ok(()) => lost = Instant::now(),
@@ -116,8 +149,10 @@ fn explain(kind: InputKind, e: Box<dyn Error>) -> Box<dyn Error> {
     super::sys::explain(windows, &known).into()
 }
 
-/// One stream, until asked to stop or, when following the default device, until that changes.
-fn stream(kind: InputKind, device_id: Option<&str>, shared: &InputShared, follows_default: bool, opened: &mut bool) -> Result<(), Box<dyn Error>> {
+/// A stream that runs, with what wakes its reader and the device it is on, if it has them.
+type Stream = (AudioClient, AudioCaptureClient, Option<Handle>, Option<String>);
+
+fn open(kind: InputKind, device_id: Option<&str>) -> Result<Stream, Box<dyn Error>> {
     let format = WaveFormat::new(32, 32, SampleType::Float, SAMPLE_RATE as usize, CHANNELS, None);
     let enumerator = DeviceEnumerator::new()?;
     let mut device_in_use = None;
@@ -152,13 +187,40 @@ fn stream(kind: InputKind, device_id: Option<&str>, shared: &InputShared, follow
     };
     let capture = client.get_audiocaptureclient()?;
     client.start_stream()?;
+    // It can be read too: nothing has come yet.
+    capture.read_from_device_to_deque(&mut VecDeque::new())?;
+    Ok((client, capture, event, device_in_use))
+}
+
+/// One stream, until asked to stop or, when following the default device, until that changes.
+/// Desktop audio goes on with another one to leave an application out (see `Input::switch`).
+fn stream(kind: InputKind, device_id: Option<&str>, shared: &InputShared, follows_default: bool, opened: &mut bool) -> Result<(), Box<dyn Error>> {
+    let enumerator = DeviceEnumerator::new()?;
+    let mut captured = shared.wanted(kind);
+    let (mut client, mut capture, mut event, mut device_in_use) = open(captured, device_id)?;
     *opened = true;
     shared.opened();
 
+    shared.capturing(Some(captured));
+    let mut failed: Option<Instant> = None;
     let mut raw: VecDeque<u8> = VecDeque::new();
     let mut checked = Instant::now();
     let mut last_sound = Instant::now();
     while !shared.stopped() {
+        if let Some(wanted) = shared.change(captured)
+            && failed.is_none_or(|at| at.elapsed() >= RETRY)
+        {
+            match open(wanted, device_id) {
+                Ok(new) => {
+                    (client, capture, event, device_in_use) = new;
+                    captured = wanted;
+                    shared.capturing(Some(captured));
+                    failed = None;
+                }
+                // This one goes on, with the application in it.
+                Err(_) => failed = Some(Instant::now()),
+            }
+        }
         // Every packet waiting, not one per wake-up: otherwise a delay is never caught up.
         loop {
             let before = raw.len();
@@ -181,7 +243,7 @@ fn stream(kind: InputKind, device_id: Option<&str>, shared: &InputShared, follow
             // packet woke the window, about 100 times a second (as on Linux, after 50 ms).
             shared.silent();
         }
-        if follows_default && checked.elapsed() >= Duration::from_secs(1) {
+        if device_in_use.is_some() && follows_default && checked.elapsed() >= Duration::from_secs(1) {
             checked = Instant::now();
             let default = enumerator.get_default_device(direction(kind)).and_then(|d| d.get_id());
             if default.ok() != device_in_use {

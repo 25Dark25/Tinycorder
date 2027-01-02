@@ -300,6 +300,12 @@ impl GlobalHotkeys {
         }
     }
 
+    /// The desktop kept these shortcuts during a key edit. Binding them again would
+    /// open another portal session and may ask the user for permission again.
+    pub fn resume(&mut self) {
+        self.state.enabled.store(true, Ordering::Release);
+    }
+
     /// Why the desktop refused the shortcuts, if it did since the last call.
     pub fn take_error(&self) -> Option<String> {
         self.state.error.lock().unwrap().take()
@@ -470,6 +476,11 @@ mod tests {
             rebind: AtomicBool::new(false),
         });
         let mut hotkeys = GlobalHotkeys { state, grabs: None };
+        hotkeys.unbind();
+        assert!(!hotkeys.state.enabled.load(Ordering::Acquire));
+        hotkeys.resume();
+        assert!(hotkeys.state.enabled.load(Ordering::Acquire));
+        assert_eq!(hotkeys.state.generation.load(Ordering::Acquire), 1, "editing opened another session");
         // A previous answer can be waiting when Settings closes and binds the new choices.
         // No shortcuts means no portal or desktop is needed for this rebind.
         assert!(hotkeys.bind(&[]).is_empty());
